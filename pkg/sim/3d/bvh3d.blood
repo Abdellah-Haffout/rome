@@ -1,0 +1,652 @@
+namespace rome.sim.bvh
+
+@inline
+priv fn expand_bits_10(v_in: u32) -> u32 {
+    let x: u32 = v_in & 0x000003FFu32
+    x = (x | (x << 16u32)) & 0x030000FFu32
+    x = (x | (x << 8u32)) & 0x0300F00Fu32
+    x = (x | (x << 4u32)) & 0x030C30C3u32
+    x = (x | (x << 2u32)) & 0x09249249u32
+    x
+}
+
+@inline
+priv fn morton_3d(nx: f32, ny: f32, nz: f32) -> u32 {
+    let cx: f32 = std.f32.min(std.f32.max(nx * 1023.0f32, 0.0f32), 1023.0f32)
+    let cy: f32 = std.f32.min(std.f32.max(ny * 1023.0f32, 0.0f32), 1023.0f32)
+    let cz: f32 = std.f32.min(std.f32.max(nz * 1023.0f32, 0.0f32), 1023.0f32)
+    expand_bits_10(cx.to_u32_sat())
+        | (expand_bits_10(cy.to_u32_sat()) << 1u32)
+        | (expand_bits_10(cz.to_u32_sat()) << 2u32)
+}
+
+@inline
+priv fn ray_aabb_3d(
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    inv_dx: f32,
+    inv_dy: f32,
+    inv_dz: f32,
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+    max_t: f32,
+) -> f32 {
+    let tx1: f32 = (min_x - ox) * inv_dx
+    let tx2: f32 = (max_x - ox) * inv_dx
+    let tmin: f32 = std.f32.max(0.0f32, std.f32.min(tx1, tx2))
+    let tmax: f32 = std.f32.min(max_t, std.f32.max(tx1, tx2))
+
+    let ty1: f32 = (min_y - oy) * inv_dy
+    let ty2: f32 = (max_y - oy) * inv_dy
+    tmin = std.f32.max(tmin, std.f32.min(ty1, ty2))
+    tmax = std.f32.min(tmax, std.f32.max(ty1, ty2))
+
+    let tz1: f32 = (min_z - oz) * inv_dz
+    let tz2: f32 = (max_z - oz) * inv_dz
+    tmin = std.f32.max(tmin, std.f32.min(tz1, tz2))
+    tmax = std.f32.min(tmax, std.f32.max(tz1, tz2))
+
+    if tmax >= tmin { tmin } else { -1.0f32 }
+}
+
+// ============================================================================
+// Flat-Array 3D BVH (`Node3D` 32B = 2/cache-line, `Item3D` 32B, TLAS/BLAS)
+// ============================================================================
+
+/// Exact 32-byte 3D BVH node (`2` nodes per 64-byte cache line) in DFS preorder.
+@derive(Copy, Eq, Show)
+pub struct Node3D {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub max_z: f32,
+    pub right_or_first: u32,
+    pub count: u32,
+}
+
+/// Exact 32-byte 3D BVH leaf entry (`2` items per 64-byte cache line).
+@derive(Copy, Eq, Show)
+pub struct Item3D {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub max_z: f32,
+    pub loc: rome.core.Location,
+}
+
+/// Flat-Array 3D BVH (`0 allocs` on rebuild & queries, Morton/LBVH + DFS preorder).
+pub struct Bvh3D {
+    priv item_cap: u64,
+    priv item_count: u64,
+    priv node_count: u64,
+    priv in_items: Vec<Item3D>,
+    priv leaf_items: Vec<Item3D>,
+    priv nodes: Vec<Node3D>,
+    priv keys_a: Vec<u32>,
+    priv idx_a: Vec<u32>,
+    priv keys_b: Vec<u32>,
+    priv idx_b: Vec<u32>,
+}
+
+pub fn Bvh3D.with_capacity(item_cap: u32) -> Bvh3D {
+    let cap_u64: u64 = item_cap.to_u64()
+    let max_nodes: u64 = if cap_u64 == 0u64 { 1u64 } else { cap_u64.wrapping_mul(2u64) }
+    let empty_item = Item3D {
+        min_x: 0.0f32, min_y: 0.0f32, min_z: 0.0f32,
+        max_x: 0.0f32, max_y: 0.0f32, max_z: 0.0f32,
+        loc: rome.core.Location.new(0u32, 0u32),
+    }
+    let empty_node = Node3D {
+        min_x: 0.0f32, min_y: 0.0f32, min_z: 0.0f32,
+        max_x: 0.0f32, max_y: 0.0f32, max_z: 0.0f32,
+        right_or_first: 0u32, count: 0u32,
+    }
+    Bvh3D {
+        item_cap: cap_u64,
+        item_count: 0u64,
+        node_count: 0u64,
+        in_items: Vec.filled<Item3D>(cap_u64, empty_item),
+        leaf_items: Vec.filled<Item3D>(cap_u64, empty_item),
+        nodes: Vec.filled<Node3D>(max_nodes, empty_node),
+        keys_a: Vec.filled<u32>(cap_u64, 0u32),
+        idx_a: Vec.filled<u32>(cap_u64, 0u32),
+        keys_b: Vec.filled<u32>(cap_u64, 0u32),
+        idx_b: Vec.filled<u32>(cap_u64, 0u32),
+    }
+}
+
+pub fn Bvh3D.item_count(b: Bvh3D) -> u64 { b.item_count }
+pub fn Bvh3D.node_count(b: Bvh3D) -> u64 { b.node_count }
+
+pub fn Bvh3D.root_bounds(b: Bvh3D) -> Option<(f32, f32, f32, f32, f32, f32)> {
+    if b.node_count == 0u64 {
+        return .None
+    }
+    let r: Node3D = b.nodes[0u64]
+    .Some((r.min_x, r.min_y, r.min_z, r.max_x, r.max_y, r.max_z))
+}
+
+pub fn Bvh3D.begin_build(mut b: Bvh3D) {
+    b.item_count = 0u64
+    b.node_count = 0u64
+}
+
+@inline
+pub fn Bvh3D.push_aabb(
+    mut b: Bvh3D,
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+    loc: rome.core.Location,
+) {
+    let idx: u64 = b.item_count
+    if idx >= b.item_cap {
+        return
+    }
+    let arr: [Item3D] = b.in_items.slice_mut(idx, idx.wrapping_add(1u64))
+    arr[0u64] = Item3D { min_x, min_y, min_z, max_x, max_y, max_z, loc }
+    b.item_count = idx.wrapping_add(1u64)
+}
+
+@inline
+pub fn Bvh3D.push_sphere(
+    mut b: Bvh3D,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius: f32,
+    loc: rome.core.Location,
+) {
+    b.push_aabb(cx - radius, cy - radius, cz - radius, cx + radius, cy + radius, cz + radius, loc)
+}
+
+pub fn Bvh3D.finish_build(mut b: Bvh3D) {
+    let n: u64 = b.item_count
+    if n == 0u64 {
+        b.node_count = 0u64
+        return
+    }
+
+    let in_view: [Item3D] = b.in_items.view_of()[0u64..n]
+    let cmin_x: f32 = std.f32.INFINITY
+    let cmin_y: f32 = std.f32.INFINITY
+    let cmin_z: f32 = std.f32.INFINITY
+    let cmax_x: f32 = -std.f32.INFINITY
+    let cmax_y: f32 = -std.f32.INFINITY
+    let cmax_z: f32 = -std.f32.INFINITY
+    for i in 0u64..n {
+        let it: Item3D = in_view[i]
+        let cx: f32 = (it.min_x + it.max_x) * 0.5f32
+        let cy: f32 = (it.min_y + it.max_y) * 0.5f32
+        let cz: f32 = (it.min_z + it.max_z) * 0.5f32
+        cmin_x = std.f32.min(cmin_x, cx)
+        cmin_y = std.f32.min(cmin_y, cy)
+        cmin_z = std.f32.min(cmin_z, cz)
+        cmax_x = std.f32.max(cmax_x, cx)
+        cmax_y = std.f32.max(cmax_y, cy)
+        cmax_z = std.f32.max(cmax_z, cz)
+    }
+    let ext_x: f32 = cmax_x - cmin_x
+    let ext_y: f32 = cmax_y - cmin_y
+    let ext_z: f32 = cmax_z - cmin_z
+    let inv_x: f32 = if ext_x > 0.000001f32 { 1.0f32 / ext_x } else { 0.0f32 }
+    let inv_y: f32 = if ext_y > 0.000001f32 { 1.0f32 / ext_y } else { 0.0f32 }
+    let inv_z: f32 = if ext_z > 0.000001f32 { 1.0f32 / ext_z } else { 0.0f32 }
+
+    let ka: [u32] = b.keys_a.slice_mut(0u64, n)
+    let ia: [u32] = b.idx_a.slice_mut(0u64, n)
+    for i in 0u64..n {
+        let it: Item3D = in_view[i]
+        let cx: f32 = (it.min_x + it.max_x) * 0.5f32
+        let cy: f32 = (it.min_y + it.max_y) * 0.5f32
+        let cz: f32 = (it.min_z + it.max_z) * 0.5f32
+        ka[i] = morton_3d((cx - cmin_x) * inv_x, (cy - cmin_y) * inv_y, (cz - cmin_z) * inv_z)
+        ia[i] = i.to_u32()
+    }
+
+    let kb: [u32] = b.keys_b.slice_mut(0u64, n)
+    let ib: [u32] = b.idx_b.slice_mut(0u64, n)
+    radix_sort_morton(mut ka, mut ia, mut kb, mut ib, n)
+
+    let leaves: [Item3D] = b.leaf_items.slice_mut(0u64, n)
+    for i in 0u64..n {
+        let src: u64 = ia[i].to_u64()
+        if src < n {
+            leaves[i] = in_view[src]
+        }
+    }
+
+    let nodes_len: u64 = b.nodes.len()
+    let nodes: [Node3D] = b.nodes.slice_mut(0u64, nodes_len)
+    let st_start: [u32; 64] = [0u32; 64]
+    let st_end: [u32; 64] = [0u32; 64]
+    let st_bit: [i32; 64] = [0i32; 64]
+    let st_parent: [u32; 64] = [0u32; 64]
+    let st_right: [u32; 64] = [0u32; 64]
+
+    st_start[0u64] = 0u32
+    st_end[0u64] = n.to_u32()
+    st_bit[0u64] = 29i32
+    st_parent[0u64] = 0u32
+    st_right[0u64] = 0u32
+    let sp: u64 = 1u64
+    let node_cnt: u64 = 0u64
+
+    while sp > 0u64 {
+        sp = sp.wrapping_sub(1u64)
+        let r_start: u32 = st_start[sp]
+        let r_end: u32 = st_end[sp]
+        let r_bit: i32 = st_bit[sp]
+        let parent: u64 = st_parent[sp].to_u64()
+        let is_right: u32 = st_right[sp]
+
+        if node_cnt >= nodes_len {
+            break
+        }
+        let my_idx: u64 = node_cnt
+        node_cnt = node_cnt.wrapping_add(1u64)
+        if is_right == 1u32 && parent < nodes_len {
+            nodes[parent].right_or_first = my_idx.to_u32()
+        }
+
+        let r_count: u32 = r_end.wrapping_sub(r_start)
+        if r_count <= LEAF_SIZE || sp >= 62u64 {
+            nodes[my_idx] = Node3D {
+                min_x: 0.0f32, min_y: 0.0f32, min_z: 0.0f32,
+                max_x: 0.0f32, max_y: 0.0f32, max_z: 0.0f32,
+                right_or_first: r_start,
+                count: r_count,
+            }
+        } else {
+            let (split, next_bit) = find_morton_split(ka, r_start, r_end, r_bit)
+            let mid: u32 = if split <= r_start || split >= r_end {
+                r_start.wrapping_add(r_count >> 1u32)
+            } else {
+                split
+            }
+            nodes[my_idx] = Node3D {
+                min_x: 0.0f32, min_y: 0.0f32, min_z: 0.0f32,
+                max_x: 0.0f32, max_y: 0.0f32, max_z: 0.0f32,
+                right_or_first: 0u32,
+                count: 0u32,
+            }
+            st_start[sp] = mid
+            st_end[sp] = r_end
+            st_bit[sp] = next_bit
+            st_parent[sp] = my_idx.to_u32()
+            st_right[sp] = 1u32
+            sp = sp.wrapping_add(1u64)
+
+            st_start[sp] = r_start
+            st_end[sp] = mid
+            st_bit[sp] = next_bit
+            st_parent[sp] = my_idx.to_u32()
+            st_right[sp] = 0u32
+            sp = sp.wrapping_add(1u64)
+        }
+    }
+
+    for rev in 0u64..node_cnt {
+        let idx: u64 = node_cnt.wrapping_sub(1u64).wrapping_sub(rev)
+        let nd: Node3D = nodes[idx]
+        if nd.count > 0u32 {
+            let f_start: u64 = nd.right_or_first.to_u64()
+            let f_end: u64 = f_start.wrapping_add(nd.count.to_u64())
+            let clamped_end: u64 = if f_end <= n { f_end } else { n }
+            let mn_x: f32 = std.f32.INFINITY
+            let mn_y: f32 = std.f32.INFINITY
+            let mn_z: f32 = std.f32.INFINITY
+            let mx_x: f32 = -std.f32.INFINITY
+            let mx_y: f32 = -std.f32.INFINITY
+            let mx_z: f32 = -std.f32.INFINITY
+            if f_start < clamped_end {
+                let lslice: [Item3D] = leaves[f_start..clamped_end]
+                for k in 0u64..lslice.len() {
+                    let it: Item3D = lslice[k]
+                    mn_x = std.f32.min(mn_x, it.min_x)
+                    mn_y = std.f32.min(mn_y, it.min_y)
+                    mn_z = std.f32.min(mn_z, it.min_z)
+                    mx_x = std.f32.max(mx_x, it.max_x)
+                    mx_y = std.f32.max(mx_y, it.max_y)
+                    mx_z = std.f32.max(mx_z, it.max_z)
+                }
+            }
+            nodes[idx].min_x = mn_x
+            nodes[idx].min_y = mn_y
+            nodes[idx].min_z = mn_z
+            nodes[idx].max_x = mx_x
+            nodes[idx].max_y = mx_y
+            nodes[idx].max_z = mx_z
+        } else {
+            let l_idx: u64 = idx.wrapping_add(1u64)
+            let r_idx: u64 = nd.right_or_first.to_u64()
+            if l_idx < node_cnt && r_idx < node_cnt {
+                let ln: Node3D = nodes[l_idx]
+                let rn: Node3D = nodes[r_idx]
+                nodes[idx].min_x = std.f32.min(ln.min_x, rn.min_x)
+                nodes[idx].min_y = std.f32.min(ln.min_y, rn.min_y)
+                nodes[idx].min_z = std.f32.min(ln.min_z, rn.min_z)
+                nodes[idx].max_x = std.f32.max(ln.max_x, rn.max_x)
+                nodes[idx].max_y = std.f32.max(ln.max_y, rn.max_y)
+                nodes[idx].max_z = std.f32.max(ln.max_z, rn.max_z)
+            }
+        }
+    }
+    b.node_count = node_cnt
+}
+
+pub fn Bvh3D.for_each_in_aabb(
+    b: Bvh3D,
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+    f: |rome.core.Location| -> (),
+) {
+    if b.node_count == 0u64 {
+        return
+    }
+    let nodes: [Node3D] = b.nodes.view_of()[0u64..b.node_count]
+    let leaves: [Item3D] = b.leaf_items.view_of()[0u64..b.item_count]
+    let n_nodes: u64 = nodes.len()
+    let n_leaves: u64 = leaves.len()
+    let stack: [u32; 64] = [0u32; 64]
+    stack[0u64] = 0u32
+    let sp: u64 = 1u64
+
+    while sp > 0u64 {
+        sp = sp.wrapping_sub(1u64)
+        if sp >= 64u64 {
+            break
+        }
+        let idx: u64 = stack[sp].to_u64()
+        if idx >= n_nodes {
+            continue
+        }
+        let nd: Node3D = nodes[idx]
+        if nd.max_x < min_x || nd.min_x > max_x
+            || nd.max_y < min_y || nd.min_y > max_y
+            || nd.max_z < min_z || nd.min_z > max_z
+        {
+            continue
+        }
+        if nd.count > 0u32 {
+            let f_start: u64 = nd.right_or_first.to_u64()
+            let f_end: u64 = f_start.wrapping_add(nd.count.to_u64())
+            let clamped_end: u64 = if f_end <= n_leaves { f_end } else { n_leaves }
+            if f_start < clamped_end {
+                let lslice: [Item3D] = leaves[f_start..clamped_end]
+                for k in 0u64..lslice.len() {
+                    let it: Item3D = lslice[k]
+                    if it.max_x >= min_x && it.min_x <= max_x
+                        && it.max_y >= min_y && it.min_y <= max_y
+                        && it.max_z >= min_z && it.min_z <= max_z
+                    {
+                        f(it.loc)
+                    }
+                }
+            }
+        } else if sp < 62u64 {
+            stack[sp] = nd.right_or_first
+            sp = sp.wrapping_add(1u64)
+            stack[sp] = idx.wrapping_add(1u64).to_u32()
+            sp = sp.wrapping_add(1u64)
+        }
+    }
+}
+
+/// Ordered nearest-first 3D ray pick (`O(log N)` over multi-kilometer rays, `0 allocs`).
+pub fn Bvh3D.pick_at_bounded<W: rome.sim.grid3d.Spatial3DView>(
+    b: Bvh3D,
+    w: W,
+    ray: rome.sim.Ray3D,
+    max_t_in: f32,
+) -> Option<rome.sim.PickHit3D> {
+    if b.node_count == 0u64 || max_t_in <= 0.0f32 {
+        return .None
+    }
+    let nodes: [Node3D] = b.nodes.view_of()[0u64..b.node_count]
+    let leaves: [Item3D] = b.leaf_items.view_of()[0u64..b.item_count]
+    let n_nodes: u64 = nodes.len()
+    let n_leaves: u64 = leaves.len()
+    let inv_dx: f32 = safe_inv_dir(ray.dx)
+    let inv_dy: f32 = safe_inv_dir(ray.dy)
+    let inv_dz: f32 = safe_inv_dir(ray.dz)
+    let best_t: f32 = std.f32.min(ray.max_dist, max_t_in)
+    let best: Option<rome.sim.PickHit3D> = .None
+
+    let root: Node3D = nodes[0u64]
+    if ray_aabb_3d(
+        ray.ox, ray.oy, ray.oz, inv_dx, inv_dy, inv_dz,
+        root.min_x, root.min_y, root.min_z, root.max_x, root.max_y, root.max_z, best_t,
+    ) < 0.0f32 {
+        return .None
+    }
+
+    let stack_node: [u32; 64] = [0u32; 64]
+    let stack_t: [f32; 64] = [0.0f32; 64]
+    stack_node[0u64] = 0u32
+    stack_t[0u64] = 0.0f32
+    let sp: u64 = 1u64
+
+    while sp > 0u64 {
+        sp = sp.wrapping_sub(1u64)
+        if sp >= 64u64 {
+            break
+        }
+        if stack_t[sp] > best_t {
+            continue
+        }
+        let idx: u64 = stack_node[sp].to_u64()
+        if idx >= n_nodes {
+            continue
+        }
+        let nd: Node3D = nodes[idx]
+        if nd.count > 0u32 {
+            let f_start: u64 = nd.right_or_first.to_u64()
+            let f_end: u64 = f_start.wrapping_add(nd.count.to_u64())
+            let clamped_end: u64 = if f_end <= n_leaves { f_end } else { n_leaves }
+            if f_start < clamped_end {
+                let lslice: [Item3D] = leaves[f_start..clamped_end]
+                for k in 0u64..lslice.len() {
+                    let it: Item3D = lslice[k]
+                    let it_t: f32 = ray_aabb_3d(
+                        ray.ox, ray.oy, ray.oz, inv_dx, inv_dy, inv_dz,
+                        it.min_x, it.min_y, it.min_z, it.max_x, it.max_y, it.max_z, best_t,
+                    )
+                    if it_t >= 0.0f32 && it_t <= best_t {
+                        let shape = rome.sim.grid3d.Spatial3DView.bounds_3d(w, it.loc)
+                        if rome.sim.intersect_ray_bounds_3d(ray, shape, it.loc, best_t) is .Some(hit) {
+                            if hit.dist < best_t {
+                                best_t = hit.dist
+                                best = .Some(hit)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if sp < 62u64 {
+            let l_idx: u64 = idx.wrapping_add(1u64)
+            let r_idx: u64 = nd.right_or_first.to_u64()
+            let tl: f32 = if l_idx < n_nodes {
+                let ln: Node3D = nodes[l_idx]
+                ray_aabb_3d(
+                    ray.ox, ray.oy, ray.oz, inv_dx, inv_dy, inv_dz,
+                    ln.min_x, ln.min_y, ln.min_z, ln.max_x, ln.max_y, ln.max_z, best_t,
+                )
+            } else { -1.0f32 }
+            let tr: f32 = if r_idx < n_nodes {
+                let rn: Node3D = nodes[r_idx]
+                ray_aabb_3d(
+                    ray.ox, ray.oy, ray.oz, inv_dx, inv_dy, inv_dz,
+                    rn.min_x, rn.min_y, rn.min_z, rn.max_x, rn.max_y, rn.max_z, best_t,
+                )
+            } else { -1.0f32 }
+
+            if tl >= 0.0f32 && tr >= 0.0f32 {
+                if tl <= tr {
+                    stack_node[sp] = r_idx.to_u32(); stack_t[sp] = tr; sp = sp.wrapping_add(1u64)
+                    stack_node[sp] = l_idx.to_u32(); stack_t[sp] = tl; sp = sp.wrapping_add(1u64)
+                } else {
+                    stack_node[sp] = l_idx.to_u32(); stack_t[sp] = tl; sp = sp.wrapping_add(1u64)
+                    stack_node[sp] = r_idx.to_u32(); stack_t[sp] = tr; sp = sp.wrapping_add(1u64)
+                }
+            } else if tl >= 0.0f32 {
+                stack_node[sp] = l_idx.to_u32(); stack_t[sp] = tl; sp = sp.wrapping_add(1u64)
+            } else if tr >= 0.0f32 {
+                stack_node[sp] = r_idx.to_u32(); stack_t[sp] = tr; sp = sp.wrapping_add(1u64)
+            }
+        }
+    }
+    best
+}
+
+pub fn Bvh3D.pick_at<W: rome.sim.grid3d.Spatial3DView>(
+    b: Bvh3D,
+    w: W,
+    ray: rome.sim.Ray3D,
+) -> Option<rome.sim.PickHit3D> {
+    b.pick_at_bounded(w, ray, ray.max_dist)
+}
+
+/// Top-Level 3D Acceleration Structure over open-world sector `Bvh3D` BLASes.
+pub struct Tlas3D {
+    pub top: Bvh3D,
+}
+
+pub fn Tlas3D.with_capacity(max_sectors: u32) -> Tlas3D {
+    Tlas3D { top: Bvh3D.with_capacity(max_sectors) }
+}
+
+pub fn Tlas3D.rebuild_from_sectors(mut tlas: Tlas3D, sectors: [Bvh3D]) {
+    tlas.top.begin_build()
+    for i in 0u64..sectors.len() {
+        if sectors[i].root_bounds() is .Some((mn_x, mn_y, mn_z, mx_x, mx_y, mx_z)) {
+            tlas.top.push_aabb(
+                mn_x, mn_y, mn_z, mx_x, mx_y, mx_z,
+                rome.core.Location.new(0u32, i.to_u32()),
+            )
+        }
+    }
+    tlas.top.finish_build()
+}
+
+pub fn Tlas3D.pick_at<W: rome.sim.grid3d.Spatial3DView>(
+    tlas: Tlas3D,
+    sectors: [Bvh3D],
+    w: W,
+    ray: rome.sim.Ray3D,
+) -> Option<rome.sim.PickHit3D> {
+    if tlas.top.node_count == 0u64 || ray.max_dist <= 0.0f32 {
+        return .None
+    }
+    let nodes: [Node3D] = tlas.top.nodes.view_of()[0u64..tlas.top.node_count]
+    let leaves: [Item3D] = tlas.top.leaf_items.view_of()[0u64..tlas.top.item_count]
+    let n_nodes: u64 = nodes.len()
+    let n_leaves: u64 = leaves.len()
+    let n_sec: u64 = sectors.len()
+    let inv_dx: f32 = safe_inv_dir(ray.dx)
+    let inv_dy: f32 = safe_inv_dir(ray.dy)
+    let inv_dz: f32 = safe_inv_dir(ray.dz)
+    let best_t: f32 = ray.max_dist
+    let best: Option<rome.sim.PickHit3D> = .None
+
+    let root: Node3D = nodes[0u64]
+    if ray_aabb_3d(
+        ray.ox, ray.oy, ray.oz, inv_dx, inv_dy, inv_dz,
+        root.min_x, root.min_y, root.min_z, root.max_x, root.max_y, root.max_z, best_t,
+    ) < 0.0f32 {
+        return .None
+    }
+
+    let stack_node: [u32; 64] = [0u32; 64]
+    let stack_t: [f32; 64] = [0.0f32; 64]
+    stack_node[0u64] = 0u32
+    stack_t[0u64] = 0.0f32
+    let sp: u64 = 1u64
+
+    while sp > 0u64 {
+        sp = sp.wrapping_sub(1u64)
+        if sp >= 64u64 {
+            break
+        }
+        if stack_t[sp] > best_t {
+            continue
+        }
+        let idx: u64 = stack_node[sp].to_u64()
+        if idx >= n_nodes {
+            continue
+        }
+        let nd: Node3D = nodes[idx]
+        if nd.count > 0u32 {
+            let f_start: u64 = nd.right_or_first.to_u64()
+            let f_end: u64 = f_start.wrapping_add(nd.count.to_u64())
+            let clamped_end: u64 = if f_end <= n_leaves { f_end } else { n_leaves }
+            if f_start < clamped_end {
+                let lslice: [Item3D] = leaves[f_start..clamped_end]
+                for k in 0u64..lslice.len() {
+                    let it: Item3D = lslice[k]
+                    let sec_t: f32 = ray_aabb_3d(
+                        ray.ox, ray.oy, ray.oz, inv_dx, inv_dy, inv_dz,
+                        it.min_x, it.min_y, it.min_z, it.max_x, it.max_y, it.max_z, best_t,
+                    )
+                    let si: u64 = it.loc.row.to_u64()
+                    if sec_t >= 0.0f32 && sec_t <= best_t && si < n_sec {
+                        if sectors[si].pick_at_bounded(w, ray, best_t) is .Some(hit) {
+                            if hit.dist < best_t {
+                                best_t = hit.dist
+                                best = .Some(hit)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if sp < 62u64 {
+            let l_idx: u64 = idx.wrapping_add(1u64)
+            let r_idx: u64 = nd.right_or_first.to_u64()
+            let tl: f32 = if l_idx < n_nodes {
+                let ln: Node3D = nodes[l_idx]
+                ray_aabb_3d(
+                    ray.ox, ray.oy, ray.oz, inv_dx, inv_dy, inv_dz,
+                    ln.min_x, ln.min_y, ln.min_z, ln.max_x, ln.max_y, ln.max_z, best_t,
+                )
+            } else { -1.0f32 }
+            let tr: f32 = if r_idx < n_nodes {
+                let rn: Node3D = nodes[r_idx]
+                ray_aabb_3d(
+                    ray.ox, ray.oy, ray.oz, inv_dx, inv_dy, inv_dz,
+                    rn.min_x, rn.min_y, rn.min_z, rn.max_x, rn.max_y, rn.max_z, best_t,
+                )
+            } else { -1.0f32 }
+
+            if tl >= 0.0f32 && tr >= 0.0f32 {
+                if tl <= tr {
+                    stack_node[sp] = r_idx.to_u32(); stack_t[sp] = tr; sp = sp.wrapping_add(1u64)
+                    stack_node[sp] = l_idx.to_u32(); stack_t[sp] = tl; sp = sp.wrapping_add(1u64)
+                } else {
+                    stack_node[sp] = l_idx.to_u32(); stack_t[sp] = tl; sp = sp.wrapping_add(1u64)
+                    stack_node[sp] = r_idx.to_u32(); stack_t[sp] = tr; sp = sp.wrapping_add(1u64)
+                }
+            } else if tl >= 0.0f32 {
+                stack_node[sp] = l_idx.to_u32(); stack_t[sp] = tl; sp = sp.wrapping_add(1u64)
+            } else if tr >= 0.0f32 {
+                stack_node[sp] = r_idx.to_u32(); stack_t[sp] = tr; sp = sp.wrapping_add(1u64)
+            }
+        }
+    }
+    best
+}

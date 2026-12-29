@@ -1,0 +1,51 @@
+namespace rome.sim.sector
+
+/// Coarse open-world sector configuration (no hardcoded map dimensions in `rome.sim`).
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub size: f32,
+    pub active_radius: i32,
+    pub mid_radius: i32,
+}
+
+/// Simulation Level-of-Detail ring relative to the active focus sector.
+@derive(Copy, Eq, Show)
+pub enum Lod {
+    Active,
+    Mid,
+    Sleep,
+}
+
+pub fn Config.new(size: f32, active_radius: i32, mid_radius: i32) -> Config {
+    let s: f32 = if size <= 0.001f32 { 256.0f32 } else { size }
+    let ar: i32 = if active_radius < 0i32 { 0i32 } else { active_radius }
+    let mr: i32 = if mid_radius < ar { ar } else { mid_radius }
+    Config {
+        size: s,
+        active_radius: ar,
+        mid_radius: mr,
+    }
+}
+
+@inline
+priv fn abs_diff_i32(a: i32, b: i32) -> i64 {
+    let d: i64 = a.to_i64() - b.to_i64()
+    if d < 0i64 { 0i64 - d } else { d }
+}
+
+@inline
+priv fn normalize_axis(sec: i32, local: f32, size: f32, inv_size: f32) -> (i32, f32) {
+    if local >= 0.0f32 && local < size {
+        return (sec, local)
+    }
+    let shift: i32 = std.f32.floor(local * inv_size).to_i32_sat()
+    let rem: f32 = local - shift.to_f32() * size
+    let next_sec: i32 = sec.wrapping_add(shift)
+    if rem < 0.0f32 {
+        (next_sec.wrapping_sub(1i32), rem + size)
+    } else if rem >= size {
+        (next_sec.wrapping_add(1i32), rem - size)
+    } else {
+        (next_sec, rem)
+    }
+}

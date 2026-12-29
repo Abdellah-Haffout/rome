@@ -2,7 +2,7 @@
 
 > **القاعدة العليا (نقاء عتادي 100%):**
 > **1. الهاردوير أولاً وبنقاء كامل (`pkg/*`):** كل بايت، كل cache line، كل مسجّل، كل فرع معلوم ومبرّر؛ صفر «توزيع 6 بطاطا على 16 كيساً»؛ صفر كود محرر أو وكيل أو ترميز `PNG` داخل المحرك (`pkg/*`).
-> **2. إضافات وأدوات تطوير حقيقية قابلة للإزالة 100% (`tools/*`):** المحرك نفسه (`pkg/*`) خالٍ من أدوات التطوير، لكنه يكشف **سطحاً عتادياً شفافاً** (`0 ns` عند الخمول — بما فيه `Offscreen Vulkan` لإرجاع `RGBA8` خام عند الطلب) يسمح بتركيب **أدوات وقوابس تطوير حقيقية** فوق اللعبة في بناء التطوير (`tools/agent` وغيره: فحص بصري `frame_pixel_stats` + ترميز `PNG` نقي + طبقات تصحيح مرئية `DebugOverlay` + محاكاة الماوس والأزرار عبر `VirtualInput`/`InputLog` + أوامر اختبار وبنشمارك مباشرة + فحص دلالي وحتمية) وتُزال **100% بلا أثر** بمجرد فصل الـ plugin في بناء الشحن (`apps/demo`, `apps/mini_game`).
+> **2. إضافات وأدوات تطوير حقيقية قابلة للإزالة 100% (`tools/*`):** المحرك نفسه (`pkg/*`) خالٍ من أدوات التطوير، لكنه يكشف **سطحاً عتادياً شفافاً** (`0 ns` عند الخمول — بما فيه `Offscreen Vulkan` لإرجاع `RGBA8` خام عند الطلب) يسمح بتركيب **أدوات وقوابس تطوير حقيقية** فوق اللعبة في بناء التطوير (`tools/agent` وغيره: فحص بصري `frame_pixel_stats` + ترميز `PNG` نقي + طبقات تصحيح مرئية `DebugOverlay` + محاكاة الماوس والأزرار عبر `VirtualInput`/`InputLog` + أوامر اختبار وبنشمارك مباشرة + فحص دلالي وحتمية) وتُزال **100% بلا أثر** بمجرد فصل الـ plugin في بناء الشحن (`apps/demo/ship`, `apps/mini/ship`).
 > **3. تطوير ذاتي للوكيل بلا محرر وبلا قيود نافذة:** لا محرر بشري مرئي ولا `patch` لتعديل حقول الكود/المشهد حياً عبر RPC — مصدر الحقيقة الوحيد الدائم هو الكود المصدري (إعادة بناء `Blood` تستغرق ~`1.5s`). أثناء التطوير، يملك الوكيل السلطة الكاملة للتجربة الحية (محاكاة الماوس والأزرار والكاميرا والزمن والأوامر التشخيصية والبنشمارك) والرؤية المزدوجة (دلالية فورية + بصرية من GPU الحقيقي) **بدون نافذة OS أو قيودها** عبر `Headless Offscreen Vulkan` + `stdio`، بينما تحتفظ ثنائيات الشحن بالنافذة الحية (`GLFW + Vulkan`) للاعب النهائي.
 
 لا يُعتبر أي بند مكتملاً قبل أن تثبته أرقام `blood bench` وتقارير `blood profile --prove` و`blood profile --static` واختبارات `blood test` على **`Blood 0.0.26`**.
@@ -18,9 +18,9 @@
 ```mermaid
 flowchart TB
     subgraph Apps["apps/* — الألعاب (نسخة الإنتاج تسقط tools/* بالكامل)"]
-        Game["demo_game (منطق اللعبة النقي — pkg/core + pkg/sim فقط)"]
-        Ship["demo (بناء الإنتاج الصرف — demo_game + pkg/host، صفر tools/*)"]
-        Dev["demo_dev (بناء التطوير — demo_game + pkg/host + tools/agent)"]
+        Game["demo/core & mini/core (منطق اللعبة النقي — pkg/core + pkg/sim فقط)"]
+        Ship["demo/ship & mini/ship (بناء الإنتاج الصرف — core + pkg/host، صفر tools/*)"]
+        Dev["demo/dev & mini/dev (بناء التطوير — core + pkg/host + tools/agent)"]
     end
 
     subgraph Tools["tools/* — إضافات وأدوات التطوير الحقيقية (اختيارية 100%، تُزال بفصل الـ plugin عند الشحن)"]
@@ -50,7 +50,7 @@ flowchart TB
     Host --> Sim
 ```
 
-### هيكل المجلدات الرسمي (`workspace.blood`: `members: ["pkg/*", "tools/*", "apps/*"]`)
+### هيكل المجلدات الرسمي (`workspace.blood`: `members: ["pkg/*", "tools/*", "apps/**"]`)
 ```text
 rome/
 ├── workspace.blood
@@ -59,15 +59,14 @@ rome/
 │   ├── rome-engine/
 │   └── rome-step-gate/
 ├── pkg/                 # === المحرك الخالص المشحون مع اللعبة (صفر أدوات تطوير أو طرف ثالث) ===
-│   ├── core/            # rome.core  (caps: [] — النواة: ذاكرة + زمن/حتمية + توازي شرطي)
-│   ├── sim/             # rome.sim   (caps: [] — إضافات مكانية نقية بلا خيوط)
-│   └── host/            # rome.host  (الوحيدة بـ allow_ffi: true — العرض والمدخلات الخام فقط)
+│   ├── core/            # rome.core  (caps: [] — storage/ · determinism/ · execution/ · tests/)
+│   ├── sim/             # rome.sim   (caps: [] — shared/ · 2d/ · 3d/ · tests/ — فصل تام بين 2D و3D)
+│   └── host/            # rome.host  (الوحيدة بـ allow_ffi: true — lib.blood · c/ · shaders/2d/ · tests/)
 ├── tools/               # === أدوات التطوير والطرف الثالث (تُبنى فوق pkg/* وتُنزع عند الشحن) ===
-│   └── agent/           # rome.agent (caps: [] — قراءة فقط، مستوى بارد، @deriver، diff، verify، stdio)
-└── apps/                # === الألعاب ===
-    ├── demo_game/       # منطق اللعبة وجداولها (pkg/core + pkg/sim فقط)
-    ├── demo/            # بناء الإنتاج الصرف (demo_game + pkg/host — صفر tools/*)
-    └── demo_dev/        # بناء التطوير (demo_game + pkg/host + tools/agent)
+│   └── agent/           # rome.agent (caps: [] — semantic/ · interactive/ · tests/)
+└── apps/                # === الألعاب (نمط موحّد: core/ منطق نقي · ship/ شحن بلا tools/* · dev/ تطوير للوكيل) ===
+    ├── demo/            # {core/, ship/, dev/} — العالم المفتوح 164k
+    └── mini/            # {core/, ship/, dev/} — اللعبة المصغّرة القابلة للعب
 ```
 
 ---
@@ -90,7 +89,7 @@ rome/
 - **نطاق الحتمية:** نفس البناء + نفس الهدف `x86-64-v3` + نفس `InputLog` ⇐ نفس `world_hash` بتّياً بنسبة `100%` عبر `BLOOD_THREADS = 1 / 4 / 8 / 16` في وضع **`Fixed`** المعتمد للمحاكاة والفيزياء (مع قدرة `InputLog` على إعادة تشغيل قيم `dt_ns` المسجّلة عند الحاجة).
 - **الزمن وسجل المدخلات:** `rome.core.SimClock` بـ `u64` نانوثانية (لا ساعة نظام، لا معدل tick مفروض)، و`InputLog` مسار واحد مشترك للعبة وإعادة التشغيل والتحقق.
 - **مسار SIMD وذيله:** `f32x8.fma` + حارس طول مسبق + `while i + 8u64 <= n` + ذيل `std.f32.fma` (بلا صفوف حشو)، ونطاق مفتوح `a..b.wrapping_add(1u64)` بدل `a..=b` لإلغاء مصائد الفيضان (`traps=0`).
-- **التوازي الشرطي (`pkg/core/parallel.blood`, `~60` سطراً):** عتبة «لا للبطاطة الست» (`DEFAULT_MIN_WORK = 65536`) + سرقة عمل ديناميكية (`batch = 1`) + اختزال حتمي عبر `TableChunk.scratch_*` بترتيب `0..num_chunks` (`0` False Sharing، `worker_leaks = 0`).
+- **التوازي الشرطي (`pkg/core/execution/parallel.blood`, `~60` سطراً):** عتبة «لا للبطاطة الست» (`DEFAULT_MIN_WORK = 65536`) + سرقة عمل ديناميكية (`batch = 1`) + اختزال حتمي عبر `TableChunk.scratch_*` بترتيب `0..num_chunks` (`0` False Sharing، `worker_leaks = 0`).
 
 ---
 
@@ -102,20 +101,20 @@ rome/
 ### المرحلة 0ب — الهوية والزمن والحتمية والشرائح (`pkg/core`) ✅ مكتملة
 - [x] `Entities` المباشرة (`2.04×` أسرع من `std.SlotMap`, `traps=0`)، تقاعد `gen`، `DirtyTracker`، `ChunkedTable<C>`، `DoubleBuffer<T>`، `SimClock`، `InputLog`، `CounterRng`، `WorldHasher`.
 
-### المرحلة 1 — عدة جداول وطابور الأوامر والشبكة المحدودة (`pkg/sim`, `apps/demo_game`) ✅ مكتملة
+### المرحلة 1 — عدة جداول وطابور الأوامر والشبكة المحدودة (`pkg/sim`, `apps/demo/core`) ✅ مكتملة
 - [x] `CommandQueue` + `FrameArena` + `grid2d`/`grid3d` (`Entry2D` مدمج: `5.95×` أسرع في الاستعلامات) + `bench_scenario_v1`: **`0.642 ms/tick`** (`1T`)، `11.4 MiB` RSS، `100% loop-proved`، `traps=0`.
 
 ### المرحلة 2أ — إضافات الفضاء المفتوح (`pkg/sim`, `caps: []`) ✅ مكتملة
 - [x] `sector.blood` + `hash2d/3d.blood` (`seen[16]` على المكدس: `2.93×` أسرع) + `bvh.blood` (`TLAS/BLAS` + Morton Radix Sort `0 allocs`) + `open_world_v1` (`16 km × 16 km`, `64k` ساكن + `100k` ديناميكي، `15.9 MiB` RSS).
 - [x] شعاع `2 km` عبر `TLAS/BLAS BVH`: **`79.4 ns/شعاع`** (على `Blood 0.0.26`، `-39.5%` تعليمات!) | `Frustum Cull`: **`18.2 µs`** | `HashGrid 100k`: **`419 µs`**.
 
-### المرحلة 2ب — التوازي الشرطي داخل النواة (`pkg/core/parallel.blood`) + `Blood 0.0.26` ✅ مكتملة
+### المرحلة 2ب — التوازي الشرطي داخل النواة (`pkg/core/execution/parallel.blood`) + `Blood 0.0.26` ✅ مكتملة
 - [x] `open_world_v1` `100k` Heavy Gather: `9.91 ms` (`1T`) → **`1.12 ms`** (`16T`, **`8.99×`**، و`1.21 ms` بعد إطار بارد `10 ms`).
 - [x] فخّ المدينة غير المتوازن: `batch=1` حقق **`0.91 ms`** مقابل `2.28 ms` للخشن (**`2.49×` أسرع**).
 - [x] «لا للبطاطة الست» (`25k` movers بارد): **`4.87 µs`** محمي مقابل `17.29 µs` توازي ساذج (**`3.55×`** حماية)، و`bench_scenario_v1` هبط إلى **`0.31 ms`**.
 - [x] تطابق بتّي `100%` (`Fixed` + `Variable`) عبر `1T/4T/8T/16T`، و`worker_leaks = 0`.
 
-### المرحلة 3 — أول أداة مبنية فوق المحرك (`tools/agent` + `apps/demo_dev`) ✅ مكتملة ومُصفّاة
+### المرحلة 3 — أول أداة مبنية فوق المحرك (`tools/agent` + `apps/demo/dev`) ✅ مكتملة ومُصفّاة
 - **الهيكلة النقية:** نُقلت `agent` بالكامل خارج `pkg/` إلى **`tools/agent`** (`caps: []`، تعتمد على `pkg/core` فقط)، وخالية تماماً من أوامر المحرر (`patch`/`undo`) ومن لقطات الشاشة (`screenshot_path`).
 - [x] المستوى البارد (`StringInterner` + `ColdMetaTable` مع `prune_dead` تلقائي عند `restore`) + مولّد `@deriver ComponentSchema` للقراءة والفحص فقط عبر حدود الحزم (بلا أي تبعية من `demo.game` إلى `tools/agent`).
 - [x] لقطة ثنائية موحّدة (`SnapshotBuf` بحجز مسبق) لـ `164k` كيان (`6.02 MiB`) + استرجاع بتّي كامل + فرق `O(changed)` بـ `std.simd.u64x4` (**`307 ns`** متفرق و**`70.4 ns`** مفلتر، `100% loop-proved`).
@@ -131,11 +130,11 @@ rome/
   - أُثبِت تمرير شرائح `@ptr x: [f32]` بصفر نسخ وصفر تخصيص (`0 allocs / 0 copies`، تطابق IEEE-754 بتّي)، وفتح نافذة `GLFW` وتهيئة `Vulkan 1.4.363` على **`AMD Radeon RX 9060 XT (RADV GFX1200)` (`DISCRETE_GPU`, `vendor=0x1002`)** مع `VkSwapchainKHR` و`VkRenderPass` (`LOAD_OP_CLEAR`).
   - **تأمين الأساس (الخطوة 1):** فهرسة `render_finished[image_index]` بحجم `image_count` وفق مواصفة Vulkan، إضافة `PresentMode` (`Fifo` / `Mailbox` / `Immediate`) وتفعيل اختياري لـ `VK_LAYER_KHRONOS_validation` عبر `ROME_VK_VALIDATION=1`، تحييد اختبار النافذة الحية في `blood test` عبر `has_display()` وعدم اشتراط `is_discrete`، سدّ فجوة `i8`/`i16` في `@deriver ComponentSchema`، سقف `MAX_SNAPSHOTS = 16` والتحقق من `world_hash` عند `restore`، وأول `git commit` نظيف.
 - **الخطوة 2 (دمج 4.2 + 4.3 بواقعية) — أقصر طريق للبكسلات الحية في `apps/demo` (صفر `tools/*`) ✅ مكتملة:**
-  - شيدر 2D SDF instanced (`pkg/host/shaders/inst2d.{vert,frag}` ← `glslc -O` ← `rome_shaders_spv.h`) بلا Vertex Buffer (`gl_VertexIndex`)، و`VkPipeline` واحد مع `VK_DYNAMIC_STATE_VIEWPORT/SCISSOR`، ومخزني مثيلات مزدوجين بـ Persistent Mapping (تفضيل ReBAR `DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT`)، وعقد C ABI مضمون بـ `@repr(C) struct Instance2D` (`16 B`)، مع مدخلات `scroll_y` و`Q`/`E`/`+`/`-` في `PollState`.
-  - حزمة الإنتاج الصرف `apps/demo` (`demo.app`، صفر تبعية على `tools/*` — ثنائي release بحجم **`477 KiB`**): حلقة `Fixed` timestep (`60 Hz`) + Floating Origin (`Camera2D` بـ `f64`) + تحوّل تلقائي من `HashGrid.for_each_in_aabb` إلى مسح خطي للشرائح عند تجاوز `nx * ny > 2048` (علاج فخّ Zoom Out) + `@budget(0 allocs, 0 copies)`.
+  - شيدر 2D SDF instanced (`pkg/host/shaders/2d/inst2d.{vert,frag}` ← `glslc -O` ← `rome_shaders_spv.h`) بلا Vertex Buffer (`gl_VertexIndex`)، و`VkPipeline` واحد مع `VK_DYNAMIC_STATE_VIEWPORT/SCISSOR`، ومخزني مثيلات مزدوجين بـ Persistent Mapping (تفضيل ReBAR `DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT`)، وعقد C ABI مضمون بـ `@repr(C) struct Instance2D` (`16 B`)، مع مدخلات `scroll_y` و`Q`/`E`/`+`/`-` في `PollState`.
+  - حزمة الإنتاج الصرف `apps/demo/ship` (`demo.app`، صفر تبعية على `tools/*` — ثنائي release بحجم **`483 KiB`**): حلقة `Fixed` timestep (`60 Hz`) + Floating Origin (`Camera2D` بـ `f64`) + تحوّل تلقائي من `HashGrid.for_each_in_aabb` إلى مسح خطي للشرائح عند تجاوز `nx * ny > 4096` (علاج فخّ Zoom Out) + `@budget(0 allocs, 0 copies)`.
   - **أرقام `--release` الحية على `RX 9060 XT` + `7800X3D` (`PresentMode.Mailbox`):** لقطة قريبة (`3,269` كيان، `HashGrid`): `gather = 52 µs`, `present = 39 µs` | تكبير الخريطة الكاملة `16 km` (**`164,000` كيان مرئي معاً**، `linear` fallback): `sim = 1,613 µs`, `gather = 834 µs`, `present = 147 µs` (**`2.59 ms` إجمالي**!).
-- **الخطوة 3 — نموذج لعبة مصغّرة حقيقية (`apps/mini_game`، صفر `tools/*`) ✅ مكتملة:**
-  - حزمة مستقلة [`apps/mini_game`](file:///home/abdellah/Projects/rome/apps/mini_game/package.blood) (`rome.mini`، ثنائي `--release` بحجم **`236 KiB`**، تعتمد فقط على `pkg/core` + `pkg/sim` + `pkg/host` بلا `tools/*` وبلا خيوط إضافية).
+- **الخطوة 3 — نموذج لعبة مصغّرة حقيقية (`apps/mini/ship`، صفر `tools/*`) ✅ مكتملة:**
+  - حزمة مستقلة [`apps/mini/ship`](file:///home/abdellah/Projects/rome/apps/mini/ship/package.blood) (`rome.mini`، ثنائي `--release` بحجم **`254 KiB`**، تعتمد فقط على `pkg/core` + `pkg/sim` + `pkg/host` + `apps/mini/core` بلا `tools/*` وبلا خيوط إضافية).
   - لاعب يتحرك بـ `WASD` ويصوّب بـ `mouse_ndc_x/y` (آمن على Wayland HiDPI عبر `glfwGetWindowSize`) ويطلق بـ `LMB`/`Space` مع تسجيل مدخلاته الثنائية (`12 B/tick`) في `InputLog` وإعادة تشغيل بتّية `100%`.
   - **`3` جداول SoA حقيقية متمايزة:** عوائق ومعالم حدود قطاعية (`MonolithRow`) + مطاردون (`ChaserRow`) + مقذوفات (`BoltRow`)، مع تصادم حقيقي، وبث قطاعات `64 m` مفتوح (`3×3` حول اللاعب عبر `rome.sim.sector.Pos2D`)، وولادة/موت حتمي عبر `CommandQueue` ← `Table.swap_remove`.
   - **تخزين `prev_lx, prev_ly` داخل الـ `SoA` نفسها** مع معالجة حالتي الحدودين والتحقق منهما آلياً: تهيئة `prev = curr` عند الولادة + إزاحة `prev ± sector_size` عند عبور حدود القطاع (حتى عند قطاع `(50000, -30000)`) + انتقال ذرّي مع `swap_remove`، و`@budget(0 allocs, 0 copies)` على كل من `step_tick` و`gather_mini_instances`.
@@ -144,11 +143,11 @@ rome/
   - **4.4أ — تحديث العقد المعماري وخارطة الطريق ✅ مكتملة:** اعتماد نموذج التطوير الذاتي للوكيل بدون نافذة (رؤية دلالية + بصرية + محاكاة إدخال حية + طبقات تصحيح وبنشمارك داخل `tools/*` تُزال 100% بفصل الـ plugin، مع بقاء الكود المصدري مرجع الحقيقة الوحيد وبلا `patch` للحقول الحية).
   - **4.4ب — `Headless Offscreen Vulkan` (`pkg/host`) + أدوات الرؤية والإدخال والتصحيح المرئي (`tools/agent`) ✅ مكتملة:**
     - مسار `Offscreen` في `pkg/host` (`rome_gfx_open_offscreen` / `rome_gfx_render_offscreen_rgba`) بمشاركة نفس `VkPipeline` و`R8G8B8A8_SRGB` ومخازن المثيلات وبصفر استدعاءات `GLFW` — أثبت التشغيل بلا `DISPLAY`/`WAYLAND_DISPLAY` على `RX 9060 XT` (`draw = 409–441 µs`, `readback = 191–378 µs` وتحت `ROME_VK_VALIDATION=1`).
-    - أدوات التطوير النقية في [tools/agent/visual.blood](file:///home/abdellah/Projects/rome/tools/agent/visual.blood) (`caps: []`، صفر مكتبات خارجية): `analyze_rgba` (`PixelStats`) + `count_diff_pixels_rgba` + مُرمّز `encode_rgba_png` خالص بـ `Blood` (`CRC-32`/`Adler-32`/`store` DEFLATE) + `VirtualInput` + `DebugOverlay`.
+    - أدوات التطوير النقية في [tools/agent/interactive/visual.blood](file:///home/abdellah/Projects/rome/tools/agent/interactive/visual.blood) (`caps: []`، صفر مكتبات خارجية): `analyze_rgba` (`PixelStats`) + `count_diff_pixels_rgba` + مُرمّز `encode_rgba_png` خالص بـ `Blood` (`CRC-32`/`Adler-32`/`store` DEFLATE) + `VirtualInput` + `DebugOverlay`.
   - **4.4ج — تركيب الحلقة الذاتية بدون نافذة فوق اللعبة الحقيقية + `DDA` ✅ مكتملة:**
-    - فصل منطق `mini_game` النقي ومُصدّر المرئيات `for_each_mini_visual` في [apps/mini_core](file:///home/abdellah/Projects/rome/apps/mini_core/package.blood) (`caps: []`، صفر `allow_ffi`)، وبناء [apps/mini_dev](file:///home/abdellah/Projects/rome/apps/mini_dev/lib.blood) بالـ Static Plugins (`VirtualInput` ← `InputLog`، `DebugOverlay`، `PixelStats` + `PNG`، `bench_ticks`، `verify_replay`، `pick_point`) بدون نافذة — مع بقاء ثنائيات الشحن `apps/mini_game` (`254 KiB`) و`apps/demo` (`483 KiB`) خالية `100%` من `tools/*`.
-    - إضافة `HashGrid.for_each_along_ray_dda` في [pkg/sim/hash2d.blood](file:///home/abdellah/Projects/rome/pkg/sim/hash2d.blood) (متحقق ضد oracle على 32 شعاعاً عشوائياً)، ومشاركة `for_each_open_world_visual` بين `apps/demo` و`apps/demo_dev`، وإضافة `pick_point` و`capture_frame` (`Offscreen Vulkan`) في `apps/demo_dev`.
-    - **إثبات التشغيل الذاتي الحي بلا شاشة (`env -u DISPLAY -u WAYLAND_DISPLAY ./release/rome_mini_dev`):** `95` tick لعب حقيقي في `387 µs` (`3` قتلى، عبور قطاع)، `bench_ticks` (`200` tick): `sim = 4.44 µs/tick`, `gather = 0.55 µs/tick`, **`0 allocs / 0 copies`**، `verify_replay` (`295` tick): **`100%` تطابق بتّي**، `capture_frame` (`640×360` + `DebugOverlay`): `render = 1.07 ms`, `PNG encode = 2.55 ms` (`901 KiB`, مُتحقق بـ `file` ومفحوص بصرياً فعلياً) | **`62/62` اختباراً ناجحاً** (debug و`--release`)، `0` lint.
+    - فصل منطق `mini` النقي ومُصدّر المرئيات `for_each_mini_visual` في [apps/mini/core](file:///home/abdellah/Projects/rome/apps/mini/core/package.blood) (`caps: []`، صفر `allow_ffi`)، وبناء [apps/mini/dev](file:///home/abdellah/Projects/rome/apps/mini/dev/lib.blood) بالـ Static Plugins (`VirtualInput` ← `InputLog`، `DebugOverlay`، `PixelStats` + `PNG`، `bench_ticks`، `verify_replay`، `pick_point`) بدون نافذة — مع بقاء ثنائيات الشحن `apps/mini/ship` (`254 KiB`) و`apps/demo/ship` (`483 KiB`) خالية `100%` من `tools/*`.
+    - إضافة `HashGrid.for_each_along_ray_dda` في [pkg/sim/2d/hash2d.blood](file:///home/abdellah/Projects/rome/pkg/sim/2d/hash2d.blood) (متحقق ضد oracle على 32 شعاعاً عشوائياً)، ومشاركة `for_each_open_world_visual` بين `apps/demo/ship` و`apps/demo/dev`، وإضافة `pick_point` و`capture_frame` (`Offscreen Vulkan`) في `apps/demo/dev`.
+    - **إثبات التشغيل الذاتي الحي بلا شاشة (`env -u DISPLAY -u WAYLAND_DISPLAY ./release/rome_mini_dev`):** `95` tick لعب حقيقي في `387 µs` (`3` قتلى، عبور قطاع)، `bench_ticks` (`200` tick): `sim = 4.44 µs/tick`, `gather = 0.55 µs/tick`, **`0 allocs / 0 copies`**، `verify_replay` (`295` tick): **`100%` تطابق بتّي**، `capture_frame` (`640×360` + `DebugOverlay`): `render = 1.07 ms`, `PNG encode = 2.55 ms` (`901 KiB`, مُتحقق بـ `file` ومفحوص بصرياً فعلياً) | **`64/64` اختباراً ناجحاً** (debug و`--release` بعد فصل `2d/3d`)، `0` lint، `0` دورات تبعية في `blood map --deps`.
 
 **بوابة العبور للخطوة 4.1 + تأمين الأساس:**
 - [x] `blood check --all-errors`، `blood lint` (`0` ملاحظات)، و`blood map --deps` يثبت عزل `pkg/host` التام عن `tools/*`.
@@ -169,4 +168,4 @@ rome/
 ---
 
 ## ممنوعات دائمة
-لا محرر بشري مرئي ولا `patch`/`undo` لتعديل حقول الكود/المشهد حياً عبر RPC، لا ترميز `PNG` أو كود وكيل أو أدوات تطوير داخل `pkg/*`، لا تبعية من `pkg/*` أو ثنائيات الشحن (`apps/demo`, `apps/mini_game`) إلى `tools/*`، لا مُجدول Bevy وقت التشغيل، لا `dyn` أو `TypeId`، لا توزيع أحمال صغيرة على خيوط («6 بطاطا»)، لا `allow_ffi` خارج `pkg/host`، لا `str`/`JSON`/`f64` في الجداول الساخنة، لا ساعة نظام ولا `tick` ثابت داخل المحرك، ولا ادعاء أداء بلا أرقام مقيسة.
+لا محرر بشري مرئي ولا `patch`/`undo` لتعديل حقول الكود/المشهد حياً عبر RPC، لا ترميز `PNG` أو كود وكيل أو أدوات تطوير داخل `pkg/*`، لا تبعية من `pkg/*` أو ثنائيات الشحن (`apps/demo/ship`, `apps/mini/ship`) إلى `tools/*`، لا خلط بين مسارات `2d/` و`3d/`، لا مُجدول Bevy وقت التشغيل، لا `dyn` أو `TypeId`، لا توزيع أحمال صغيرة على خيوط («6 بطاطا»)، لا `allow_ffi` خارج `pkg/host`، لا `str`/`JSON`/`f64` في الجداول الساخنة، لا ساعة نظام ولا `tick` ثابت داخل المحرك، ولا ادعاء أداء بلا أرقام مقيسة.

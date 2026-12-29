@@ -5,11 +5,11 @@ Verified notes from `blood guide`, stdlib source inspection (`std/soa.blood`, `s
 ## Workspace & Packages
 
 - Use `pkg/` (engine), `tools/` (optional removable dev/3rd-party tools), `apps/` (games) and dot-namespaced names (`rome.core`, `rome.sim`, `rome.host`, `rome.agent`).
-- `Workspace { toolchain: "0.0.26", members: ["pkg/*", "tools/*", "apps/*"] }`.
+- `Workspace { toolchain: "0.0.26", members: ["pkg/*", "tools/*", "apps/**"] }`. Internal subfolders (`pkg/core/{storage,determinism,execution,tests}`, `pkg/sim/{shared,2d,3d,tests}`, `tools/agent/{semantic,interactive,tests}`) keep parent namespaces without extra manifests and keep `blood map --deps` acyclic (`0` cycles).
 - `blood daemon` was removed in `0.0.26`; `blood check`, `blood test`, `blood bench`, and `blood lint` auto-sync disk directly.
 - Manifest (`package.blood`): always set explicit `caps: []` on pure packages; omitting `caps` allows all host capabilities.
 - Host capability set: `.Fs .Net .Process .Env .Stdio .Tty .Clock .Random .Db .Scheduler`.
-- **Verified capability rule (`blood guide packages`):** `caps` limits what a package may `provide`, what its `main`s may need, and what it grants to deps — it does **not** restrict caller-passed effects (`needs { std.tasks.Tasks }`). Therefore `pkg/core/parallel.blood` stays inside `rome.core` (`caps: []`) with per-function `needs { std.tasks.Tasks }`, while `main`/tests provide `std.tasks.PoolTasks` (or `Deterministic`).
+- **Verified capability rule (`blood guide packages`):** `caps` limits what a package may `provide`, what its `main`s may need, and what it grants to deps — it does **not** restrict caller-passed effects (`needs { std.tasks.Tasks }`). Therefore `pkg/core/execution/parallel.blood` stays inside `rome.core` (`caps: []`) with per-function `needs { std.tasks.Tasks }`, while `main`/tests provide `std.tasks.PoolTasks` (or `Deterministic`).
 - `std.perf.now_ns()` requires **no** `.Clock` capability.
 - `blood build` in `0.0.26` supports `--export-rt`, `--dev --emit dylib --state-type`, and `--emit staticlib --emit-header` (do NOT build dylib hot-reload infrastructure prematurely before real workflow need).
 
@@ -68,7 +68,7 @@ Verified notes from `blood guide`, stdlib source inspection (`std/soa.blood`, `s
 - **Discard & structural traits:** plain `<T>` on `fn`/`impl`/`trait` implicitly requires `Discard` (`?Discard` accepts linear values). `.clone()` is built in — never derive `Clone` and never `impl` `std.Clone`, `std.Copy`, or `Discard`.
 - **No `as`, no arithmetic overloads, no implicit sharing:** use explicit conversions (`x.to_u64()`, `x.to_u32()`, `x.to_f32()`, `x.to_i64()`).
 - **No `Vec.iter()` / `Map.iter()`:** use `for x in v`, `for_each`, `map`/`filter`/`fold`.
-- **No Cargo-style `features`:** exclude dev-only deps (`tools/agent`) from shipping builds via separate thin wrapper packages (`apps/demo` vs `apps/demo_dev`).
+- **No Cargo-style `features`:** exclude dev-only deps (`tools/agent`) from shipping builds via separate thin wrapper packages (`apps/demo/ship` vs `apps/demo/dev`, `apps/mini/ship` vs `apps/mini/dev`).
 - **Maps:** `std.SecureMap.new()` requires `std.sys.Random`; use deterministic `Map.new<K, V>()` inside `caps: []` packages when keys are bounded/local.
 
 ## Verified Syntax, Ownership & Lint Rules

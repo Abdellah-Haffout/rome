@@ -1,0 +1,95 @@
+namespace rome.sim.sector
+
+/// Signed integer 3D sector coordinate.
+@derive(Copy, Eq, Hash, Show)
+pub struct Coord3D {
+    pub sx: i32,
+    pub sy: i32,
+    pub sz: i32,
+}
+
+/// High-precision 3D open-world position: integer sector + local `f32` in `[0, sector_size)`.
+@derive(Copy, Eq, Show)
+pub struct Pos3D {
+    pub coord: Coord3D,
+    pub lx: f32,
+    pub ly: f32,
+    pub lz: f32,
+}
+
+pub fn Coord3D.new(sx: i32, sy: i32, sz: i32) -> Coord3D {
+    Coord3D { sx, sy, sz }
+}
+
+/// Chebyshev sector distance (ring distance) between two 3D sectors.
+@inline
+pub fn Coord3D.chebyshev_dist(a: Coord3D, b: Coord3D) -> i64 {
+    let dx: i64 = abs_diff_i32(a.sx, b.sx)
+    let dy: i64 = abs_diff_i32(a.sy, b.sy)
+    let dz: i64 = abs_diff_i32(a.sz, b.sz)
+    let m: i64 = if dx >= dy { dx } else { dy }
+    if m >= dz { m } else { dz }
+}
+
+/// Deterministic 64-bit hash key for a 3D sector coordinate.
+@inline
+pub fn Coord3D.hash_u64(c: Coord3D) -> u64 {
+    let h0: u64 = c.sx.to_u32().to_u64().wrapping_mul(0x9E3779B97F4A7C15u64)
+    let h1: u64 = c.sy.to_u32().to_u64().wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let h2: u64 = c.sz.to_u32().to_u64().wrapping_mul(0x94D049BB133111EBu64)
+    let z: u64 = h0 ^ h1 ^ h2
+    z ^ (z >> 31u64)
+}
+
+pub fn Pos3D.new(sx: i32, sy: i32, sz: i32, lx: f32, ly: f32, lz: f32) -> Pos3D {
+    Pos3D { coord: Coord3D { sx, sy, sz }, lx, ly, lz }
+}
+
+/// Wraps local coordinates back into `[0, sector_size)` and adjusts `(sx, sy, sz)` on boundary crossings.
+@inline
+pub fn Pos3D.normalize(p: Pos3D, sector_size: f32) -> Pos3D {
+    let inv: f32 = 1.0f32 / sector_size
+    let (nsx, nlx) = normalize_axis(p.coord.sx, p.lx, sector_size, inv)
+    let (nsy, nly) = normalize_axis(p.coord.sy, p.ly, sector_size, inv)
+    let (nsz, nlz) = normalize_axis(p.coord.sz, p.lz, sector_size, inv)
+    Pos3D { coord: Coord3D { sx: nsx, sy: nsy, sz: nsz }, lx: nlx, ly: nly, lz: nlz }
+}
+
+/// Converts a 3D sector position into local `f32` space relative to `origin` (`Floating Origin`).
+@inline
+pub fn Pos3D.relative_to(p: Pos3D, origin: Coord3D, sector_size: f32) -> (f32, f32, f32) {
+    let dx: f32 = (p.coord.sx.to_i64() - origin.sx.to_i64()).to_f32()
+    let dy: f32 = (p.coord.sy.to_i64() - origin.sy.to_i64()).to_f32()
+    let dz: f32 = (p.coord.sz.to_i64() - origin.sz.to_i64()).to_f32()
+    (
+        std.f32.fma(dx, sector_size, p.lx),
+        std.f32.fma(dy, sector_size, p.ly),
+        std.f32.fma(dz, sector_size, p.lz),
+    )
+}
+
+/// Classifies a 3D sector into `Active`, `Mid`, or `Sleep` relative to `focus`.
+@inline
+pub fn Config.classify_3d(config: Config, focus: Coord3D, target: Coord3D) -> Lod {
+    let d: i64 = Coord3D.chebyshev_dist(focus, target)
+    if d <= config.active_radius.to_i64() {
+        Lod.Active
+    } else if d <= config.mid_radius.to_i64() {
+        Lod.Mid
+    } else {
+        Lod.Sleep
+    }
+}
+
+/// Returns the world-space AABB `(min_x, min_y, min_z, max_x, max_y, max_z)` of `target` relative to `origin`.
+@inline
+pub fn bounds_3d_relative(
+    target: Coord3D,
+    origin: Coord3D,
+    sector_size: f32,
+) -> (f32, f32, f32, f32, f32, f32) {
+    let min_x: f32 = (target.sx.to_i64() - origin.sx.to_i64()).to_f32() * sector_size
+    let min_y: f32 = (target.sy.to_i64() - origin.sy.to_i64()).to_f32() * sector_size
+    let min_z: f32 = (target.sz.to_i64() - origin.sz.to_i64()).to_f32() * sector_size
+    (min_x, min_y, min_z, min_x + sector_size, min_y + sector_size, min_z + sector_size)
+}

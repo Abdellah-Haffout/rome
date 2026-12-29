@@ -1,0 +1,163 @@
+namespace rome.sim.bvh
+
+/// Max items stored per BVH leaf (`4` cuts node count ~4x and boosts cache density).
+pub const LEAF_SIZE: u32 = 4u32
+
+// ============================================================================
+// Morton code helpers (30-bit: 15+15 in 2D, 10+10+10 in 3D) & 0-alloc Radix Sort
+// ============================================================================
+
+/// Deterministic, stable, zero-allocation 4-pass 8-bit LSD Radix Sort over `(keys, idxs)`.
+/// After 4 even passes, sorted results live back in `keys_a` and `idx_a`.
+priv fn radix_sort_morton(
+    mut keys_a: [u32],
+    mut idx_a: [u32],
+    mut keys_b: [u32],
+    mut idx_b: [u32],
+    n: u64,
+) {
+    if n <= 1u64
+        || keys_a.len() < n
+        || idx_a.len() < n
+        || keys_b.len() < n
+        || idx_b.len() < n
+    {
+        return
+    }
+    let counts: [u32; 256] = [0u32; 256]
+
+    // Pass 0 (bits 0..7): a -> b
+    for b in 0u64..256u64 { counts[b] = 0u32 }
+    for i in 0u64..n {
+        let d: u64 = (keys_a[i] & 255u32).to_u64()
+        counts[d] = counts[d].wrapping_add(1u32)
+    }
+    let sum: u32 = 0u32
+    for b in 0u64..256u64 {
+        let c: u32 = counts[b]
+        counts[b] = sum
+        sum = sum.wrapping_add(c)
+    }
+    for i in 0u64..n {
+        let k: u32 = keys_a[i]
+        let d: u64 = (k & 255u32).to_u64()
+        let dst: u64 = counts[d].to_u64()
+        counts[d] = counts[d].wrapping_add(1u32)
+        if dst < n {
+            keys_b[dst] = k
+            idx_b[dst] = idx_a[i]
+        }
+    }
+
+    // Pass 1 (bits 8..15): b -> a
+    for b in 0u64..256u64 { counts[b] = 0u32 }
+    for i in 0u64..n {
+        let d: u64 = ((keys_b[i] >> 8u32) & 255u32).to_u64()
+        counts[d] = counts[d].wrapping_add(1u32)
+    }
+    sum = 0u32
+    for b in 0u64..256u64 {
+        let c: u32 = counts[b]
+        counts[b] = sum
+        sum = sum.wrapping_add(c)
+    }
+    for i in 0u64..n {
+        let k: u32 = keys_b[i]
+        let d: u64 = ((k >> 8u32) & 255u32).to_u64()
+        let dst: u64 = counts[d].to_u64()
+        counts[d] = counts[d].wrapping_add(1u32)
+        if dst < n {
+            keys_a[dst] = k
+            idx_a[dst] = idx_b[i]
+        }
+    }
+
+    // Pass 2 (bits 16..23): a -> b
+    for b in 0u64..256u64 { counts[b] = 0u32 }
+    for i in 0u64..n {
+        let d: u64 = ((keys_a[i] >> 16u32) & 255u32).to_u64()
+        counts[d] = counts[d].wrapping_add(1u32)
+    }
+    sum = 0u32
+    for b in 0u64..256u64 {
+        let c: u32 = counts[b]
+        counts[b] = sum
+        sum = sum.wrapping_add(c)
+    }
+    for i in 0u64..n {
+        let k: u32 = keys_a[i]
+        let d: u64 = ((k >> 16u32) & 255u32).to_u64()
+        let dst: u64 = counts[d].to_u64()
+        counts[d] = counts[d].wrapping_add(1u32)
+        if dst < n {
+            keys_b[dst] = k
+            idx_b[dst] = idx_a[i]
+        }
+    }
+
+    // Pass 3 (bits 24..31): b -> a
+    for b in 0u64..256u64 { counts[b] = 0u32 }
+    for i in 0u64..n {
+        let d: u64 = ((keys_b[i] >> 24u32) & 255u32).to_u64()
+        counts[d] = counts[d].wrapping_add(1u32)
+    }
+    sum = 0u32
+    for b in 0u64..256u64 {
+        let c: u32 = counts[b]
+        counts[b] = sum
+        sum = sum.wrapping_add(c)
+    }
+    for i in 0u64..n {
+        let k: u32 = keys_b[i]
+        let d: u64 = ((k >> 24u32) & 255u32).to_u64()
+        let dst: u64 = counts[d].to_u64()
+        counts[d] = counts[d].wrapping_add(1u32)
+        if dst < n {
+            keys_a[dst] = k
+            idx_a[dst] = idx_b[i]
+        }
+    }
+}
+
+/// Binary searches sorted Morton range `[start..end)` for the first key whose `bit` is 1.
+@inline
+priv fn find_morton_split(keys: [u32], start: u32, end: u32, bit_in: i32) -> (u32, i32) {
+    let k_len: u64 = keys.len()
+    let b: i32 = bit_in
+    while b >= 0i32 {
+        let mask: u32 = 1u32 << b.to_u32()
+        let s_u64: u64 = start.to_u64()
+        let last_u64: u64 = end.wrapping_sub(1u32).to_u64()
+        if s_u64 >= k_len || last_u64 >= k_len {
+            return (start.wrapping_add(end.wrapping_sub(start) >> 1u32), -1i32)
+        }
+        let first_bit: u32 = keys[s_u64] & mask
+        let last_bit: u32 = keys[last_u64] & mask
+        if first_bit != last_bit {
+            let lo: u32 = start
+            let hi: u32 = end
+            while lo < hi {
+                let mid: u32 = lo.wrapping_add(hi.wrapping_sub(lo) >> 1u32)
+                let mid_u64: u64 = mid.to_u64()
+                if mid_u64 < k_len && (keys[mid_u64] & mask) == 0u32 {
+                    lo = mid.wrapping_add(1u32)
+                } else {
+                    hi = mid
+                }
+            }
+            return (lo, b - 1i32)
+        }
+        b = b - 1i32
+    }
+    (start.wrapping_add(end.wrapping_sub(start) >> 1u32), -1i32)
+}
+
+@inline
+priv fn safe_inv_dir(d: f32) -> f32 {
+    if std.f32.abs(d) < 0.0000001f32 {
+        if d < 0.0f32 { -10000000.0f32 } else { 10000000.0f32 }
+    } else {
+        1.0f32 / d
+    }
+}
+
