@@ -1,0 +1,230 @@
+namespace rome.core
+
+/// Fixed header size in bytes per tick record in `InputLog`:
+/// 8-byte `tick: u64` (LE) + 8-byte `dt_ns: u64` (LE).
+pub const INPUT_HEADER_BYTES: u64 = 16u64
+
+/// Tick timing policy chosen by each game (never hardcoded in `rome.core`).
+@derive(Copy, Eq, Show)
+pub enum ClockMode {
+    Fixed { dt_ns: u64 },
+    Variable { min_dt_ns: u64, max_dt_ns: u64 },
+}
+
+/// Deterministic integer-nanosecond simulation clock (`rome.core.SimClock`).
+/// Note: Blood stdlib also defines `std.tasks.SimClock`; always qualify `rome.core.SimClock`.
+@derive(Copy, Eq, Show)
+pub struct SimClock {
+    pub tick: u64,
+    pub dt_ns: u64,
+    pub sim_time_ns: u64,
+    pub mode: ClockMode,
+}
+
+pub fn SimClock.fixed(dt_ns: u64) -> SimClock {
+    let safe_dt: u64 = if dt_ns == 0u64 { 1u64 } else { dt_ns }
+    SimClock {
+        tick: 0u64,
+        dt_ns: safe_dt,
+        sim_time_ns: 0u64,
+        mode: ClockMode.Fixed { dt_ns: safe_dt },
+    }
+}
+
+pub fn SimClock.variable(min_dt_ns: u64, max_dt_ns: u64) -> SimClock {
+    let lo: u64 = if min_dt_ns == 0u64 { 1u64 } else { min_dt_ns }
+    let hi: u64 = if max_dt_ns < lo { lo } else { max_dt_ns }
+    SimClock {
+        tick: 0u64,
+        dt_ns: lo,
+        sim_time_ns: 0u64,
+        mode: ClockMode.Variable { min_dt_ns: lo, max_dt_ns: hi },
+    }
+}
+
+/// Derives `dt: f32` in seconds once per tick from integer nanoseconds (no accumulated float drift).
+@inline
+pub fn SimClock.dt_f32(c: SimClock) -> f32 {
+    c.dt_ns.to_f32() / 1000000000.0f32
+}
+
+/// Resolves a host-proposed frame delta against the current `ClockMode`.
+@inline
+pub fn SimClock.resolve_dt_ns(c: SimClock, requested_dt_ns: u64) -> u64 {
+    match c.mode {
+        ClockMode.Fixed { dt_ns } => dt_ns,
+        ClockMode.Variable { min_dt_ns, max_dt_ns } => {
+            std.num.clamp(requested_dt_ns, min_dt_ns, max_dt_ns)
+        }
+    }
+}
+
+/// Advances the clock by a recorded `dt_ns` from `InputLog` and returns `dt: f32`.
+@inline
+pub fn SimClock.advance(mut c: SimClock, dt_ns: u64) -> f32 {
+    c.tick = c.tick + 1u64
+    c.dt_ns = dt_ns
+    c.sim_time_ns = c.sim_time_ns + dt_ns
+    c.dt_f32()
+}
+
+/// Changes `ClockMode` explicitly between ticks only.
+pub fn SimClock.set_mode(mut c: SimClock, mode: ClockMode) {
+    match mode {
+        ClockMode.Fixed { dt_ns } => {
+            let safe_dt: u64 = if dt_ns == 0u64 { 1u64 } else { dt_ns }
+            c.mode = ClockMode.Fixed { dt_ns: safe_dt }
+        }
+        ClockMode.Variable { min_dt_ns, max_dt_ns } => {
+            let lo: u64 = if min_dt_ns == 0u64 { 1u64 } else { min_dt_ns }
+            let hi: u64 = if max_dt_ns < lo { lo } else { max_dt_ns }
+            c.mode = ClockMode.Variable { min_dt_ns: lo, max_dt_ns: hi }
+        }
+    }
+}
+
+/// Decoded 16-byte header of one tick entry in `InputLog`.
+@derive(Copy, Eq, Show)
+pub struct InputHeader {
+    pub tick: u64,
+    pub dt_ns: u64,
+}
+
+/// Errors produced by bounded, zero-allocation `InputLog` operations.
+@derive(Copy, Eq, Show)
+pub enum InputLogError {
+    BufferFull { needed: u64, cap: u64 },
+    TickCapReached { cap: u64 },
+    TickOutOfRange { index: u64, len: u64 },
+    CorruptHeader { index: u64 },
+}
+
+/// Single pre-allocated binary byte arena storing per-tick `[tick: u64 LE, dt_ns: u64 LE, payload...]`.
+/// Unified deterministic input path for live host, agent `step`, and `replay` with zero allocs.
+pub struct InputLog {
+    priv bytes: Vec<u8>,
+    priv record_offsets: Vec<u64>,
+    priv tick_cap: u64,
+    priv byte_cap: u64,
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xFFu64).to_u8())
+    out.push(((v >> 8u64) & 0xFFu64).to_u8())
+    out.push(((v >> 16u64) & 0xFFu64).to_u8())
+    out.push(((v >> 24u64) & 0xFFu64).to_u8())
+    out.push(((v >> 32u64) & 0xFFu64).to_u8())
+    out.push(((v >> 40u64) & 0xFFu64).to_u8())
+    out.push(((v >> 48u64) & 0xFFu64).to_u8())
+    out.push(((v >> 56u64) & 0xFFu64).to_u8())
+}
+
+priv fn read_u64_le(src: [u8], at: u64) -> u64 {
+    let b0: u64 = src[at].to_u64()
+    let b1: u64 = src[at + 1u64].to_u64() << 8u64
+    let b2: u64 = src[at + 2u64].to_u64() << 16u64
+    let b3: u64 = src[at + 3u64].to_u64() << 24u64
+    let b4: u64 = src[at + 4u64].to_u64() << 32u64
+    let b5: u64 = src[at + 5u64].to_u64() << 40u64
+    let b6: u64 = src[at + 6u64].to_u64() << 48u64
+    let b7: u64 = src[at + 7u64].to_u64() << 56u64
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+pub fn InputLog.with_capacity(tick_cap: u64, byte_cap: u64) -> InputLog {
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(tick_cap + 1u64)
+    offsets.push(0u64)
+    InputLog {
+        bytes: Vec.with_capacity_u8(byte_cap),
+        record_offsets: offsets,
+        tick_cap,
+        byte_cap,
+    }
+}
+
+pub fn InputLog.len(log: InputLog) -> u64 {
+    log.record_offsets.len() - 1u64
+}
+
+pub fn InputLog.is_empty(log: InputLog) -> bool {
+    log.len() == 0u64
+}
+
+pub fn InputLog.byte_len(log: InputLog) -> u64 {
+    log.bytes.len()
+}
+
+pub fn InputLog.tick_cap(log: InputLog) -> u64 {
+    log.tick_cap
+}
+
+pub fn InputLog.byte_cap(log: InputLog) -> u64 {
+    log.byte_cap
+}
+
+pub fn InputLog.raw_bytes_view(log: InputLog) -> [u8] {
+    log.bytes.view_of()
+}
+
+pub fn InputLog.clear(mut log: InputLog) {
+    log.bytes.clear()
+    log.record_offsets.truncate(1u64)
+    log.record_offsets[0u64] = 0u64
+}
+
+/// Appends one tick record (16-byte LE header + opaque game payload bytes) with zero heap allocations.
+pub fn InputLog.push_tick(
+    mut log: InputLog,
+    tick: u64,
+    dt_ns: u64,
+    payload: [u8],
+) fails { InputLogError } {
+    let count: u64 = log.len()
+    if count >= log.tick_cap {
+        fail InputLogError.TickCapReached { cap: log.tick_cap }
+    }
+    let payload_len: u64 = payload.len()
+    let needed: u64 = log.bytes.len() + INPUT_HEADER_BYTES + payload_len
+    if needed > log.byte_cap {
+        fail InputLogError.BufferFull { needed, cap: log.byte_cap }
+    }
+    push_u64_le(mut log.bytes, tick)
+    push_u64_le(mut log.bytes, dt_ns)
+    if payload_len > 0u64 {
+        log.bytes.push_bytes(payload)
+    }
+    log.record_offsets.push(log.bytes.len())
+}
+
+/// Decodes the 16-byte header of tick record `index` in O(1) with zero allocations.
+pub fn InputLog.header_at(log: InputLog, index: u64) -> InputHeader fails { InputLogError } {
+    let count: u64 = log.len()
+    if index >= count {
+        fail InputLogError.TickOutOfRange { index, len: count }
+    }
+    let start: u64 = log.record_offsets[index]
+    let end: u64 = log.record_offsets[index + 1u64]
+    if end < start + INPUT_HEADER_BYTES {
+        fail InputLogError.CorruptHeader { index }
+    }
+    let src: [u8] = log.bytes.view_of()
+    InputHeader {
+        tick: read_u64_le(src, start),
+        dt_ns: read_u64_le(src, start + 8u64),
+    }
+}
+
+/// Returns a zero-copy read-only byte slice of the opaque game payload for tick record `index`.
+pub fn InputLog.payload_at(log: InputLog, index: u64) -> [u8] fails { InputLogError } {
+    let count: u64 = log.len()
+    if index >= count {
+        fail InputLogError.TickOutOfRange { index, len: count }
+    }
+    let start: u64 = log.record_offsets[index]
+    let end: u64 = log.record_offsets[index + 1u64]
+    if end < start + INPUT_HEADER_BYTES {
+        fail InputLogError.CorruptHeader { index }
+    }
+    let payload_start: u64 = start + INPUT_HEADER_BYTES
+    log.bytes.view_of()[payload_start..end]
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "demo.game"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler, .Stdio]
+    deps: [
+        Dep { name: "rome.core", caps: [] }
+        Dep { name: "rome.sim", caps: [] }
+    ]
+}

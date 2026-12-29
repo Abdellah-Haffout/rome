@@ -1,0 +1,78 @@
+---
+name: rome-step-gate
+description: >-
+  Mandatory gate before ANY next step in the Rome engine workspace. Use before
+  proposing, starting, or executing a design change, ROADMAP or skill edit, new
+  file, code change, refactor, dependency, benchmark change, or phase transition.
+  Verifies that the step is sound, will not break later phases, and stays within
+  the engine's pure-hardware, transparent-surface, zero-editor philosophy, then
+  asks the user for explicit confirmation before acting.
+---
+
+# Rome Step Gate (Verify & Re-Ask Before Every Next Step)
+
+Never rush into the next step in `Rome`. Before starting or executing any
+meaningful step, run this gate, surface honest risks, and **ask the user for
+explicit confirmation before acting**.
+
+## When to Trigger
+
+Trigger this gate **before** any of the following:
+- Proposing or starting a new phase or sub-phase (`0a`, `0b`, `1`, `2a`, `2b`, `3`, `4`, post-`v0.1`).
+- Editing `ROADMAP.md`, skills, or architectural contracts.
+- Creating packages, modules, traits, core data structures, or public APIs.
+- Writing or refactoring code, adding dependencies, or changing benchmarks/scenarios.
+- Switching strategies after a compiler, benchmark, or design surprise.
+
+*Skip only for purely read-only inspection or answering a direct question with no edits or step execution.*
+
+## The Four Mandatory Checks
+
+Evaluate every proposed step against all four checks honestly (read `ROADMAP.md`
+and `../rome-engine/SKILL.md` whenever in doubt):
+
+1. **Is this step actually sound and timely? (صلاحية الخطوة وتوقيتها)**
+   - Does it belong to the active phase in `ROADMAP.md`?
+   - Does it have a **real live consumer now** (Iron Law #2), or is it premature AAA hype (like `pkg/assets` disk streaming for fake assets, `GPU compute culling`/`ID-buffer`, or audio without a playable game)?
+   - Is it placed in the right layer (`pkg/` shipping engine vs `tools/` removable dev/3rd-party plugin vs `apps/` game)?
+
+2. **Will it break or constrain later phases? (أثرها على المراحل اللاحقة)**
+   - **3-Layer Boundary & Transparency:** `pkg/*` (`core`, `sim`, `host`) and shipping `apps/demo` MUST NEVER depend on `tools/*` (`tools/agent` or any 3rd-party plugin). At the same time, `pkg/*` MUST remain **flexible and transparent** (clean zero-idle-cost read-only views, raw input/frame/pick hooks, compile-time reflectable `pub struct`s) so ANY third-party tool can mount on top and be unplugged cleanly.
+   - **Blood `0.0.26` verified realities:** no `dyn`, no `TypeId/Any`, no associated types, no generic trait methods, no capturing stored closures, no detached `@derive impl` syntax (use 1-field `@deriver` proxy structs in `tools/*` / `apps/*`), `@overflow(trap)` default, inclusive `a..=b` loop traps (use `a..b.wrapping_add(1u64)`), `f32x8` max float SIMD (`u64x4`/`u32x16` integer SIMD available), `Ffi.linux.c_sources` & `@ptr` slices, `pkg/gpu` has `Gpu.Sim` only (no Linux Vulkan backend yet).
+   - **Capability & FFI Isolation:** `caps: []` in `core`, `sim`, `agent`, `demo_game`; sole `allow_ffi: true` in `pkg/host`; `main`/dev window thread must never block on `stdio` (use background `Channel` in `apps/demo_dev`).
+   - **Determinism & Parallelism Contract:** dynamic `rome.core.SimClock` + `InputLog`, `f32x8.fma` + `std.f32.fma` tail, conditional `rome.core.parallel` (`DEFAULT_MIN_WORK = 65536`, `batch = 1` work-stealing, `TableChunk.scratch_*` ordered fold), `Entities.restore_raw`, raw on-demand `world_hash`, two-level `verify`.
+
+3. **Does it stay strictly within Rome's line and philosophy? (خط المحرك وفلسفته)**
+   - **#1 Pure Hardware (`pkg/*`):** zero heap allocs/copies in `tick`, no `str`/`Vec<str>`/`JSON`/`f64` in hot tables, no parallelizing trivial `< 50 µs` tasks, claims backed by `blood bench` + `--prove` + `--static` + `@budget`.
+   - **#2 Transparent Surface for Any Tool (`tools/*`):** any dev or third-party tool (`tools/agent`, external capture, profilers, telemetry) mounts cleanly on top of `pkg/*` and is 100% removable on ship.
+   - **#3 Zero Editor & Zero Tool Creep:** zero visual editor, zero hidden RPC `patch`/`undo` editor, zero engine-side PNG/screenshot capture, zero hardcoded game schema/tick rate in `pkg/*`.
+
+4. **What could go wrong, and what is still unverified? (المخاطر والافتراضات)**
+   - Call out any assumption not yet proven by the compiler, test, or benchmark.
+   - Note reversibility: is this cheap to undo, or does it lock in layout/APIs?
+   - If any check raises a concern, **propose a concrete fix or safer alternative** instead of hiding it.
+
+## Required Output & Confirmation Protocol
+
+Before executing the step, present a concise gate check (in the user's language):
+
+```text
+### بوابة التحقق قبل الخطوة: <اسم الخطوة>
+1. صلاحية الخطوة الآن: <تقييم مباشر>
+2. عدم كسر المراحل اللاحقة: <تقييم الأثر على المراحل القادمة وشفافية التركيب>
+3. الالتزام بخط المحرك وفلسفته: <النقاء العتادي / شفافية الأدوات / Zero Editor / العمومية>
+4. المخاطر أو البديل الأفضل: <الافتراضات غير المقيسة أو أي تحفظ>
+
+هل نعتمد هذه الخطوة وننفذها، أم نعدّلها أولاً؟
+```
+
+### Hard Stop Rule
+- **Wait for explicit user confirmation** before writing files, creating packages, changing dependencies, or advancing to the next phase.
+- Once the user confirms a specific step, execute that approved step cleanly without re-asking on every individual sub-edit inside it.
+- **Re-trigger the gate immediately** if scope expands, a compiler/benchmark surprise forces a design pivot, or the approved step finishes and a new step is next.
+
+## Forbidden Shortcuts
+- Never rubber-stamp all four checks and start editing in the same turn.
+- Never run this check *after* making the change.
+- Never wave away downstream breakage with "we will refactor it later."
+- Never silently introduce editor concepts (`patch`/`undo`, gizmos, inspectors), engine-side third-party features (screenshots, telemetry), Bevy-style runtime schedulers, speculative AAA subsystems without consumers, or unmeasured performance claims.

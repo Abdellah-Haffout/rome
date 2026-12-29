@@ -1,0 +1,1155 @@
+namespace rome.core
+
+// Test-only component schemas (strictly private to tests, never exported by rome.core).
+
+@derive(Copy, Eq, std.SoA)
+priv struct TestMoverRow {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+}
+
+@derive(Copy, Eq, std.SoA)
+priv struct TestStaticRow {
+    x: f32,
+    y: f32,
+    tag: u32,
+}
+
+impl Columns for TestMoverRow.SoA {
+    fn col_len(c: Self) -> u64 {
+        TestMoverRow.SoA.len(c)
+    }
+
+    fn col_swap_remove_row(mut c: Self, row: u64) fails { std.NotFound } {
+        let _removed: TestMoverRow = TestMoverRow.SoA.swap_remove(mut c, row)?
+    }
+
+    fn col_swap_remove_from(mut dst: Self, dst_row: u64, mut src: Self) fails { std.NotFound } {
+        let moved: TestMoverRow = match TestMoverRow.SoA.pop(mut src) {
+            .Some(v) => v,
+            .None => fail std.NotFound {},
+        }
+        TestMoverRow.SoA.set(mut dst, dst_row, move moved)?
+    }
+
+    fn col_truncate(mut c: Self, len: u64) {
+        TestMoverRow.SoA.truncate(mut c, len)
+    }
+
+    fn col_clear(mut c: Self) {
+        TestMoverRow.SoA.clear(mut c)
+    }
+}
+
+impl Columns for TestStaticRow.SoA {
+    fn col_len(c: Self) -> u64 {
+        TestStaticRow.SoA.len(c)
+    }
+
+    fn col_swap_remove_row(mut c: Self, row: u64) fails { std.NotFound } {
+        let _removed: TestStaticRow = TestStaticRow.SoA.swap_remove(mut c, row)?
+    }
+
+    fn col_swap_remove_from(mut dst: Self, dst_row: u64, mut src: Self) fails { std.NotFound } {
+        let moved: TestStaticRow = match TestStaticRow.SoA.pop(mut src) {
+            .Some(v) => v,
+            .None => fail std.NotFound {},
+        }
+        TestStaticRow.SoA.set(mut dst, dst_row, move moved)?
+    }
+
+    fn col_truncate(mut c: Self, len: u64) {
+        TestStaticRow.SoA.truncate(mut c, len)
+    }
+
+    fn col_clear(mut c: Self) {
+        TestStaticRow.SoA.clear(mut c)
+    }
+}
+
+priv const TABLE_MOVERS: u32 = 0u32
+priv const TABLE_STATICS: u32 = 1u32
+
+priv struct TestTwoTableWorld {
+    entities: Entities,
+    movers: Table<TestMoverRow.SoA>,
+    statics: Table<TestStaticRow.SoA>,
+    clock: SimClock,
+    seed: u64,
+}
+
+priv fn TestTwoTableWorld.with_caps(
+    mover_cap: u32,
+    static_cap: u32,
+    clock: SimClock,
+    seed: u64,
+) -> TestTwoTableWorld {
+    TestTwoTableWorld {
+        entities: Entities.with_capacity(mover_cap + static_cap),
+        movers: Table.with_capacity(
+            TABLE_MOVERS,
+            mover_cap,
+            move TestMoverRow.SoA.with_capacity(mover_cap.to_u64()),
+        ),
+        statics: Table.with_capacity(
+            TABLE_STATICS,
+            static_cap,
+            move TestStaticRow.SoA.with_capacity(static_cap.to_u64()),
+        ),
+        clock,
+        seed,
+    }
+}
+
+priv fn TestTwoTableWorld.world_hash(w: TestTwoTableWorld) -> u64 {
+    let h: WorldHasher = WorldHasher.new(w.seed)
+    h.write_clock(w.clock)
+    h.write_entities(w.entities)
+
+    h.write_table_header(w.movers)
+    let mv = w.movers.cols.view_of()
+    h.write_f32_slice_raw(mv.x)
+    h.write_f32_slice_raw(mv.y)
+    h.write_f32_slice_raw(mv.vx)
+    h.write_f32_slice_raw(mv.vy)
+
+    h.write_table_header(w.statics)
+    let sv = w.statics.cols.view_of()
+    h.write_f32_slice_raw(sv.x)
+    h.write_f32_slice_raw(sv.y)
+    h.write_u32_slice(sv.tag)
+
+    h.finish()
+}
+
+impl WorldAccess for TestTwoTableWorld {
+    fn table_count(w: Self) -> u32 {
+        let _ = w
+        2u32
+    }
+
+    fn table_len(w: Self, table_id: u32) -> u64 fails { TableError } {
+        match table_id {
+            0u32 => w.movers.len(),
+            1u32 => w.statics.len(),
+            _ => fail TableError.InvalidTable { table_id },
+        }
+    }
+
+    fn table_cap(w: Self, table_id: u32) -> u32 fails { TableError } {
+        match table_id {
+            0u32 => w.movers.entity_cap(),
+            1u32 => w.statics.entity_cap(),
+            _ => fail TableError.InvalidTable { table_id },
+        }
+    }
+
+    fn entity_at(w: Self, table_id: u32, row: u32) -> Option<Entity> fails { TableError } {
+        match table_id {
+            0u32 => w.movers.entity_at(row.to_u64()),
+            1u32 => w.statics.entity_at(row.to_u64()),
+            _ => fail TableError.InvalidTable { table_id },
+        }
+    }
+
+    fn swap_remove_row(mut w: Self, table_id: u32, row: u32) -> SwapRemoveResult fails { TableError } {
+        match table_id {
+            0u32 => w.movers.swap_remove(row)?,
+            1u32 => w.statics.swap_remove(row)?,
+            _ => fail TableError.InvalidTable { table_id },
+        }
+    }
+}
+
+// Hot leaf integration kernels (no @budget on hot leaves; @budget goes on private test wrappers).
+
+priv fn step_movers_scalar(mut cols: TestMoverRow.SoA, dt: f32) {
+    let v: TestMoverRow.SoA.View = cols.view_of_mut()
+    let n: u64 = v.x.len()
+    if v.y.len() < n || v.vx.len() < n || v.vy.len() < n {
+        return
+    }
+    for i in 0u64..n {
+        v.x[i] = v.x[i] + v.vx[i] * dt
+        v.y[i] = v.y[i] + v.vy[i] * dt
+    }
+}
+
+priv fn step_movers_f32x4_fma(mut cols: TestMoverRow.SoA, dt: f32) {
+    let v: TestMoverRow.SoA.View = cols.view_of_mut()
+    let n: u64 = v.x.len()
+    if v.y.len() < n || v.vx.len() < n || v.vy.len() < n {
+        return
+    }
+    let vdt = std.simd.f32x4.splat(dt)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let px = std.simd.f32x4.load_slice(v.x, i)
+        let py = std.simd.f32x4.load_slice(v.y, i)
+        let vx = std.simd.f32x4.load_slice(v.vx, i)
+        let vy = std.simd.f32x4.load_slice(v.vy, i)
+        let nx = std.simd.f32x4.fma(vx, vdt, px)
+        let ny = std.simd.f32x4.fma(vy, vdt, py)
+        std.simd.f32x4.store_slice(nx, mut v.x, i)
+        std.simd.f32x4.store_slice(ny, mut v.y, i)
+        i = i + 4u64
+    }
+    while i < n {
+        v.x[i] = std.f32.fma(v.vx[i], dt, v.x[i])
+        v.y[i] = std.f32.fma(v.vy[i], dt, v.y[i])
+        i = i + 1u64
+    }
+}
+
+priv fn step_movers_f32x8_fma_tail(mut cols: TestMoverRow.SoA, dt: f32) {
+    let v: TestMoverRow.SoA.View = cols.view_of_mut()
+    let n: u64 = v.x.len()
+    if v.y.len() < n || v.vx.len() < n || v.vy.len() < n {
+        return
+    }
+    let vdt = std.simd.f32x8.splat(dt)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let px = std.simd.f32x8.load_slice(v.x, i)
+        let py = std.simd.f32x8.load_slice(v.y, i)
+        let vx = std.simd.f32x8.load_slice(v.vx, i)
+        let vy = std.simd.f32x8.load_slice(v.vy, i)
+        let nx = std.simd.f32x8.fma(vx, vdt, px)
+        let ny = std.simd.f32x8.fma(vy, vdt, py)
+        std.simd.f32x8.store_slice(nx, mut v.x, i)
+        std.simd.f32x8.store_slice(ny, mut v.y, i)
+        i = i + 8u64
+    }
+    while i < n {
+        v.x[i] = std.f32.fma(v.vx[i], dt, v.x[i])
+        v.y[i] = std.f32.fma(v.vy[i], dt, v.y[i])
+        i = i + 1u64
+    }
+}
+
+priv fn step_movers_f32x8_fma_padded(mut cols: TestMoverRow.SoA, dt: f32) {
+    let v: TestMoverRow.SoA.View = cols.view_of_mut()
+    let n: u64 = v.x.len()
+    if v.y.len() < n || v.vx.len() < n || v.vy.len() < n {
+        return
+    }
+    let vdt = std.simd.f32x8.splat(dt)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let px = std.simd.f32x8.load_slice(v.x, i)
+        let py = std.simd.f32x8.load_slice(v.y, i)
+        let vx = std.simd.f32x8.load_slice(v.vx, i)
+        let vy = std.simd.f32x8.load_slice(v.vy, i)
+        let nx = std.simd.f32x8.fma(vx, vdt, px)
+        let ny = std.simd.f32x8.fma(vy, vdt, py)
+        std.simd.f32x8.store_slice(nx, mut v.x, i)
+        std.simd.f32x8.store_slice(ny, mut v.y, i)
+        i = i + 8u64
+    }
+}
+
+priv fn fill_movers_table(n: u32) -> Table<TestMoverRow.SoA> fails { TableError } {
+    let t: Table<TestMoverRow.SoA> = Table.with_capacity(
+        TABLE_MOVERS,
+        n,
+        move TestMoverRow.SoA.with_capacity(n.to_u64()),
+    )
+    for i in 0u32..n {
+        let fi: f32 = i.to_f32()
+        let ent = Entity.new(i, 1u32)
+        let _row = t.push_with(ent) { mut cols =>
+            cols.push(TestMoverRow {
+                x: fi * 0.25f32,
+                y: fi * -0.5f32,
+                vx: 1.5f32,
+                vy: -0.75f32,
+            })
+        }?
+    }
+    t
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_step_100k_full_tick(
+    mut w: TestTwoTableWorld,
+    log: InputLog,
+    tick_idx: u64,
+) -> PerfDelta fails { InputLogError } {
+    let probe = PerfProbe.start()
+    w.movers.begin_tick_changes()
+    w.statics.begin_tick_changes()
+    let hdr = log.header_at(tick_idx)?
+    let _payload = log.payload_at(tick_idx)?
+    let dt = w.clock.advance(hdr.dt_ns)
+    step_movers_f32x8_fma_tail(mut w.movers.cols, dt)
+    w.movers.mark_all_dirty()
+    probe.stop()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_world_ops(mut w: TestTwoTableWorld) -> (u64, SwapRemoveResult) fails { TableError } {
+    let before = total_live_entities(w)?
+    let res = remove_at(mut w, Location.new(TABLE_MOVERS, 1u32))?
+    (before, res)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_hash_and_input_ops(
+    w: TestTwoTableWorld,
+    mut log: InputLog,
+    payload: [u8],
+) -> u64 fails { InputLogError } {
+    log.push_tick(w.clock.tick, w.clock.dt_ns, payload)?
+    w.world_hash()
+}
+
+// ============================================================================
+// Phase 0a tests (preserved and updated for SpawnRejected + DirtyTracker)
+// ============================================================================
+
+test "entity packing and sentinel" {
+    let inv = Entity.invalid()
+    assert !inv.is_valid()
+    // Even generation is never a valid live handle.
+    assert !Entity.new(0u32, 0u32).is_valid()
+    assert !Entity.new(0u32, 2u32).is_valid()
+
+    let e = Entity.new(42u32, 7u32)
+    assert e.is_valid()
+    let raw = e.to_u64()
+    let back = Entity.from_u64(raw)
+    assert back == e
+}
+
+test "table push_with, locked swap_remove, dirty tracking, and SpawnRejected" {
+    let t: Table<TestMoverRow.SoA> = Table.with_capacity(
+        TABLE_MOVERS,
+        4u32,
+        move TestMoverRow.SoA.with_capacity(4u64),
+    )
+    assert t.is_empty()
+    assert t.table_id() == TABLE_MOVERS
+    assert t.entity_cap() == 4u32
+
+    for i in 0u32..4u32 {
+        let fi: f32 = i.to_f32()
+        let row = t.push_with(Entity.new(i, 1u32)) { mut cols =>
+            cols.push(TestMoverRow { x: fi * 10.0f32, y: fi, vx: 1.0f32, vy: 2.0f32 })
+        }?
+        assert row == i
+    }
+    assert t.len() == 4u64
+    assert t.spawned_view().len() == 4u64
+    assert t.dirty.dirty_count(t.len()) == 4u64
+
+    // Exceeding entity_cap fails deterministically with SpawnRejected and increments counter.
+    let cap_err = try {
+        let _r = t.push_with(Entity.new(99u32, 1u32)) { mut cols =>
+            cols.push(TestMoverRow { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 })
+        }?
+        false
+    } catch {
+        TableError.SpawnRejected { info } => {
+            info.table_id == TABLE_MOVERS
+                && info.cap == 4u32
+                && info.reason == SpawnRejectReason.TableCapReached
+        }
+        _ => ?,
+    }
+    assert cap_err
+    assert t.len() == 4u64
+    assert t.spawn_rejected_count() == 1u64
+
+    // Clear dirty bits before swap-remove to verify swap-remove dirty rule precisely.
+    t.begin_tick_changes()
+    assert t.dirty.dirty_count(t.len()) == 0u64
+    assert t.spawned_view().len() == 0u64
+
+    // Swap-remove middle row 1: entity 3 moves into row 1 -> row 1 MUST be marked dirty, row 3 cleared.
+    let res1 = t.swap_remove(1u32)?
+    assert res1.removed == Entity.new(1u32, 1u32)
+    assert res1.moved == .Some(Entity.new(3u32, 1u32))
+    assert res1.row == 1u32
+    assert t.len() == 3u64
+    assert t.entity_at(1u64) == .Some(Entity.new(3u32, 1u32))
+    assert t.dirty.is_row_dirty(1u64)
+    assert !t.dirty.is_row_dirty(3u64)
+    assert t.dirty.dirty_count(t.len()) == 1u64
+    assert t.despawned_view().len() == 1u64
+    assert t.despawned_view()[0u64] == Entity.new(1u32, 1u32)
+    let v = t.cols.view_of()
+    assert v.x[1u64] == 30.0f32
+    assert v.y[1u64] == 3.0f32
+
+    // Mark row 2 dirty, then swap-remove last row 2: moved is .None and row 2 bit MUST be cleared.
+    t.mark_row_dirty(2u64)
+    assert t.dirty.is_row_dirty(2u64)
+    let res2 = t.swap_remove(2u32)?
+    assert res2.removed == Entity.new(2u32, 1u32)
+    assert res2.moved == .None
+    assert t.len() == 2u64
+    assert !t.dirty.is_row_dirty(2u64)
+    assert t.dirty.is_row_dirty(1u64)
+    assert t.despawned_view().len() == 2u64
+
+    // Out-of-bounds swap-remove fails with RowOutOfBounds.
+    let oob_err = try {
+        let _r = t.swap_remove(5u32)?
+        false
+    } catch {
+        TableError.RowOutOfBounds { table_id, row, len } => {
+            table_id == TABLE_MOVERS && row == 5u32 && len == 2u64
+        }
+        _ => ?,
+    }
+    assert oob_err
+}
+
+test "table push_with detects row count mismatch" {
+    let t: Table<TestMoverRow.SoA> = Table.with_capacity(
+        TABLE_MOVERS,
+        4u32,
+        move TestMoverRow.SoA.with_capacity(4u64),
+    )
+    let mismatch = try {
+        let _r = t.push_with(Entity.new(0u32, 1u32)) { mut _cols => }?
+        false
+    } catch {
+        TableError.RowCountMismatch { table_id, expected, actual } => {
+            table_id == TABLE_MOVERS && expected == 1u64 && actual == 0u64
+        }
+        _ => ?,
+    }
+    assert mismatch
+    assert t.is_empty()
+}
+
+test "world_access two-table static dispatch with zero-alloc budget" {
+    let w = TestTwoTableWorld.with_caps(8u32, 8u32, SimClock.fixed(16666667u64), 0x5EEDu64)
+    for i in 0u32..3u32 {
+        let fi = i.to_f32()
+        let _r = w.movers.push_with(Entity.new(i, 1u32)) { mut cols =>
+            cols.push(TestMoverRow { x: fi, y: fi, vx: 1.0f32, vy: 1.0f32 })
+        }?
+    }
+    for j in 0u32..2u32 {
+        let fj = j.to_f32()
+        let _r = w.statics.push_with(Entity.new(100u32 + j, 3u32)) { mut cols =>
+            cols.push(TestStaticRow { x: fj, y: fj, tag: j + 10u32 })
+        }?
+    }
+
+    let (before, res) = guarded_world_ops(mut w)?
+    assert before == 5u64
+    assert res.removed == Entity.new(1u32, 1u32)
+    assert res.moved == .Some(Entity.new(2u32, 1u32))
+    assert total_live_entities(w)? == 4u64
+    assert WorldAccess.entity_at(w, TABLE_STATICS, 0u32)? == .Some(Entity.new(100u32, 3u32))
+
+    let bad_table = try {
+        let _n = WorldAccess.table_len(w, 99u32)?
+        false
+    } catch {
+        TableError.InvalidTable { table_id } => table_id == 99u32,
+        _ => ?,
+    }
+    assert bad_table
+}
+
+test "simd f32x4, f32x8 tail, and f32x8 padded are bit-identical across all 1005 rows" {
+    let n: u32 = 1005u32
+    let dt: f32 = 1.0f32 / 60.0f32
+
+    let t_scalar = fill_movers_table(n)?
+    let t_x4 = fill_movers_table(n)?
+    let t_x8_tail = fill_movers_table(n)?
+    let t_x8_pad = fill_movers_table(n)?
+    for _p in 0u32..3u32 {
+        t_x8_pad.cols.push(TestMoverRow { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 })
+    }
+
+    step_movers_scalar(mut t_scalar.cols, dt)
+    step_movers_f32x4_fma(mut t_x4.cols, dt)
+    step_movers_f32x8_fma_tail(mut t_x8_tail.cols, dt)
+    step_movers_f32x8_fma_padded(mut t_x8_pad.cols, dt)
+
+    let vs = t_scalar.cols.view_of()
+    let v4 = t_x4.cols.view_of()
+    let v8t = t_x8_tail.cols.view_of()
+    let v8p = t_x8_pad.cols.view_of()
+
+    for i in 0u64..n.to_u64() {
+        assert std.f32.to_bits(v4.x[i]) == std.f32.to_bits(v8t.x[i])
+        assert std.f32.to_bits(v4.y[i]) == std.f32.to_bits(v8t.y[i])
+        assert std.f32.to_bits(v8t.x[i]) == std.f32.to_bits(v8p.x[i])
+        assert std.f32.to_bits(v8t.y[i]) == std.f32.to_bits(v8p.y[i])
+    }
+
+    for i in 0u64..n.to_u64() {
+        let dx_t = v8t.x[i] - vs.x[i]
+        let dy_t = v8t.y[i] - vs.y[i]
+        assert dx_t > -0.0001f32 && dx_t < 0.0001f32
+        assert dy_t > -0.0001f32 && dy_t < 0.0001f32
+    }
+}
+
+test "hardware budget detects violations" {
+    let b = HardwareBudget.zero_alloc(1000u64)
+    let ok_delta = PerfDelta {
+        elapsed_ns: 500u64,
+        heap_allocs: 0u64,
+        heap_bytes: 0u64,
+        buffer_copies: 0u64,
+    }
+    b.verify(ok_delta)?
+
+    let bad_alloc = PerfDelta {
+        elapsed_ns: 500u64,
+        heap_allocs: 1u64,
+        heap_bytes: 64u64,
+        buffer_copies: 0u64,
+    }
+    let caught = try {
+        b.verify(bad_alloc)?
+        false
+    } catch {
+        BudgetViolation.HeapAllocsExceeded { actual, limit } => actual == 1u64 && limit == 0u64,
+        _ => ?,
+    }
+    assert caught
+}
+
+// ============================================================================
+// Phase 0b tests: Entities, gen retirement, SpawnRejected, DirtyBits,
+// SimClock, InputLog, CounterRng, WorldHasher, NaN check, 100k 0-alloc tick
+// ============================================================================
+
+test "entities gen retirement at u32 MAX never traps and changes world_hash" {
+    let ents = Entities.with_capacity(4u32)
+    let e0 = ents.alloc(Location.new(TABLE_MOVERS, 0u32))?
+    assert e0 == Entity.new(0u32, 1u32)
+    assert ents.get(e0) == .Some(Location.new(TABLE_MOVERS, 0u32))
+    assert ents.live_count() == 1u64
+    assert ents.retired_count() == 0u64
+
+    // Stage slot 0 near maximum odd u32: 0xFFFFFFFD -> free -> 0xFFFFFFFE (still reusable).
+    set_slot_gen_for_test(mut ents, 0u32, 0xFFFFFFFDu32)
+    let near_max = Entity.new(0u32, 0xFFFFFFFDu32)
+    assert ents.free(near_max) == .Some(Location.new(TABLE_MOVERS, 0u32))
+    assert ents.live_count() == 0u64
+    assert ents.retired_count() == 0u64
+
+    // Re-alloc reuses slot 0 with maximum odd generation 0xFFFFFFFF.
+    let at_max = ents.alloc(Location.new(TABLE_MOVERS, 0u32))?
+    assert at_max == Entity.new(0u32, 0xFFFFFFFFu32)
+    assert ents.get(at_max) == .Some(Location.new(TABLE_MOVERS, 0u32))
+
+    let h_before = WorldHasher.new(0x1234u64)
+    h_before.write_entities(ents)
+    let hash_before = h_before.finish()
+
+    // Freeing at_max wraps 0xFFFFFFFF + 1 -> 0 without trapping and permanently retires slot 0.
+    assert ents.free(at_max) == .Some(Location.new(TABLE_MOVERS, 0u32))
+    assert ents.live_count() == 0u64
+    assert ents.retired_count() == 1u64
+    assert ents.get(at_max) == .None
+    assert ents.get(Entity.new(0u32, 0u32)) == .None
+    assert ents.slots_view()[0u64].gen == 0u32
+
+    let h_after = WorldHasher.new(0x1234u64)
+    h_after.write_entities(ents)
+    let hash_after = h_after.finish()
+    assert hash_before != hash_after
+
+    // Next allocation must open slot 1 (slot 0 is never reused).
+    let e1 = ents.alloc(Location.new(TABLE_MOVERS, 0u32))?
+    assert e1 == Entity.new(1u32, 1u32)
+    assert ents.slot_count() == 2u64
+}
+
+test "table spawn_with and despawn_entity keep Entities locked and reject past cap" {
+    let ents = Entities.with_capacity(3u32)
+    let t: Table<TestMoverRow.SoA> = Table.with_capacity(
+        TABLE_MOVERS,
+        2u32,
+        move TestMoverRow.SoA.with_capacity(2u64),
+    )
+
+    let (e0, r0) = t.spawn_with(mut ents) { mut cols =>
+        cols.push(TestMoverRow { x: 1.0f32, y: 2.0f32, vx: 3.0f32, vy: 4.0f32 })
+    }?
+    let (e1, r1) = t.spawn_with(mut ents) { mut cols =>
+        cols.push(TestMoverRow { x: 10.0f32, y: 20.0f32, vx: 30.0f32, vy: 40.0f32 })
+    }?
+    assert r0 == 0u32 && r1 == 1u32
+    assert ents.get(e0) == .Some(Location.new(TABLE_MOVERS, 0u32))
+    assert ents.get(e1) == .Some(Location.new(TABLE_MOVERS, 1u32))
+
+    // Table cap (2) reached: SpawnRejected with zero leaked slots in Entities.
+    let rejected_table = try {
+        let _ = t.spawn_with(mut ents) { mut cols =>
+            cols.push(TestMoverRow { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32 })
+        }?
+        false
+    } catch {
+        TableError.SpawnRejected { info } => info.reason == SpawnRejectReason.TableCapReached,
+        _ => ?,
+    }
+    assert rejected_table
+    assert ents.live_count() == 2u64
+    assert ents.slot_count() == 2u64
+
+    // Despawn e0: e1 moves from row 1 to row 0 and Entities updates e1's Location atomically.
+    let res = t.despawn_entity(mut ents, e0)?
+    assert res.is_some()
+    assert ents.get(e0) == .None
+    assert ents.get(e1) == .Some(Location.new(TABLE_MOVERS, 0u32))
+    assert t.len() == 1u64
+    assert t.cols.view_of().x[0u64] == 10.0f32
+
+    // Stale despawn returns .None cleanly.
+    let stale = t.despawn_entity(mut ents, e0)?
+    assert stale.is_none()
+
+    // Test EntityCapReached: allocate table with cap 4 but Entities cap 1.
+    let small_ents = Entities.with_capacity(1u32)
+    let big_table: Table<TestMoverRow.SoA> = Table.with_capacity(
+        TABLE_MOVERS,
+        4u32,
+        move TestMoverRow.SoA.with_capacity(4u64),
+    )
+    let (_only, _) = big_table.spawn_with(mut small_ents) { mut cols =>
+        cols.push(TestMoverRow { x: 5.0f32, y: 6.0f32, vx: 0.0f32, vy: 0.0f32 })
+    }?
+    let rejected_ents = try {
+        let _ = big_table.spawn_with(mut small_ents) { mut cols =>
+            cols.push(TestMoverRow { x: 7.0f32, y: 8.0f32, vx: 0.0f32, vy: 0.0f32 })
+        }?
+        false
+    } catch {
+        TableError.SpawnRejected { info } => info.reason == SpawnRejectReason.EntityCapReached,
+        _ => ?,
+    }
+    assert rejected_ents
+    assert big_table.len() == 1u64
+}
+
+test "dirty bits open words_mut, word boundaries, and for_each_set" {
+    let db = DirtyBits.with_capacity(4096u64)
+    assert db.word_len() == 64u64
+    assert db.count_ones() == 0u64
+
+    db.set(0u64)
+    db.set(63u64)
+    db.set(64u64)
+    db.set(127u64)
+    db.set(4095u64)
+    // Out-of-cap set is a safe no-op.
+    db.set(5000u64)
+    assert db.count_ones() == 5u64
+    assert db.get(64u64)
+    assert !db.get(65u64)
+
+    // Verify open mutable words slice (Phase 2 parallel chunk contract).
+    let words = db.words_mut()
+    assert words.len() == 64u64
+    // Set bit 1024 (word 16, bit 0) directly via words_mut.
+    words[16u64] = words[16u64] | 1u64
+    assert db.get(1024u64)
+    assert db.count_ones() == 6u64
+
+    let visited: Vec<u64> = Vec.with_capacity<u64>(8u64)
+    db.for_each_set { idx => visited.push(idx) }
+    assert visited.len() == 6u64
+    assert visited[0u64] == 0u64
+    assert visited[1u64] == 63u64
+    assert visited[2u64] == 64u64
+    assert visited[3u64] == 127u64
+    assert visited[4u64] == 1024u64
+    assert visited[5u64] == 4095u64
+
+    db.clear(64u64)
+    assert !db.get(64u64)
+    assert db.count_ones() == 5u64
+    db.clear_all()
+    assert db.count_ones() == 0u64
+}
+
+test "sim_clock modes, input_log binary replay, and deterministic variable dt world_hash" {
+    // Prepare a variable-dt InputLog with opaque payloads.
+    let log = InputLog.with_capacity(8u64, 512u64)
+    let dts: [u64; 5] = [8333333u64, 16666667u64, 25000000u64, 11111111u64, 33333333u64]
+    let p0: [u8; 4] = [1u8, 0u8, 2u8, 0u8]
+    let p1: [u8; 4] = [3u8, 1u8, 0u8, 4u8]
+
+    let probe_clock = SimClock.variable(5000000u64, 30000000u64)
+    // Verify Variable clamping.
+    assert probe_clock.resolve_dt_ns(1000000u64) == 5000000u64
+    assert probe_clock.resolve_dt_ns(50000000u64) == 30000000u64
+
+    for k in 0u64..5u64 {
+        let dt_clamped = probe_clock.resolve_dt_ns(dts[k])
+        if (k & 1u64) == 0u64 {
+            log.push_tick(k + 1u64, dt_clamped, p0)?
+        } else {
+            log.push_tick(k + 1u64, dt_clamped, p1)?
+        }
+    }
+    assert log.len() == 5u64
+    assert log.byte_len() == 5u64 * (INPUT_HEADER_BYTES + 4u64)
+
+    // Replay the exact same InputLog on two independent worlds -> bit-identical world_hash.
+    let w_a = TestTwoTableWorld.with_caps(64u32, 16u32, SimClock.variable(5000000u64, 30000000u64), 0x5EEDu64)
+    let w_b = TestTwoTableWorld.with_caps(64u32, 16u32, SimClock.variable(5000000u64, 30000000u64), 0x5EEDu64)
+
+    for i in 0u32..32u32 {
+        let e_seed = Entity.new(i, 1u32)
+        let px = rand_f32_range(0x5EEDu64, 0u64, e_seed, 0u64, 0.0f32, 1024.0f32)
+        let py = rand_f32_range(0x5EEDu64, 0u64, e_seed, 1u64, 0.0f32, 1024.0f32)
+        let vx = rand_f32_range(0x5EEDu64, 0u64, e_seed, 2u64, -10.0f32, 10.0f32)
+        let vy = rand_f32_range(0x5EEDu64, 0u64, e_seed, 3u64, -10.0f32, 10.0f32)
+        let _ = w_a.movers.spawn_with(mut w_a.entities) { mut cols =>
+            cols.push(TestMoverRow { x: px, y: py, vx, vy })
+        }?
+        let _ = w_b.movers.spawn_with(mut w_b.entities) { mut cols =>
+            cols.push(TestMoverRow { x: px, y: py, vx, vy })
+        }?
+    }
+
+    for k in 0u64..log.len() {
+        let hdr = log.header_at(k)?
+        let pay = log.payload_at(k)?
+        let impulse: f32 = pay[0u64].to_f32() * 0.1f32
+
+        let dt_a = w_a.clock.advance(hdr.dt_ns)
+        let dt_b = w_b.clock.advance(hdr.dt_ns)
+        assert std.f32.to_bits(dt_a) == std.f32.to_bits(dt_b)
+
+        // Apply payload impulse to row 0 and deterministic RNG jitter.
+        let va = w_a.movers.cols.view_of_mut()
+        let vb = w_b.movers.cols.view_of_mut()
+        va.vx[0u64] = va.vx[0u64] + impulse
+        vb.vx[0u64] = vb.vx[0u64] + impulse
+
+        step_movers_f32x8_fma_tail(mut w_a.movers.cols, dt_a)
+        step_movers_f32x8_fma_tail(mut w_b.movers.cols, dt_b)
+
+        assert w_a.world_hash() == w_b.world_hash()
+    }
+
+    // Verify integer sim_time_ns has zero float drift: sum of clamped dts.
+    let expected_ns: u64 = 8333333u64 + 16666667u64 + 25000000u64 + 11111111u64 + 30000000u64
+    assert w_a.clock.sim_time_ns == expected_ns
+    assert w_a.clock.tick == 5u64
+
+    // Check hot-column NaN helper passes on live columns and detects injected NaN.
+    assert find_nan_f32(w_a.movers.cols.view_of().x).is_none()
+    assert find_non_finite_f32(w_a.movers.cols.view_of().x).is_none()
+}
+
+test "raw world_hash distinguishes -0.0 from +0.0 and detects NaN" {
+    let h_pos = WorldHasher.new(1u64)
+    h_pos.write_f32_raw(0.0f32)
+    let h_neg = WorldHasher.new(1u64)
+    h_neg.write_f32_raw(-0.0f32)
+    assert h_pos.finish() != h_neg.finish()
+
+    let zero_f: f32 = 0.0f32
+    let nan_val: f32 = zero_f / zero_f
+    let arr: [f32; 4] = [1.0f32, 2.0f32, nan_val, 4.0f32]
+    assert find_nan_f32(arr) == .Some(2u64)
+    assert find_non_finite_f32(arr) == .Some(2u64)
+}
+
+test "counter rng is stateless, order-independent, and bounded in [0, 1)" {
+    let e0 = Entity.new(0u32, 1u32)
+    let e9 = Entity.new(9u32, 5u32)
+
+    let a_first = rand_u64(0x5EEDu64, 10u64, e9, 2u64)
+    let b_second = rand_u64(0x5EEDu64, 10u64, e0, 2u64)
+    let b_first = rand_u64(0x5EEDu64, 10u64, e0, 2u64)
+    let a_second = rand_u64(0x5EEDu64, 10u64, e9, 2u64)
+    assert a_first == a_second
+    assert b_first == b_second
+    assert a_first != b_first
+    assert rand_u64(0x5EEDu64, 11u64, e0, 2u64) != b_first
+    assert rand_u64(0x5EEDu64, 10u64, e0, 3u64) != b_first
+
+    for i in 0u32..1000u32 {
+        let u = rand_f32_unit(0x5EEDu64, 1u64, Entity.new(i, 1u32), 0u64)
+        assert u >= 0.0f32 && u < 1.0f32
+    }
+}
+
+test "100k entity full Phase 0b tick has zero heap allocs and zero buffer copies" {
+    let n: u32 = 100000u32
+    let w = TestTwoTableWorld.with_caps(n, 0u32, SimClock.fixed(16666667u64), 0x5EEDu64)
+    for i in 0u32..n {
+        let fi = (i & 1023u32).to_f32()
+        let _ = w.movers.spawn_with(mut w.entities) { mut cols =>
+            cols.push(TestMoverRow {
+                x: fi * 0.25f32,
+                y: fi * -0.5f32,
+                vx: 1.5f32,
+                vy: -0.75f32,
+            })
+        }?
+    }
+
+    let log = InputLog.with_capacity(16u64, 1024u64)
+    let empty_pay: [u8; 0] = []
+    log.push_tick(1u64, 16666667u64, empty_pay)?
+    log.push_tick(2u64, 16666667u64, empty_pay)?
+
+    // Warmup tick 0 outside probe.
+    let _ = guarded_step_100k_full_tick(mut w, log, 0u64)?
+
+    // Measured tick 1 under @budget(max_heap_allocs: 0, max_buffer_copies: 0) + PerfProbe.
+    let delta = guarded_step_100k_full_tick(mut w, log, 1u64)?
+    HardwareBudget.strict_zero_io().verify(delta)?
+    assert delta.heap_allocs == 0u64
+    assert delta.heap_bytes == 0u64
+    assert delta.buffer_copies == 0u64
+    assert w.movers.dirty.all_dirty
+    assert w.movers.dirty.dirty_count(w.movers.len()) == 100000u64
+    assert w.clock.tick == 2u64
+
+    // Also verify on-demand world_hash + InputLog.push_tick allocate zero heap bytes.
+    let _h = guarded_hash_and_input_ops(w, mut log, empty_pay)?
+}
+
+// ============================================================================
+// ChunkedTable (L1-cache 1024-row SoA tiles) and DoubleBuffer tests
+// ============================================================================
+
+priv fn fused_test_chunk_step(mut ch: TableChunk<TestMoverRow.SoA>, dt: f32, drag: f32) {
+    let v = ch.cols.view_of_mut()
+    let n = v.x.len()
+    if v.y.len() < n || v.vx.len() < n || v.vy.len() < n {
+        return
+    }
+    let vdt = std.simd.f32x8.splat(dt)
+    let vg = std.simd.f32x8.splat(-9.81f32 * dt)
+    let vd = std.simd.f32x8.splat(drag)
+    let i = 0u64
+    while i + 8u64 <= n {
+        let px = std.simd.f32x8.load_slice(v.x, i)
+        let py = std.simd.f32x8.load_slice(v.y, i)
+        let vx = std.simd.f32x8.mul(std.simd.f32x8.load_slice(v.vx, i), vd)
+        let vy = std.simd.f32x8.mul(std.simd.f32x8.add(std.simd.f32x8.load_slice(v.vy, i), vg), vd)
+        let nx = std.simd.f32x8.clamp(std.simd.f32x8.fma(vx, vdt, px), 0.0f32, 1024.0f32)
+        let ny = std.simd.f32x8.clamp(std.simd.f32x8.fma(vy, vdt, py), 0.0f32, 1024.0f32)
+        std.simd.f32x8.store_slice(vx, mut v.vx, i)
+        std.simd.f32x8.store_slice(vy, mut v.vy, i)
+        std.simd.f32x8.store_slice(nx, mut v.x, i)
+        std.simd.f32x8.store_slice(ny, mut v.y, i)
+        i = i + 8u64
+    }
+    while i < n {
+        let vx = v.vx[i] * drag
+        let vy = (v.vy[i] + (-9.81f32 * dt)) * drag
+        v.vx[i] = vx
+        v.vy[i] = vy
+        v.x[i] = std.num.clamp(std.f32.fma(vx, dt, v.x[i]), 0.0f32, 1024.0f32)
+        v.y[i] = std.num.clamp(std.f32.fma(vy, dt, v.y[i]), 0.0f32, 1024.0f32)
+        i = i + 1u64
+    }
+    ch.mark_all_dirty()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_chunked_100k_step_and_churn(
+    mut t: ChunkedTable<TestMoverRow.SoA>,
+    mut ents: Entities,
+    dt: f32,
+) -> PerfDelta fails { TableError } {
+    let probe = PerfProbe.start()
+    t.begin_tick_changes()
+    let chs = t.chunks_mut()
+    let cn = chs.len()
+    for ci in 0u64..cn {
+        fused_test_chunk_step(mut chs[ci], dt, 0.995f32)
+    }
+    // Cross-chunk despawn from chunk 0 (row 5) + respawn back into tail chunk: 0 allocs!
+    if t.entity_at(5u64) is .Some(victim) {
+        let _ = t.despawn_entity(mut ents, victim)?
+    }
+    let _ = t.spawn_with(mut ents) { mut cols =>
+        cols.push(TestMoverRow { x: 12.0f32, y: 34.0f32, vx: 1.0f32, vy: -1.0f32 })
+    }?
+    probe.stop()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_double_buffer_swap(mut db: DoubleBuffer<f32>, val: f32) -> (f32, f32) {
+    let curr = db.curr_mut()
+    curr[0u64] = val
+    db.swap()
+    (db.prev_view()[0u64], db.curr_view()[0u64])
+}
+
+test "chunked_table cross-chunk spawn, swap_remove, chunk recycling, and dirty tracking" {
+    let cap: u32 = 2500u32
+    let ents = Entities.with_capacity(cap)
+    let t: ChunkedTable<TestMoverRow.SoA> = ChunkedTable.with_capacity(TABLE_MOVERS, cap) { c =>
+        TestMoverRow.SoA.with_capacity(c)
+    }
+    assert t.chunk_count() == 0u64
+    assert t.spare_chunk_count() == 3u64
+
+    // Spawn 2049 rows -> spans 3 chunks: 1024 + 1024 + 1.
+    let e_row5 = Entity.invalid()
+    let e_last = Entity.invalid()
+    for i in 0u32..2049u32 {
+        let fi = i.to_f32()
+        let (e, r) = t.spawn_with(mut ents) { mut cols =>
+            cols.push(TestMoverRow { x: fi, y: fi * 2.0f32, vx: 1.0f32, vy: -1.0f32 })
+        }?
+        assert r == i
+        if i == 5u32 { e_row5 = e }
+        if i == 2048u32 { e_last = e }
+    }
+    assert t.len() == 2049u64
+    assert t.chunk_count() == 3u64
+    assert t.spare_chunk_count() == 0u64
+    assert ents.get(e_last) == .Some(Location.new(TABLE_MOVERS, 2048u32))
+
+    // Reset dirty bits, then cross-chunk despawn row 5 (chunk 0, lane 5).
+    // Entity at row 2048 (chunk 2, lane 0) MUST move into chunk 0 lane 5, and chunk 2 recycles to spares!
+    t.begin_tick_changes()
+    assert t.dirty_chunk_count() == 0u64
+
+    let res = t.despawn_entity(mut ents, e_row5)?
+    assert res.is_some()
+    assert t.len() == 2048u64
+    assert t.chunk_count() == 2u64
+    assert t.spare_chunk_count() == 1u64
+    assert ents.get(e_row5) == .None
+    assert ents.get(e_last) == .Some(Location.new(TABLE_MOVERS, 5u32))
+    assert t.entity_at(5u64) == .Some(e_last)
+    assert t.is_row_dirty(5u64)
+    assert t.dirty_chunk_count() == 1u64
+    assert t.chunks_view()[0u64].cols.view_of().x[5u64] == 2048.0f32
+
+    // WorldHasher folds chunked table header deterministically.
+    let h1 = WorldHasher.new(0x5EEDu64)
+    h1.write_chunked_table_header(t)
+    let h2 = WorldHasher.new(0x5EEDu64)
+    h2.write_chunked_table_header(t)
+    assert h1.finish() == h2.finish()
+}
+
+test "chunked_table 100k fused step and cross-chunk churn has zero allocs and zero copies" {
+    let n: u32 = 100000u32
+    let ents = Entities.with_capacity(n)
+    let t: ChunkedTable<TestMoverRow.SoA> = ChunkedTable.with_capacity(TABLE_MOVERS, n) { c =>
+        TestMoverRow.SoA.with_capacity(c)
+    }
+    for i in 0u32..n {
+        let fi = (i & 1023u32).to_f32()
+        let _ = t.spawn_with(mut ents) { mut cols =>
+            cols.push(TestMoverRow { x: fi * 0.5f32, y: fi * 0.25f32, vx: 1.5f32, vy: -0.5f32 })
+        }?
+    }
+    assert t.chunk_count() == 98u64
+    let dt = 1.0f32 / 60.0f32
+
+    // Warmup once outside probe.
+    let _ = guarded_chunked_100k_step_and_churn(mut t, mut ents, dt)?
+
+    // Measured tick under @budget(max_heap_allocs: 0, max_buffer_copies: 0) + PerfProbe.
+    let delta = guarded_chunked_100k_step_and_churn(mut t, mut ents, dt)?
+    HardwareBudget.strict_zero_io().verify(delta)?
+    assert delta.heap_allocs == 0u64
+    assert delta.heap_bytes == 0u64
+    assert delta.buffer_copies == 0u64
+    assert t.len() == 100000u64
+    assert t.dirty_chunk_count() == 98u64
+}
+
+test "double_buffer performs zero-alloc zero-copy O(1) swap" {
+    let db = DoubleBuffer.filled<f32>(1024u64, 0.0f32)
+    let (prev1, curr1) = guarded_double_buffer_swap(mut db, 42.0f32)
+    assert prev1 == 42.0f32
+    assert curr1 == 0.0f32
+
+    let (prev2, curr2) = guarded_double_buffer_swap(mut db, 99.0f32)
+    assert prev2 == 99.0f32
+    assert curr2 == 42.0f32
+}
+
+// ============================================================================
+// Phase 1 core tests: CommandQueue & FrameArena (0 allocs under @budget)
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_command_queue_sort_and_apply(
+    mut q: CommandQueue,
+    mut clock: SimClock,
+    mut ents: Entities,
+) -> u64 fails { CommandQueueError } {
+    q.push_despawn(20u32, Entity.new(2u32, 1u32))?
+    q.push_set_clock(10u32, ClockMode.Fixed { dt_ns: 8333333u64 })?
+    q.push_despawn(10u32, Entity.new(0u32, 1u32))?
+    q.push_despawn(10u32, Entity.new(1u32, 1u32))?
+    q.push_despawn(5u32, Entity.new(3u32, 1u32))?
+    q.apply_meta(mut clock, mut ents)
+    let count: u64 = 0u64
+    q.for_each_despawn { _e => count = count + 1u64 }
+    count
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_frame_arena_cycle(mut arena: FrameArena) -> u64 fails { FrameArenaError } {
+    let s1 = arena.alloc_bytes(13u64, 1u64)?
+    s1[0u64] = 0xAAu8
+    let s2 = arena.alloc_bytes(32u64, 16u64)?
+    s2[0u64] = 0xBBu8
+    let used = arena.used()
+    arena.reset()
+    used
+}
+
+test "command_queue sorts deterministically by (system_order, issue_order) with zero allocs" {
+    let q = CommandQueue.with_capacity(16u64)
+    let clock = SimClock.fixed(16666667u64)
+    let ents = Entities.with_capacity(8u32)
+
+    let despawns = guarded_command_queue_sort_and_apply(mut q, mut clock, mut ents)?
+    assert despawns == 4u64
+    assert clock.mode == ClockMode.Fixed { dt_ns: 8333333u64 }
+
+    // Verify exact sorted order: (5,4), (10,1), (10,2), (10,3), (20,0).
+    let items = q.items_view()
+    assert items.len() == 5u64
+    assert items[0u64].system_order == 5u32
+    assert items[1u64].system_order == 10u32 && items[1u64].issue_order == 1u32
+    assert items[2u64].system_order == 10u32 && items[2u64].issue_order == 2u32
+    assert items[3u64].system_order == 10u32 && items[3u64].issue_order == 3u32
+    assert items[4u64].system_order == 20u32
+
+    q.clear()
+    assert q.is_empty()
+}
+
+test "frame_arena aligns slices, tracks high_water, and resets with zero allocs" {
+    let arena = FrameArena.with_capacity(128u64)
+    assert arena.used() == 0u64
+    assert arena.remaining() == 128u64
+
+    let used = guarded_frame_arena_cycle(mut arena)?
+    // 13 bytes -> aligned up to 16 -> + 32 bytes = 48 bytes.
+    assert used == 48u64
+    assert arena.used() == 0u64
+    assert arena.high_water() == 48u64
+
+    let oom = try {
+        let _ = arena.alloc_bytes(256u64, 8u64)?
+        false
+    } catch {
+        FrameArenaError.OutOfMemory { needed, cap } => needed == 256u64 && cap == 128u64,
+    }
+    assert oom
+}
+
+// ============================================================================
+// Phase 2b core tests: Conditional Parallelism (`rome.core.parallel`)
+// ============================================================================
+
+test "parallel choose_batch enforces no-6-potatoes threshold and PoolTasks matches Deterministic bit-identically" {
+    // 1. "No 6 potatoes": below threshold MUST return batch 0 (inline serial, 0 ns dispatch).
+    provide { std.tasks.PoolTasks } {
+        assert rome.core.parallel.choose_batch(1u64, 1000000u64, 65536u64, 1u64) == 0u64
+        assert rome.core.parallel.choose_batch(8u64, 25000u64, 65536u64, 1u64) == 0u64
+        let b_auto = rome.core.parallel.choose_batch(32u64, 500000u64, 65536u64, 0u64)
+        if std.tasks.Tasks.width() > 1u64 {
+            assert b_auto >= 1u64
+        } else {
+            assert b_auto == 0u64
+        }
+    }
+
+    // 2. Bit-identical IEEE-754 f32 ordered reduction + per-worker 0 allocs/copies across serial vs PoolTasks!
+    let n: u32 = 8192u32
+    let e_det = Entities.with_capacity(n)
+    let t_det = ChunkedTable.with_event_capacity(0u32, n, 128u32) { c => TestMoverRow.SoA.with_capacity(c) }
+    let e_par = Entities.with_capacity(n)
+    let t_par = ChunkedTable.with_event_capacity(0u32, n, 128u32) { c => TestMoverRow.SoA.with_capacity(c) }
+    for i in 0u32..n {
+        let x: f32 = (i.to_f32() * 0.37f32) - 500.0f32
+        let y: f32 = i.to_f32() * 0.13f32
+        let _ = t_det.spawn_with(mut e_det) { mut cols => cols.push(TestMoverRow { x, y, vx: 0.0f32, vy: 0.0f32 }) }?
+        let _ = t_par.spawn_with(mut e_par) { mut cols => cols.push(TestMoverRow { x, y, vx: 0.0f32, vy: 0.0f32 }) }?
+    }
+
+    let sum_s: f32 = 0.0f32
+    let sum_p: f32 = 0.0f32
+    let cnt_s: u64 = 0u64
+    let cnt_p: u64 = 0u64
+    let leaks_p: u64 = 0u64
+
+    provide { std.tasks.PoolTasks } {
+        // Serial inline path (`min_work = u64::MAX` forces serial fallback!).
+        let work_det = t_det.len().wrapping_mul(16u64)
+        let c_det = t_det.chunks_mut()
+        rome.core.parallel.for_chunks_mut(mut c_det, work_det, std.u64.MAX, 1u64) { _bi, mut sub =>
+            for li in 0u64..sub.len() {
+                let v = sub[li].cols.view_of_mut()
+                let rn = v.x.len()
+                let acc: f32 = 0.0f32
+                for i in 0u64..rn {
+                    let nx = std.f32.fma(1.25f32, 0.016666667f32, v.x[i])
+                    v.x[i] = nx
+                    acc = acc + nx
+                }
+                sub[li].scratch_u64 = rn
+                sub[li].scratch_f32 = acc
+                sub[li].mark_all_dirty()
+            }
+        }
+        cnt_s = t_det.reduce_scratch_u64()
+        sum_s = t_det.reduce_scratch_f32_ordered()
+
+        // Warmup PoolTasks once, then audit per-worker 0 allocs & 0 copies!
+        let work_par = t_par.len().wrapping_mul(16u64)
+        let c_warm = t_par.chunks_mut()
+        rome.core.parallel.for_chunks_mut(mut c_warm, work_par, 1u64, 1u64) { _bi, mut sub =>
+            for li in 0u64..sub.len() {
+                sub[li].scratch_u64 = sub[li].len()
+            }
+        }
+        let worker_leaks: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let c_par = t_par.chunks_mut()
+        rome.core.parallel.for_chunks_mut(mut c_par, work_par, 1u64, 1u64) { _bi, mut sub =>
+            let a0 = std.perf.heap_allocs()
+            let c0 = std.perf.buffer_copies()
+            for li in 0u64..sub.len() {
+                let v = sub[li].cols.view_of_mut()
+                let rn = v.x.len()
+                let acc: f32 = 0.0f32
+                for i in 0u64..rn {
+                    let nx = std.f32.fma(1.25f32, 0.016666667f32, v.x[i])
+                    v.x[i] = nx
+                    acc = acc + nx
+                }
+                sub[li].scratch_u64 = rn
+                sub[li].scratch_f32 = acc
+                sub[li].mark_all_dirty()
+            }
+            let dl = std.perf.heap_allocs().wrapping_sub(a0).wrapping_add(std.perf.buffer_copies().wrapping_sub(c0))
+            if dl != 0u64 {
+                let _ = worker_leaks.fetch_add(dl, std.sync.Ordering.Relaxed)
+            }
+        }
+        cnt_p = t_par.reduce_scratch_u64()
+        sum_p = t_par.reduce_scratch_f32_ordered()
+        leaks_p = std.sync.Atomic.into_inner(move worker_leaks)
+    }
+
+    assert leaks_p == 0u64
+    assert cnt_s == n.to_u64()
+    assert cnt_p == n.to_u64()
+    assert std.f32.to_bits(sum_s) == std.f32.to_bits(sum_p)
+}

@@ -1,0 +1,61 @@
+namespace rome.core.parallel
+
+/// Default work-unit threshold calibrated conservatively so trivial tasks ("6 potatoes",
+/// e.g. 25k AVX2 movers taking ~5 us) stay inline on the calling thread (`0 ns` dispatch)
+/// even under cold-frame thread-pool wakeup.
+pub const DEFAULT_MIN_WORK: u64 = 65536u64
+
+/// Decides whether `items` merits parallel execution under caller-provided `std.tasks.Tasks`.
+/// Returns `0u64` when the caller should execute inline on the current thread (`0 ns` overhead),
+/// or a work-stealing `batch_size >= 1` for `std.tasks.par_for_chunks_mut`.
+/// Uses fine work-stealing granularity (`preferred_batch` or `max(1, n / (workers * 4))`) so
+/// dense open-world city chunks never leave other cores idle behind a straggler batch.
+@inline
+pub fn choose_batch(
+    n_items: u64,
+    total_work: u64,
+    min_work: u64,
+    preferred_batch: u64,
+) -> u64 needs { std.tasks.Tasks } {
+    if n_items < 2u64 || total_work < min_work {
+        return 0u64
+    }
+    let w: u64 = std.tasks.Tasks.width()
+    if w <= 1u64 {
+        return 0u64
+    }
+    if preferred_batch > 0u64 {
+        return if preferred_batch < n_items { preferred_batch } else { 1u64 }
+    }
+    let target_tasks: u64 = w.wrapping_mul(4u64)
+    if target_tasks == 0u64 || n_items <= target_tasks {
+        1u64
+    } else {
+        n_items / target_tasks
+    }
+}
+
+/// Conditional chunk runner (`caps: []`, caller provides `PoolTasks` or `Tasks.Deterministic`).
+/// Checks `choose_batch` first; runs directly inline on the calling thread (`0 ns`, no
+/// `Tasks.scope_enter`) when below threshold, otherwise fans out across
+/// `std.tasks.par_for_chunks_mut` passing `(batch_idx, mut sub_slice)`.
+/// For deterministic `f32`/`u64` reductions with zero false sharing, write per-chunk outputs into
+/// `sub[li].scratch_u64` / `sub[li].scratch_f32` and fold strictly in `0..num_chunks` order.
+pub fn for_chunks_mut<T: std.Portable>(
+    mut items: [T],
+    total_work: u64,
+    min_work: u64,
+    preferred_batch: u64,
+    f: |u64, mut [T]| -> () from {},
+) needs { std.tasks.Tasks } {
+    let n: u64 = items.len()
+    if n == 0u64 {
+        return
+    }
+    let batch: u64 = choose_batch(n, total_work, min_work, preferred_batch)
+    if batch == 0u64 {
+        f(0u64, mut items)
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut items, batch, f)
+}

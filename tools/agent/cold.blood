@@ -1,0 +1,245 @@
+namespace rome.agent
+
+/// Compact interned string handle stored exclusively in the cold semantic plane.
+/// Never placed inside hot `Table<C>` / `ChunkedTable<C>` columns.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct StringId {
+    pub id: u32,
+}
+
+pub const INVALID_STRING_ID: u32 = 0xFFFFFFFFu32
+
+pub fn StringId.invalid() -> StringId {
+    StringId { id: INVALID_STRING_ID }
+}
+
+pub fn StringId.is_valid(s: StringId) -> bool {
+    s.id != INVALID_STRING_ID
+}
+
+/// Contiguous UTF-8 cold string arena with O(1) deduplication and explicit reclamation (`clear`),
+/// preventing silent bump-allocator leaks while staying 100% deterministic (`caps: []`).
+pub struct StringInterner {
+    priv data: Vec<u8>,
+    priv offsets: Vec<u32>,
+    priv lengths: Vec<u32>,
+    priv index: Map<str, u32>,
+}
+
+pub fn StringInterner.with_capacity(byte_cap: u64, string_cap: u64) -> StringInterner {
+    StringInterner {
+        data: Vec.with_capacity<u8>(byte_cap),
+        offsets: Vec.with_capacity<u32>(string_cap),
+        lengths: Vec.with_capacity<u32>(string_cap),
+        index: Map.new<str, u32>(),
+    }
+}
+
+pub fn StringInterner.new() -> StringInterner {
+    StringInterner.with_capacity(4096u64, 256u64)
+}
+
+pub fn StringInterner.len(s: StringInterner) -> u64 {
+    s.offsets.len()
+}
+
+pub fn StringInterner.arena_bytes(s: StringInterner) -> u64 {
+    s.data.len()
+}
+
+pub fn StringInterner.clear(mut s: StringInterner) {
+    s.data.clear()
+    s.offsets.clear()
+    s.lengths.clear()
+    s.index.clear()
+}
+
+/// Interns `text` into the cold arena; returns existing `StringId` on duplicate.
+pub fn StringInterner.intern(mut s: StringInterner, text: str) -> StringId {
+    if text.is_empty() {
+        return StringId.invalid()
+    }
+    if s.index.lookup(text) is .Some(existing) {
+        return StringId { id: existing }
+    }
+    let id_u64: u64 = s.offsets.len()
+    if id_u64 >= INVALID_STRING_ID.to_u64() {
+        return StringId.invalid()
+    }
+    let bytes: [u8] = text
+    let off_u64: u64 = s.data.len()
+    let len_u64: u64 = bytes.len()
+    if off_u64.wrapping_add(len_u64) >= INVALID_STRING_ID.to_u64() {
+        return StringId.invalid()
+    }
+    s.data.push_bytes(bytes)
+    s.offsets.push(off_u64.to_u32())
+    s.lengths.push(len_u64.to_u32())
+    let id: u32 = id_u64.to_u32()
+    s.index.insert(text.clone(), id)
+    StringId { id }
+}
+
+/// Resolves a `StringId` back to an owned `str` (returns `""` if invalid/out-of-range).
+pub fn StringInterner.resolve(s: StringInterner, sid: StringId) -> str {
+    if !sid.is_valid() {
+        return ""
+    }
+    let idx: u64 = sid.id.to_u64()
+    if idx >= s.offsets.len() || idx >= s.lengths.len() {
+        return ""
+    }
+    let start: u64 = s.offsets[idx].to_u64()
+    let end: u64 = start.wrapping_add(s.lengths[idx].to_u64())
+    let raw: [u8] = s.data.view_of()
+    if end > raw.len() {
+        return ""
+    }
+    std.text.from_utf8_lossy(raw[start..end])
+}
+
+/// Cold per-entity semantic metadata (labels, extensible role string, tag bits, source pointer).
+/// Lives exclusively in `ColdMetaTable` — never loaded by physics, SIMD, or render loops.
+@derive(Copy, Eq, Show)
+pub struct EntityMeta {
+    pub label: StringId,
+    pub role: StringId,
+    pub tag_bits: u64,
+    pub source_hint: StringId,
+}
+
+pub fn EntityMeta.empty() -> EntityMeta {
+    EntityMeta {
+        label: StringId.invalid(),
+        role: StringId.invalid(),
+        tag_bits: 0u64,
+        source_hint: StringId.invalid(),
+    }
+}
+
+/// Resolved human/agent-readable view of `EntityMeta` emitted on `inspect` or click only.
+@derive(Eq, Show, std.Json)
+pub struct EntityMetaView {
+    pub label: str,
+    pub role: str,
+    pub tag_bits: u64,
+    pub source_hint: str,
+}
+
+/// Generation-guarded cold metadata storage indexed by `Entity.index`.
+/// Zero touch to `rome.core.Entities` or hot tables; supports explicit stale-slot pruning.
+pub struct ColdMetaTable {
+    priv slot_gen: Vec<u32>,
+    priv entries: Vec<EntityMeta>,
+    priv live_count: u64,
+}
+
+pub fn ColdMetaTable.with_capacity(cap: u32) -> ColdMetaTable {
+    let n: u64 = cap.to_u64()
+    ColdMetaTable {
+        slot_gen: Vec.filled<u32>(n, 0u32),
+        entries: Vec.filled<EntityMeta>(n, EntityMeta.empty()),
+        live_count: 0u64,
+    }
+}
+
+pub fn ColdMetaTable.len(t: ColdMetaTable) -> u64 {
+    t.live_count
+}
+
+pub fn ColdMetaTable.clear(mut t: ColdMetaTable) {
+    let n: u64 = t.slot_gen.len()
+    let gs = t.slot_gen.view_of_mut()
+    for i in 0u64..n {
+        gs[i] = 0u32
+    }
+    t.live_count = 0u64
+}
+
+pub fn ColdMetaTable.set(mut t: ColdMetaTable, e: rome.core.Entity, meta: EntityMeta) {
+    if !e.is_valid() {
+        return
+    }
+    let idx: u64 = e.index.to_u64()
+    while t.slot_gen.len() <= idx {
+        t.slot_gen.push(0u32)
+        t.entries.push(EntityMeta.empty())
+    }
+    if t.slot_gen[idx] == 0u32 {
+        t.live_count = t.live_count.wrapping_add(1u64)
+    }
+    t.slot_gen[idx] = e.gen
+    t.entries[idx] = meta
+}
+
+pub fn ColdMetaTable.get(t: ColdMetaTable, e: rome.core.Entity) -> Option<EntityMeta> {
+    if !e.is_valid() {
+        return .None
+    }
+    let idx: u64 = e.index.to_u64()
+    if idx >= t.slot_gen.len() || idx >= t.entries.len() {
+        return .None
+    }
+    if t.slot_gen[idx] != e.gen {
+        return .None
+    }
+    .Some(t.entries[idx])
+}
+
+pub fn ColdMetaTable.remove(mut t: ColdMetaTable, e: rome.core.Entity) -> bool {
+    if !e.is_valid() {
+        return false
+    }
+    let idx: u64 = e.index.to_u64()
+    if idx >= t.slot_gen.len() {
+        return false
+    }
+    if t.slot_gen[idx] == e.gen {
+        t.slot_gen[idx] = 0u32
+        t.entries[idx] = EntityMeta.empty()
+        if t.live_count > 0u64 {
+            t.live_count = t.live_count - 1u64
+        }
+        return true
+    }
+    false
+}
+
+/// Reclaims cold metadata for any entity slot that has been despawned or recycled.
+pub fn ColdMetaTable.prune_dead(mut t: ColdMetaTable, entities: rome.core.Entities) -> u64 {
+    let n: u64 = t.slot_gen.len()
+    let pruned: u64 = 0u64
+    for i in 0u64..n {
+        let g: u32 = t.slot_gen[i]
+        if g == 0u32 {
+            continue
+        }
+        let alive: bool = entities.is_alive(rome.core.Entity.new(i.to_u32(), g))
+        if !alive {
+            t.slot_gen[i] = 0u32
+            t.entries[i] = EntityMeta.empty()
+            if t.live_count > 0u64 {
+                t.live_count = t.live_count - 1u64
+            }
+            pruned = pruned.wrapping_add(1u64)
+        }
+    }
+    pruned
+}
+
+pub fn ColdMetaTable.resolve_view(
+    t: ColdMetaTable,
+    interner: StringInterner,
+    e: rome.core.Entity,
+) -> Option<EntityMetaView> {
+    if t.get(e) is .Some(m) {
+        .Some(EntityMetaView {
+            label: interner.resolve(m.label),
+            role: interner.resolve(m.role),
+            tag_bits: m.tag_bits,
+            source_hint: interner.resolve(m.source_hint),
+        })
+    } else {
+        .None
+    }
+}

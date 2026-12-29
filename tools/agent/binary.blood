@@ -1,0 +1,431 @@
+namespace rome.agent
+
+/// Binary snapshot format header: `RMSN` + version `1`.
+pub const SNAPSHOT_MAGIC: [u8; 4] = [82u8, 77u8, 83u8, 78u8]
+pub const SNAPSHOT_VERSION: u8 = 1u8
+
+/// Reusable binary snapshot container (zero reallocations across repeated `snapshot` calls).
+pub struct SnapshotBuf {
+    pub bytes: Vec<u8>,
+    pub tick: u64,
+    pub world_hash: u64,
+}
+
+pub fn SnapshotBuf.with_capacity(cap: u64) -> SnapshotBuf {
+    SnapshotBuf {
+        bytes: Vec.with_capacity<u8>(cap),
+        tick: 0u64,
+        world_hash: 0u64,
+    }
+}
+
+pub fn SnapshotBuf.clear(mut s: SnapshotBuf) {
+    s.bytes.clear()
+    s.tick = 0u64
+    s.world_hash = 0u64
+}
+
+pub fn SnapshotBuf.len(s: SnapshotBuf) -> u64 {
+    s.bytes.len()
+}
+
+/// Writes the canonical snapshot header (`magic`, `version`, `tick`, `world_hash`).
+pub fn write_snapshot_header(mut out: Vec<u8>, tick: u64, world_hash: u64) {
+    out.reserve(21u64)
+    out.push_bytes(SNAPSHOT_MAGIC)
+    out.push(SNAPSHOT_VERSION)
+    out.push_u64_le(tick)
+    out.push_u64_le(world_hash)
+}
+
+/// Validates and reads the canonical snapshot header via `std.bytes.Reader`.
+pub fn read_snapshot_header(mut r: std.bytes.Reader) -> (u64, u64) fails { std.Malformed } {
+    let Some(magic) = r.take(4u64) else { fail std.Malformed { at: r.pos() } }
+    if magic[0u64] != SNAPSHOT_MAGIC[0u64]
+        || magic[1u64] != SNAPSHOT_MAGIC[1u64]
+        || magic[2u64] != SNAPSHOT_MAGIC[2u64]
+        || magic[3u64] != SNAPSHOT_MAGIC[3u64]
+    {
+        fail std.Malformed { at: 0u64 }
+    }
+    let Some(ver) = r.u8() else { fail std.Malformed { at: r.pos() } }
+    if ver != SNAPSHOT_VERSION {
+        fail std.Malformed { at: 4u64 }
+    }
+    let Some(tick) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    let Some(world_hash) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    (tick, world_hash)
+}
+
+/// Packs `rome.core.SimClock` in exact binary layout (41 bytes).
+pub fn pack_clock(clock: rome.core.SimClock, mut out: Vec<u8>) {
+    out.reserve(41u64)
+    out.push_u64_le(clock.tick)
+    out.push_u64_le(clock.dt_ns)
+    out.push_u64_le(clock.sim_time_ns)
+    match clock.mode {
+        rome.core.ClockMode.Fixed { dt_ns } => {
+            out.push(0u8)
+            out.push_u64_le(dt_ns)
+            out.push_u64_le(dt_ns)
+        }
+        rome.core.ClockMode.Variable { min_dt_ns, max_dt_ns } => {
+            out.push(1u8)
+            out.push_u64_le(min_dt_ns)
+            out.push_u64_le(max_dt_ns)
+        }
+    }
+}
+
+/// Unpacks `rome.core.SimClock` from exact binary layout.
+pub fn unpack_clock(mut r: std.bytes.Reader) -> rome.core.SimClock fails { std.Malformed } {
+    let Some(tick) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    let Some(dt_ns) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    let Some(sim_time_ns) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    let Some(tag) = r.u8() else { fail std.Malformed { at: r.pos() } }
+    let Some(a) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    let Some(b) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    let mode: rome.core.ClockMode = if tag == 0u8 {
+        rome.core.ClockMode.Fixed { dt_ns: a }
+    } else if tag == 1u8 {
+        rome.core.ClockMode.Variable { min_dt_ns: a, max_dt_ns: b }
+    } else {
+        fail std.Malformed { at: r.pos() }
+    }
+    rome.core.SimClock { tick, dt_ns, sim_time_ns, mode }
+}
+
+/// Packs a dense `f32` column slice as raw IEEE-754 little-endian bytes (`8 + 4 * n` bytes).
+/// Reserves the exact byte count once upfront to avoid per-element grow checks.
+@inline(never)
+pub fn pack_f32_slice(xs: [f32], mut out: Vec<u8>) {
+    let n: u64 = xs.len()
+    out.reserve(n.wrapping_mul(4u64).wrapping_add(8u64))
+    out.push_u64_le(n)
+    for i in 0u64..n {
+        out.push_u32_le(std.f32.to_bits(xs[i]))
+    }
+}
+
+/// Unpacks a raw IEEE-754 `f32` slice directly into a pre-allocated destination `mut [f32]` (`0 allocs`).
+@inline(never)
+pub fn unpack_f32_into(mut r: std.bytes.Reader, mut dst: [f32]) -> u64 fails { std.Malformed } {
+    let Some(n) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    if n > dst.len() {
+        fail std.Malformed { at: r.pos() }
+    }
+    for i in 0u64..n {
+        let Some(bits) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+        dst[i] = std.f32.from_bits(bits)
+    }
+    n
+}
+
+/// Packs a `u32` column slice (`8 + 4 * n` bytes) with upfront reserve.
+@inline(never)
+pub fn pack_u32_slice(xs: [u32], mut out: Vec<u8>) {
+    let n: u64 = xs.len()
+    out.reserve(n.wrapping_mul(4u64).wrapping_add(8u64))
+    out.push_u64_le(n)
+    for i in 0u64..n {
+        out.push_u32_le(xs[i])
+    }
+}
+
+/// Unpacks a `u32` column slice directly into `mut dst` (`0 allocs`).
+@inline(never)
+pub fn unpack_u32_into(mut r: std.bytes.Reader, mut dst: [u32]) -> u64 fails { std.Malformed } {
+    let Some(n) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    if n > dst.len() {
+        fail std.Malformed { at: r.pos() }
+    }
+    for i in 0u64..n {
+        let Some(v) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+        dst[i] = v
+    }
+    n
+}
+
+/// Packs an `Entity` slice (`8 + 8 * n` bytes) with upfront reserve.
+@inline(never)
+pub fn pack_entity_slice(xs: [rome.core.Entity], mut out: Vec<u8>) {
+    let n: u64 = xs.len()
+    out.reserve(n.wrapping_mul(8u64).wrapping_add(8u64))
+    out.push_u64_le(n)
+    for i in 0u64..n {
+        out.push_u64_le(xs[i].to_u64())
+    }
+}
+
+/// Packs complete `rome.core.Entities` state (including retired slots & `free_head`) for bit-exact restore.
+@inline(never)
+pub fn pack_entities(entities: rome.core.Entities, mut out: Vec<u8>) {
+    let slots = entities.slots_view()
+    out.reserve(slots.len().wrapping_mul(12u64).wrapping_add(28u64))
+    out.push_u64_le(slots.len())
+    out.push_u32_le(entities.free_head())
+    out.push_u64_le(entities.live_count())
+    out.push_u64_le(entities.retired_count())
+    for i in 0u64..slots.len() {
+        let s = slots[i]
+        out.push_u32_le(s.gen)
+        out.push_u32_le(s.table)
+        out.push_u32_le(s.row)
+    }
+}
+
+/// Unpacks complete `rome.core.Entities` state in place via `Entities.restore_raw` (`0 allocs` when capacity fits).
+@inline(never)
+pub fn unpack_entities(
+    mut r: std.bytes.Reader,
+    mut entities: rome.core.Entities,
+    mut scratch_slots: Vec<rome.core.SlotEntry>,
+) fails { std.Malformed } {
+    let Some(n) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    let Some(free_head) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+    let Some(live_count) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    let Some(retired_count) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    scratch_slots.clear()
+    for _i in 0u64..n {
+        let Some(gen) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+        let Some(table) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+        let Some(row) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+        scratch_slots.push(rome.core.SlotEntry { gen, table, row })
+    }
+    entities.restore_raw(scratch_slots.view_of(), free_head, live_count, retired_count)
+}
+
+// ============================================================================
+// O(changed) Diff Engine with `std.simd.u64x4` Dirty-Word Skip & `all_dirty` Filter
+// ============================================================================
+
+/// Compact entity handle view for JSON edge serialization.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EntityView {
+    pub index: u32,
+    pub gen: u32,
+}
+
+pub fn EntityView.from_entity(e: rome.core.Entity) -> EntityView {
+    EntityView { index: e.index, gen: e.gen }
+}
+
+/// Single sparsely-changed row recorded in an `O(changed)` diff.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ChangedRow {
+    pub row: u32,
+    pub entity: EntityView,
+}
+
+/// Per-table `O(changed)` delta.
+/// When `all_dirty_filtered` is true (bulk SIMD table step), `changed_rows` is intentionally
+/// omitted unless `include_all_dirty_rows` was requested, keeping context tiny (`O(1)` summary).
+@derive(Eq, Show, std.Json)
+pub struct TableDelta {
+    pub table_id: u32,
+    pub table_name: str,
+    pub live_count: u64,
+    pub all_dirty_filtered: bool,
+    pub dirty_chunk_count: u64,
+    pub total_dirty_rows: u64,
+    pub spawned: Vec<EntityView>,
+    pub despawned: Vec<EntityView>,
+    pub changed_rows: Vec<ChangedRow>,
+}
+
+/// Complete `O(changed)` world delta emitted by the `diff` command.
+@derive(Eq, Show, std.Json)
+pub struct WorldDiff {
+    pub tick: u64,
+    pub world_hash: u64,
+    pub tables: Vec<TableDelta>,
+}
+
+/// Scans `words` using Blood `0.0.26` `std.simd.u64x4` (256 bits/iter!) to skip clean 256-row
+/// blocks in a single SIMD instruction, emitting only dirty rows (`O(changed)`).
+@inline(never)
+pub fn scan_dirty_words_simd(
+    words: [u64],
+    base_row: u64,
+    live_len: u64,
+    row_to_entity: [rome.core.Entity],
+    max_rows: u64,
+    mut out: Vec<ChangedRow>,
+) {
+    let wn: u64 = words.len()
+    let wi: u64 = 0u64
+    while wi + 4u64 <= wn {
+        let v = std.simd.u64x4.load_slice(words, wi)
+        if std.simd.u64x4.reduce_max(v) == 0u64 {
+            wi = wi + 4u64
+            continue
+        }
+        for lane in 0u64..4u64 {
+            let word: u64 = words[wi + lane]
+            let wbase: u64 = (wi + lane) << 6u64
+            while word != 0u64 {
+                let bit: u64 = std.u64.trailing_zeros(word)
+                let local_row: u64 = wbase + bit
+                if local_row < live_len && local_row < row_to_entity.len() {
+                    if max_rows == 0u64 || out.len() < max_rows {
+                        out.push(ChangedRow {
+                            row: base_row.wrapping_add(local_row).to_u32(),
+                            entity: EntityView.from_entity(row_to_entity[local_row]),
+                        })
+                    }
+                }
+                word = std.u64.clear_lowest(word)
+            }
+        }
+        wi = wi + 4u64
+    }
+    while wi < wn {
+        let word: u64 = words[wi]
+        let wbase: u64 = wi << 6u64
+        while word != 0u64 {
+            let bit: u64 = std.u64.trailing_zeros(word)
+            let local_row: u64 = wbase + bit
+            if local_row < live_len && local_row < row_to_entity.len() {
+                if max_rows == 0u64 || out.len() < max_rows {
+                    out.push(ChangedRow {
+                        row: base_row.wrapping_add(local_row).to_u32(),
+                        entity: EntityView.from_entity(row_to_entity[local_row]),
+                    })
+                }
+            }
+            word = std.u64.clear_lowest(word)
+        }
+        wi = wi + 1u64
+    }
+}
+
+/// Collects an `O(changed)` delta for a flat `rome.core.Table<C>`.
+pub fn collect_table_delta<C: rome.core.Columns>(
+    t: rome.core.Table<C>,
+    table_name: str,
+    include_all_dirty_rows: bool,
+    max_rows: u64,
+) -> TableDelta {
+    let sp_view = t.spawned_view()
+    let dp_view = t.despawned_view()
+    let spawned: Vec<EntityView> = Vec.with_capacity<EntityView>(sp_view.len())
+    for i in 0u64..sp_view.len() {
+        spawned.push(EntityView.from_entity(sp_view[i]))
+    }
+    let despawned: Vec<EntityView> = Vec.with_capacity<EntityView>(dp_view.len())
+    for i in 0u64..dp_view.len() {
+        despawned.push(EntityView.from_entity(dp_view[i]))
+    }
+    let live: u64 = t.len()
+    let changed_rows: Vec<ChangedRow> = Vec.new<ChangedRow>()
+    let filtered: bool = t.dirty.all_dirty && !include_all_dirty_rows
+    let total_dirty: u64 = if t.dirty.all_dirty { live } else { t.dirty.bits.count_ones() }
+    if t.dirty.all_dirty {
+        if include_all_dirty_rows {
+            let r2e = t.row_to_entity_view()
+            let limit: u64 = if max_rows > 0u64 && max_rows < live { max_rows } else { live }
+            for r in 0u64..limit {
+                if r < r2e.len() {
+                    changed_rows.push(ChangedRow {
+                        row: r.to_u32(),
+                        entity: EntityView.from_entity(r2e[r]),
+                    })
+                }
+            }
+        }
+    } else if total_dirty > 0u64 {
+        scan_dirty_words_simd(
+            t.dirty.bits.words_view(),
+            0u64,
+            live,
+            t.row_to_entity_view(),
+            max_rows,
+            mut changed_rows,
+        )
+    }
+    TableDelta {
+        table_id: t.table_id(),
+        table_name: table_name.clone(),
+        live_count: live,
+        all_dirty_filtered: filtered,
+        dirty_chunk_count: if total_dirty > 0u64 { 1u64 } else { 0u64 },
+        total_dirty_rows: total_dirty,
+        spawned,
+        despawned,
+        changed_rows,
+    }
+}
+
+/// Collects an `O(changed)` delta for a `rome.core.ChunkedTable<C>`.
+/// Skips clean chunks in O(1) and filters `all_dirty` chunks by default so bulk ticks stay compact.
+pub fn collect_chunked_delta<C: rome.core.Columns>(
+    t: rome.core.ChunkedTable<C>,
+    table_name: str,
+    include_all_dirty_rows: bool,
+    max_rows: u64,
+) -> TableDelta {
+    let sp_view = t.spawned_view()
+    let dp_view = t.despawned_view()
+    let spawned: Vec<EntityView> = Vec.with_capacity<EntityView>(sp_view.len())
+    for i in 0u64..sp_view.len() {
+        spawned.push(EntityView.from_entity(sp_view[i]))
+    }
+    let despawned: Vec<EntityView> = Vec.with_capacity<EntityView>(dp_view.len())
+    for i in 0u64..dp_view.len() {
+        despawned.push(EntityView.from_entity(dp_view[i]))
+    }
+    let chunks = t.chunks_view()
+    let changed_rows: Vec<ChangedRow> = Vec.new<ChangedRow>()
+    let dirty_chunks: u64 = 0u64
+    let all_dirty_chunks: u64 = 0u64
+    let total_dirty: u64 = 0u64
+    for ci in 0u64..chunks.len() {
+        let ch = chunks[ci]
+        let clen: u64 = ch.len()
+        if !ch.dirty.any_dirty() {
+            continue
+        }
+        dirty_chunks = dirty_chunks.wrapping_add(1u64)
+        let base_row: u64 = ch.base_row().to_u64()
+        if ch.dirty.all_dirty {
+            all_dirty_chunks = all_dirty_chunks.wrapping_add(1u64)
+            total_dirty = total_dirty.wrapping_add(clen)
+            if include_all_dirty_rows {
+                let r2e = ch.row_to_entity_view()
+                for lr in 0u64..clen {
+                    if max_rows > 0u64 && changed_rows.len() >= max_rows {
+                        break
+                    }
+                    if lr < r2e.len() {
+                        changed_rows.push(ChangedRow {
+                            row: base_row.wrapping_add(lr).to_u32(),
+                            entity: EntityView.from_entity(r2e[lr]),
+                        })
+                    }
+                }
+            }
+        } else {
+            let dcnt: u64 = ch.dirty.dirty_count(clen)
+            total_dirty = total_dirty.wrapping_add(dcnt)
+            scan_dirty_words_simd(
+                ch.dirty.words,
+                base_row,
+                clen,
+                ch.row_to_entity_view(),
+                max_rows,
+                mut changed_rows,
+            )
+        }
+    }
+    TableDelta {
+        table_id: t.table_id(),
+        table_name: table_name.clone(),
+        live_count: t.len(),
+        all_dirty_filtered: all_dirty_chunks > 0u64 && !include_all_dirty_rows,
+        dirty_chunk_count: dirty_chunks,
+        total_dirty_rows: total_dirty,
+        spawned,
+        despawned,
+        changed_rows,
+    }
+}

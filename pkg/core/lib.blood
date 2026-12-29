@@ -1,0 +1,382 @@
+namespace rome.core
+
+/// Sentinel index for an invalid or unassigned entity handle.
+pub const INVALID_INDEX: u32 = 0xFFFFFFFFu32
+
+/// Generational entity handle (8 bytes, pure value type).
+/// Core assigns no semantic meaning or schema to entities.
+@derive(Copy, Eq, Ord, Show)
+pub struct Entity {
+    pub index: u32,
+    pub gen: u32,
+}
+
+pub fn Entity.new(index: u32, gen: u32) -> Entity {
+    Entity { index, gen }
+}
+
+pub fn Entity.invalid() -> Entity {
+    Entity { index: INVALID_INDEX, gen: 0u32 }
+}
+
+pub fn Entity.is_valid(e: Entity) -> bool {
+    e.index != INVALID_INDEX && (e.gen & 1u32) == 1u32
+}
+
+pub fn Entity.to_u64(e: Entity) -> u64 {
+    (e.gen.to_u64() << 32u64) | e.index.to_u64()
+}
+
+pub fn Entity.from_u64(raw: u64) -> Entity {
+    let index: u32 = (raw & 0xFFFFFFFFu64).to_u32()
+    let gen: u32 = (raw >> 32u64).to_u32()
+    Entity { index, gen }
+}
+
+/// Physical storage address of an entity inside a game-defined World.
+@derive(Copy, Eq, Show)
+pub struct Location {
+    pub table: u32,
+    pub row: u32,
+}
+
+pub fn Location.new(table: u32, row: u32) -> Location {
+    Location { table, row }
+}
+
+/// Result of a locked O(1) swap-remove on a table row.
+/// If `moved` is `.Some(e)`, entity `e` was relocated from the former last row into `row`.
+@derive(Copy, Eq, Show)
+pub struct SwapRemoveResult {
+    pub removed: Entity,
+    pub moved: Option<Entity>,
+    pub row: u32,
+}
+
+/// Errors produced by structural table operations or world table dispatch.
+@derive(Copy, Eq, Show)
+pub enum TableError {
+    InvalidTable { table_id: u32 },
+    RowOutOfBounds { table_id: u32, row: u32, len: u64 },
+    SpawnRejected { info: SpawnRejected },
+    RowCountMismatch { table_id: u32, expected: u64, actual: u64 },
+}
+
+/// Non-generic column storage contract implemented by game-defined `@derive(std.SoA)` types.
+/// Keeps `rome.core` free of dynamic dispatch, associated types, and hardcoded component schemas.
+/// Supports both flat `Table<C>` (static/small tiers) and L1-cache `ChunkedTable<C>` (active parallel tier).
+pub trait Columns {
+    fn col_len(c: Self) -> u64;
+    fn col_swap_remove_row(mut c: Self, row: u64) fails { std.NotFound };
+    /// Pops the last row from `src` and overwrites `dst_row` in `dst` (O(1) cross-chunk swap-remove).
+    fn col_swap_remove_from(mut dst: Self, dst_row: u64, mut src: Self) fails { std.NotFound };
+    fn col_truncate(mut c: Self, len: u64);
+    fn col_clear(mut c: Self);
+}
+
+/// Typed SoA table owning its columns, `row_to_entity` reverse map, dual `DirtyTracker`,
+/// pre-allocated per-tick `spawned`/`despawned` lists, and capacity limit (`entity_cap`).
+/// Keeps `cols`, `row_to_entity`, and `dirty` strictly synchronized on every structural change.
+pub struct Table<C: Columns> {
+    pub cols: C,
+    pub dirty: DirtyTracker,
+    priv row_to_entity: Vec<Entity>,
+    priv spawned: Vec<Entity>,
+    priv despawned: Vec<Entity>,
+    priv table_id: u32,
+    priv entity_cap: u32,
+    priv event_cap: u32,
+    priv spawn_rejected_count: u64,
+}
+
+pub fn Table.with_capacity<C: Columns>(
+    table_id: u32,
+    entity_cap: u32,
+    move cols: C,
+) -> Table<C> {
+    Table.with_event_capacity(table_id, entity_cap, entity_cap, move cols)
+}
+
+/// Pre-allocates a flat table with an explicit per-tick `spawned`/`despawned` event capacity
+/// (e.g. smaller `event_cap` for large static tables to save RAM).
+pub fn Table.with_event_capacity<C: Columns>(
+    table_id: u32,
+    entity_cap: u32,
+    event_cap: u32,
+    move cols: C,
+) -> Table<C> {
+    let cap_u64: u64 = entity_cap.to_u64()
+    let ev_u64: u64 = event_cap.to_u64()
+    Table {
+        cols,
+        dirty: DirtyTracker.with_capacity(cap_u64),
+        row_to_entity: Vec.with_capacity<Entity>(cap_u64),
+        spawned: Vec.with_capacity<Entity>(ev_u64),
+        despawned: Vec.with_capacity<Entity>(ev_u64),
+        table_id,
+        entity_cap,
+        event_cap,
+        spawn_rejected_count: 0u64,
+    }
+}
+
+pub fn Table.table_id<C: Columns>(t: Table<C>) -> u32 {
+    t.table_id
+}
+
+pub fn Table.entity_cap<C: Columns>(t: Table<C>) -> u32 {
+    t.entity_cap
+}
+
+pub fn Table.len<C: Columns>(t: Table<C>) -> u64 {
+    t.row_to_entity.len()
+}
+
+pub fn Table.is_empty<C: Columns>(t: Table<C>) -> bool {
+    t.row_to_entity.len() == 0u64
+}
+
+pub fn Table.spawn_rejected_count<C: Columns>(t: Table<C>) -> u64 {
+    t.spawn_rejected_count
+}
+
+pub fn Table.row_to_entity_view<C: Columns>(t: Table<C>) -> [Entity] {
+    t.row_to_entity.view_of()
+}
+
+pub fn Table.spawned_view<C: Columns>(t: Table<C>) -> [Entity] {
+    t.spawned.view_of()
+}
+
+pub fn Table.despawned_view<C: Columns>(t: Table<C>) -> [Entity] {
+    t.despawned.view_of()
+}
+
+pub fn Table.entity_at<C: Columns>(t: Table<C>, row: u64) -> Option<Entity> {
+    if row < t.row_to_entity.len() {
+        .Some(t.row_to_entity[row])
+    } else {
+        .None
+    }
+}
+
+/// Clears per-tick change tracking (`dirty`, `spawned`, `despawned`) without freeing capacity.
+pub fn Table.begin_tick_changes<C: Columns>(mut t: Table<C>) {
+    t.dirty.clear_all()
+    t.spawned.clear()
+    t.despawned.clear()
+}
+
+@inline
+pub fn Table.mark_all_dirty<C: Columns>(mut t: Table<C>) {
+    t.dirty.mark_all()
+}
+
+@inline
+pub fn Table.mark_row_dirty<C: Columns>(mut t: Table<C>, row: u64) {
+    t.dirty.mark_row(row)
+}
+
+/// Explicitly grows table capacity between ticks (caller must also reserve on `t.cols`).
+pub fn Table.resize_cap<C: Columns>(mut t: Table<C>, new_entity_cap: u32) {
+    if new_entity_cap <= t.entity_cap {
+        return
+    }
+    let target: u64 = new_entity_cap.to_u64()
+    if target > t.row_to_entity.len() {
+        t.row_to_entity.reserve(target - t.row_to_entity.len())
+    }
+    if target > t.spawned.len() {
+        t.spawned.reserve(target - t.spawned.len())
+    }
+    if target > t.despawned.len() {
+        t.despawned.reserve(target - t.despawned.len())
+    }
+    t.dirty.bits.resize_cap(target)
+    t.entity_cap = new_entity_cap
+    t.event_cap = new_entity_cap
+}
+
+/// Inserts one typed row for an already-allocated `entity` while enforcing `entity_cap`,
+/// locking `row_to_entity`, marking the row dirty, and recording `entity` in `spawned`.
+pub fn Table.push_with<C: Columns>(
+    mut t: Table<C>,
+    entity: Entity,
+    write_row: |mut C| -> (),
+) -> u32 fails { TableError } {
+    let row: u64 = t.row_to_entity.len()
+    if row >= t.entity_cap.to_u64() {
+        t.spawn_rejected_count = t.spawn_rejected_count + 1u64
+        fail TableError.SpawnRejected {
+            info: SpawnRejected {
+                table_id: t.table_id,
+                cap: t.entity_cap,
+                reason: SpawnRejectReason.TableCapReached,
+            },
+        }
+    }
+    write_row(mut t.cols)
+    let actual: u64 = Columns.col_len(t.cols)
+    let expected: u64 = row + 1u64
+    if actual != expected {
+        Columns.col_truncate(mut t.cols, row)
+        fail TableError.RowCountMismatch { table_id: t.table_id, expected, actual }
+    }
+    t.row_to_entity.push(entity)
+    t.dirty.mark_row(row)
+    if t.spawned.len() < t.event_cap.to_u64() {
+        t.spawned.push(entity)
+    }
+    row.to_u32()
+}
+
+/// Atomically allocates an `Entity` in `entities` and inserts its typed row into `t`.
+/// Guarantees zero leaked slots if `entity_cap` is full or `write_row` mismatches row count.
+pub fn Table.spawn_with<C: Columns>(
+    mut t: Table<C>,
+    mut entities: Entities,
+    write_row: |mut C| -> (),
+) -> (Entity, u32) fails { TableError } {
+    let row: u64 = t.row_to_entity.len()
+    if row >= t.entity_cap.to_u64() {
+        t.spawn_rejected_count = t.spawn_rejected_count + 1u64
+        fail TableError.SpawnRejected {
+            info: SpawnRejected {
+                table_id: t.table_id,
+                cap: t.entity_cap,
+                reason: SpawnRejectReason.TableCapReached,
+            },
+        }
+    }
+    let row_u32: u32 = row.to_u32()
+    let entity: Entity = try {
+        entities.alloc(Location.new(t.table_id, row_u32))?
+    } catch {
+        SpawnRejected { table_id, cap, reason } => {
+            t.spawn_rejected_count = t.spawn_rejected_count + 1u64
+            fail TableError.SpawnRejected {
+                info: SpawnRejected { table_id, cap, reason },
+            }
+        }
+    }
+    write_row(mut t.cols)
+    let actual: u64 = Columns.col_len(t.cols)
+    let expected: u64 = row + 1u64
+    if actual != expected {
+        Columns.col_truncate(mut t.cols, row)
+        let _ = entities.free(entity)
+        fail TableError.RowCountMismatch { table_id: t.table_id, expected, actual }
+    }
+    t.row_to_entity.push(entity)
+    t.dirty.mark_row(row)
+    if t.spawned.len() < t.event_cap.to_u64() {
+        t.spawned.push(entity)
+    }
+    (entity, row_u32)
+}
+
+/// Removes `row` in O(1) by swapping the last row into `row` across columns, `row_to_entity`,
+/// and `dirty` (marking `row` dirty if relocated and clearing `old_last`), and recording `despawned`.
+pub fn Table.swap_remove<C: Columns>(
+    mut t: Table<C>,
+    row: u32,
+) -> SwapRemoveResult fails { TableError } {
+    let len: u64 = t.row_to_entity.len()
+    let row_u64: u64 = row.to_u64()
+    if row_u64 >= len {
+        fail TableError.RowOutOfBounds { table_id: t.table_id, row, len }
+    }
+    try {
+        Columns.col_swap_remove_row(mut t.cols, row_u64)?
+    } catch {
+        std.NotFound {} => {
+            fail TableError.RowCountMismatch {
+                table_id: t.table_id,
+                expected: len,
+                actual: Columns.col_len(t.cols),
+            }
+        }
+    }
+    let removed: Entity = try {
+        t.row_to_entity.swap_remove(row_u64)?
+    } catch {
+        std.NotFound {} => {
+            fail TableError.RowOutOfBounds { table_id: t.table_id, row, len }
+        }
+    }
+    let old_last: u64 = len - 1u64
+    t.dirty.on_swap_remove(row_u64, old_last)
+    if t.despawned.len() < t.event_cap.to_u64() {
+        t.despawned.push(removed)
+    }
+    let moved: Option<Entity> = if row_u64 < t.row_to_entity.len() {
+        .Some(t.row_to_entity[row_u64])
+    } else {
+        .None
+    }
+    SwapRemoveResult { removed, moved, row }
+}
+
+/// Despawns `entity` from `t` and synchronizes `entities` (freeing `entity` and updating the
+/// relocated entity's `Location` in O(1)). Returns `.None` if `entity` is stale or in another table.
+pub fn Table.despawn_entity<C: Columns>(
+    mut t: Table<C>,
+    mut entities: Entities,
+    entity: Entity,
+) -> Option<SwapRemoveResult> fails { TableError } {
+    let loc: Location = match entities.get(entity) {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    if loc.table != t.table_id {
+        return .None
+    }
+    let res: SwapRemoveResult = t.swap_remove(loc.row)?
+    let _ = entities.free(entity)
+    if res.moved is .Some(moved_ent) {
+        let _ = entities.set_location(moved_ent, Location.new(t.table_id, loc.row))
+    }
+    .Some(res)
+}
+
+pub fn Table.truncate<C: Columns>(mut t: Table<C>, new_len: u64) {
+    let old_len: u64 = t.row_to_entity.len()
+    Columns.col_truncate(mut t.cols, new_len)
+    t.row_to_entity.truncate(new_len)
+    if new_len < old_len {
+        for r in new_len..old_len {
+            t.dirty.bits.clear(r)
+        }
+    }
+}
+
+pub fn Table.clear<C: Columns>(mut t: Table<C>) {
+    Columns.col_clear(mut t.cols)
+    t.row_to_entity.clear()
+    t.dirty.clear_all()
+}
+
+/// Focused compile-time table dispatch contract implemented by each game's `World` via `match table_id`.
+/// Role-split: spatial views and agent introspection live in their own dedicated traits in later phases.
+pub trait WorldAccess {
+    fn table_count(w: Self) -> u32;
+    fn table_len(w: Self, table_id: u32) -> u64 fails { TableError };
+    fn table_cap(w: Self, table_id: u32) -> u32 fails { TableError };
+    fn entity_at(w: Self, table_id: u32, row: u32) -> Option<Entity> fails { TableError };
+    fn swap_remove_row(mut w: Self, table_id: u32, row: u32) -> SwapRemoveResult fails { TableError };
+}
+
+/// Sums live entity counts across all tables of any `WorldAccess` implementation.
+pub fn total_live_entities<W: WorldAccess>(w: W) -> u64 fails { TableError } {
+    let count: u32 = WorldAccess.table_count(w)
+    let total: u64 = 0u64
+    for tid in 0u32..count {
+        total = total + WorldAccess.table_len(w, tid)?
+    }
+    total
+}
+
+/// Dispatches a swap-remove by `Location` across any `WorldAccess` implementation.
+pub fn remove_at<W: WorldAccess>(mut w: W, loc: Location) -> SwapRemoveResult fails { TableError } {
+    WorldAccess.swap_remove_row(mut w, loc.table, loc.row)?
+}

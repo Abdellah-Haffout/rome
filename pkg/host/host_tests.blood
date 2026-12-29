@@ -1,0 +1,80 @@
+namespace rome.host
+
+test "host HeadlessGfx runs cleanly with zero FFI and zero window" {
+    provide { HeadlessGfx } {
+        let config = WindowConfig.default_720p("Rome Headless")
+        let surf = Gfx.open(config)?
+        assert surf.raw == 1u64
+        let ps = Gfx.poll(surf)
+        assert ps.open && ps.fb_width == 1280u32 && ps.fb_height == 720u32
+        let rc = Gfx.clear_present(surf, ClearColor.rgba(0.08f32, 0.10f32, 0.14f32, 1.0f32))?
+        assert rc == 0i32
+        let info = Gfx.gpu_info(surf)
+        assert info.device_name == "HeadlessGfx"
+        Gfx.close(surf)
+    }
+}
+
+test "host FFI @ptr SoA float slice crosses Blood->C with 0 allocs, 0 copies, and bit-exact IEEE-754 bits" {
+    let n: u64 = 4096u64
+    let xs: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ys: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        xs.push((i.to_f32() * 0.25f32) - 512.0f32)
+        ys.push(i.to_f32() * -0.125f32)
+    }
+    let expected = reference_soa_ptr_checksum(xs.view_of(), ys.view_of())
+
+    let got: u64 = 0u64
+    let allocs: u64 = 0u64
+    let copies: u64 = 0u64
+    provide { GfxSys } {
+        let p = rome.core.PerfProbe.start()
+        got = probe_soa_zero_copy(xs.view_of(), ys.view_of())
+        let d = p.stop()
+        allocs = d.heap_allocs
+        copies = d.buffer_copies
+    }
+    assert got == expected
+    assert allocs == 0u64
+    assert copies == 0u64
+}
+
+test "host live Vulkan + GLFW smoke: skips headlessly if no display, otherwise presents 5 clean frames" {
+    provide { GfxSys } {
+        if !has_display() {
+            provide { std.sys.SystemStdio } {
+                std.sys.Stdio.eprintln("STEP4_1_GPU skipped (no Wayland/X11 display or ROME_SKIP_LIVE_GPU=1)")
+            }
+            return
+        }
+        provide { NativeGfx } {
+            let config = WindowConfig {
+                width: 640u32,
+                height: 360u32,
+                title: "Rome Step 4.1 Vulkan Smoke",
+                present_mode: .Mailbox,
+            }
+            let surf = Gfx.open(config)?
+            assert surf.raw != 0u64
+            let info = Gfx.gpu_info(surf)
+            provide { std.sys.SystemStdio } {
+                std.sys.Stdio.eprintln(
+                    "STEP4_1_GPU name=${info.device_name} discrete=${info.is_discrete} vendor=${info.vendor_id} api=${info.api_version}",
+                )
+            }
+            assert !info.device_name.is_empty()
+            assert info.api_version != 0u32
+            for f in 0u64..5u64 {
+                let ps = Gfx.poll(surf)
+                if !ps.open {
+                    break
+                }
+                let shade: f32 = 0.08f32 + (f.to_f32() * 0.03f32)
+                let rc = Gfx.clear_present(surf, ClearColor.rgba(shade, 0.12f32, 0.18f32, 1.0f32))?
+                assert rc >= 0i32
+            }
+            Gfx.close(surf)
+        }
+    }
+}

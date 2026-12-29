@@ -1,0 +1,320 @@
+namespace rome.sim
+
+/// 2D ray with normalized direction `(dx, dy)` and maximum travel distance `max_dist`.
+@derive(Copy, Eq, Show)
+pub struct Ray2D {
+    pub ox: f32,
+    pub oy: f32,
+    pub dx: f32,
+    pub dy: f32,
+    pub max_dist: f32,
+}
+
+pub fn Ray2D.new(ox: f32, oy: f32, dx: f32, dy: f32, max_dist: f32) -> Ray2D {
+    let len: f32 = std.f32.sqrt(dx * dx + dy * dy)
+    let inv: f32 = if len > 0.000001f32 { 1.0f32 / len } else { 0.0f32 }
+    Ray2D {
+        ox,
+        oy,
+        dx: dx * inv,
+        dy: dy * inv,
+        max_dist,
+    }
+}
+
+/// 3D ray with normalized direction `(dx, dy, dz)` and maximum travel distance `max_dist`.
+@derive(Copy, Eq, Show)
+pub struct Ray3D {
+    pub ox: f32,
+    pub oy: f32,
+    pub oz: f32,
+    pub dx: f32,
+    pub dy: f32,
+    pub dz: f32,
+    pub max_dist: f32,
+}
+
+pub fn Ray3D.new(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, max_dist: f32) -> Ray3D {
+    let len: f32 = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let inv: f32 = if len > 0.000001f32 { 1.0f32 / len } else { 0.0f32 }
+    Ray3D {
+        ox,
+        oy,
+        oz,
+        dx: dx * inv,
+        dy: dy * inv,
+        dz: dz * inv,
+        max_dist,
+    }
+}
+
+/// Explicit 2D shape contract exposed by game worlds for `pick_at` and bounds queries.
+@derive(Copy, Eq, Show)
+pub enum Bounds2D {
+    Circle { cx: f32, cy: f32, radius: f32 },
+    Aabb { min_x: f32, min_y: f32, max_x: f32, max_y: f32 },
+}
+
+/// Explicit 3D shape contract exposed by game worlds for `pick_at` and bounds queries.
+@derive(Copy, Eq, Show)
+pub enum Bounds3D {
+    Sphere { cx: f32, cy: f32, cz: f32, radius: f32 },
+    Aabb { min_x: f32, min_y: f32, min_z: f32, max_x: f32, max_y: f32, max_z: f32 },
+}
+
+/// Exact 2D ray pick hit with entity `Location`, distance, world hit position, and unit normal.
+@derive(Copy, Eq, Show)
+pub struct PickHit2D {
+    pub loc: rome.core.Location,
+    pub dist: f32,
+    pub hit_x: f32,
+    pub hit_y: f32,
+    pub normal_x: f32,
+    pub normal_y: f32,
+}
+
+/// Exact 3D ray pick hit with entity `Location`, distance, world hit position, and unit normal.
+@derive(Copy, Eq, Show)
+pub struct PickHit3D {
+    pub loc: rome.core.Location,
+    pub dist: f32,
+    pub hit_x: f32,
+    pub hit_y: f32,
+    pub hit_z: f32,
+    pub normal_x: f32,
+    pub normal_y: f32,
+    pub normal_z: f32,
+}
+
+/// Exact 2D ray vs circle/AABB intersection returning `PickHit2D` when `0 <= dist <= max_t`.
+pub fn intersect_ray_bounds_2d(
+    ray: Ray2D,
+    bounds: Bounds2D,
+    loc: rome.core.Location,
+    max_t: f32,
+) -> Option<PickHit2D> {
+    match bounds {
+        Bounds2D.Circle { cx, cy, radius } => {
+            let ocx: f32 = ray.ox - cx
+            let ocy: f32 = ray.oy - cy
+            let b: f32 = ocx * ray.dx + ocy * ray.dy
+            let c: f32 = ocx * ocx + ocy * ocy - radius * radius
+            let disc: f32 = b * b - c
+            if disc < 0.0f32 {
+                return .None
+            }
+            let s: f32 = std.f32.sqrt(disc)
+            let t: f32 = -b - s
+            if t < 0.0f32 {
+                t = -b + s
+            }
+            if t < 0.0f32 || t > max_t {
+                return .None
+            }
+            let hx: f32 = std.f32.fma(ray.dx, t, ray.ox)
+            let hy: f32 = std.f32.fma(ray.dy, t, ray.oy)
+            let nx: f32 = hx - cx
+            let ny: f32 = hy - cy
+            let nlen: f32 = std.f32.sqrt(nx * nx + ny * ny)
+            let inv_n: f32 = if nlen > 0.000001f32 { 1.0f32 / nlen } else { 0.0f32 }
+            .Some(PickHit2D {
+                loc,
+                dist: t,
+                hit_x: hx,
+                hit_y: hy,
+                normal_x: nx * inv_n,
+                normal_y: ny * inv_n,
+            })
+        }
+        Bounds2D.Aabb { min_x, min_y, max_x, max_y } => {
+            let tmin: f32 = 0.0f32
+            let tmax: f32 = max_t
+            let nx: f32 = 0.0f32
+            let ny: f32 = 0.0f32
+
+            if std.f32.abs(ray.dx) < 0.000001f32 {
+                if ray.ox < min_x || ray.ox > max_x {
+                    return .None
+                }
+            } else {
+                let inv_dx: f32 = 1.0f32 / ray.dx
+                let t1: f32 = (min_x - ray.ox) * inv_dx
+                let t2: f32 = (max_x - ray.ox) * inv_dx
+                let sign_x: f32 = -1.0f32
+                let near_x: f32 = t1
+                let far_x: f32 = t2
+                if t1 > t2 {
+                    near_x = t2
+                    far_x = t1
+                    sign_x = 1.0f32
+                }
+                if near_x > tmin {
+                    tmin = near_x
+                    nx = sign_x
+                    ny = 0.0f32
+                }
+                if far_x < tmax {
+                    tmax = far_x
+                }
+                if tmin > tmax {
+                    return .None
+                }
+            }
+
+            if std.f32.abs(ray.dy) < 0.000001f32 {
+                if ray.oy < min_y || ray.oy > max_y {
+                    return .None
+                }
+            } else {
+                let inv_dy: f32 = 1.0f32 / ray.dy
+                let t1: f32 = (min_y - ray.oy) * inv_dy
+                let t2: f32 = (max_y - ray.oy) * inv_dy
+                let sign_y: f32 = -1.0f32
+                let near_y: f32 = t1
+                let far_y: f32 = t2
+                if t1 > t2 {
+                    near_y = t2
+                    far_y = t1
+                    sign_y = 1.0f32
+                }
+                if near_y > tmin {
+                    tmin = near_y
+                    nx = 0.0f32
+                    ny = sign_y
+                }
+                if far_y < tmax {
+                    tmax = far_y
+                }
+                if tmin > tmax {
+                    return .None
+                }
+            }
+
+            if tmin < 0.0f32 || tmin > max_t {
+                return .None
+            }
+            .Some(PickHit2D {
+                loc,
+                dist: tmin,
+                hit_x: std.f32.fma(ray.dx, tmin, ray.ox),
+                hit_y: std.f32.fma(ray.dy, tmin, ray.oy),
+                normal_x: nx,
+                normal_y: ny,
+            })
+        }
+    }
+}
+
+/// Exact 3D ray vs sphere/AABB intersection returning `PickHit3D` when `0 <= dist <= max_t`.
+pub fn intersect_ray_bounds_3d(
+    ray: Ray3D,
+    bounds: Bounds3D,
+    loc: rome.core.Location,
+    max_t: f32,
+) -> Option<PickHit3D> {
+    match bounds {
+        Bounds3D.Sphere { cx, cy, cz, radius } => {
+            let ocx: f32 = ray.ox - cx
+            let ocy: f32 = ray.oy - cy
+            let ocz: f32 = ray.oz - cz
+            let b: f32 = ocx * ray.dx + ocy * ray.dy + ocz * ray.dz
+            let c: f32 = ocx * ocx + ocy * ocy + ocz * ocz - radius * radius
+            let disc: f32 = b * b - c
+            if disc < 0.0f32 {
+                return .None
+            }
+            let s: f32 = std.f32.sqrt(disc)
+            let t: f32 = -b - s
+            if t < 0.0f32 {
+                t = -b + s
+            }
+            if t < 0.0f32 || t > max_t {
+                return .None
+            }
+            let hx: f32 = std.f32.fma(ray.dx, t, ray.ox)
+            let hy: f32 = std.f32.fma(ray.dy, t, ray.oy)
+            let hz: f32 = std.f32.fma(ray.dz, t, ray.oz)
+            let nx: f32 = hx - cx
+            let ny: f32 = hy - cy
+            let nz: f32 = hz - cz
+            let nlen: f32 = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+            let inv_n: f32 = if nlen > 0.000001f32 { 1.0f32 / nlen } else { 0.0f32 }
+            .Some(PickHit3D {
+                loc,
+                dist: t,
+                hit_x: hx,
+                hit_y: hy,
+                hit_z: hz,
+                normal_x: nx * inv_n,
+                normal_y: ny * inv_n,
+                normal_z: nz * inv_n,
+            })
+        }
+        Bounds3D.Aabb { min_x, min_y, min_z, max_x, max_y, max_z } => {
+            let tmin: f32 = 0.0f32
+            let tmax: f32 = max_t
+            let nx: f32 = 0.0f32
+            let ny: f32 = 0.0f32
+            let nz: f32 = 0.0f32
+
+            if std.f32.abs(ray.dx) < 0.000001f32 {
+                if ray.ox < min_x || ray.ox > max_x { return .None }
+            } else {
+                let inv_dx: f32 = 1.0f32 / ray.dx
+                let t1: f32 = (min_x - ray.ox) * inv_dx
+                let t2: f32 = (max_x - ray.ox) * inv_dx
+                let sign_x: f32 = -1.0f32
+                let near_x: f32 = t1
+                let far_x: f32 = t2
+                if t1 > t2 { near_x = t2; far_x = t1; sign_x = 1.0f32 }
+                if near_x > tmin { tmin = near_x; nx = sign_x; ny = 0.0f32; nz = 0.0f32 }
+                if far_x < tmax { tmax = far_x }
+                if tmin > tmax { return .None }
+            }
+
+            if std.f32.abs(ray.dy) < 0.000001f32 {
+                if ray.oy < min_y || ray.oy > max_y { return .None }
+            } else {
+                let inv_dy: f32 = 1.0f32 / ray.dy
+                let t1: f32 = (min_y - ray.oy) * inv_dy
+                let t2: f32 = (max_y - ray.oy) * inv_dy
+                let sign_y: f32 = -1.0f32
+                let near_y: f32 = t1
+                let far_y: f32 = t2
+                if t1 > t2 { near_y = t2; far_y = t1; sign_y = 1.0f32 }
+                if near_y > tmin { tmin = near_y; nx = 0.0f32; ny = sign_y; nz = 0.0f32 }
+                if far_y < tmax { tmax = far_y }
+                if tmin > tmax { return .None }
+            }
+
+            if std.f32.abs(ray.dz) < 0.000001f32 {
+                if ray.oz < min_z || ray.oz > max_z { return .None }
+            } else {
+                let inv_dz: f32 = 1.0f32 / ray.dz
+                let t1: f32 = (min_z - ray.oz) * inv_dz
+                let t2: f32 = (max_z - ray.oz) * inv_dz
+                let sign_z: f32 = -1.0f32
+                let near_z: f32 = t1
+                let far_z: f32 = t2
+                if t1 > t2 { near_z = t2; far_z = t1; sign_z = 1.0f32 }
+                if near_z > tmin { tmin = near_z; nx = 0.0f32; ny = 0.0f32; nz = sign_z }
+                if far_z < tmax { tmax = far_z }
+                if tmin > tmax { return .None }
+            }
+
+            if tmin < 0.0f32 || tmin > max_t {
+                return .None
+            }
+            .Some(PickHit3D {
+                loc,
+                dist: tmin,
+                hit_x: std.f32.fma(ray.dx, tmin, ray.ox),
+                hit_y: std.f32.fma(ray.dy, tmin, ray.oy),
+                hit_z: std.f32.fma(ray.dz, tmin, ray.oz),
+                normal_x: nx,
+                normal_y: ny,
+                normal_z: nz,
+            })
+        }
+    }
+}

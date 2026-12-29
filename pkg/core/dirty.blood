@@ -1,0 +1,177 @@
+namespace rome.core
+
+/// Open-word bitset backed by `Vec<u64>`, pre-allocated to `bit_cap`.
+/// Chosen over `std.BitSet` in Blood 0.0.25 because `std.BitSet` keeps `priv words` closed,
+/// whereas Phase 2 `par_for_chunks_mut` needs disjoint mutable `[u64]` word slices.
+pub struct DirtyBits {
+    priv words: Vec<u64>,
+    priv bit_cap: u64,
+}
+
+priv fn words_for_bits(bit_cap: u64) -> u64 {
+    if bit_cap == 0u64 {
+        0u64
+    } else {
+        (bit_cap - 1u64) / 64u64 + 1u64
+    }
+}
+
+pub fn DirtyBits.with_capacity(bit_cap: u64) -> DirtyBits {
+    let wc: u64 = words_for_bits(bit_cap)
+    DirtyBits {
+        words: Vec.filled<u64>(wc, 0u64),
+        bit_cap,
+    }
+}
+
+pub fn DirtyBits.bit_cap(d: DirtyBits) -> u64 {
+    d.bit_cap
+}
+
+pub fn DirtyBits.word_len(d: DirtyBits) -> u64 {
+    d.words.len()
+}
+
+pub fn DirtyBits.words_view(d: DirtyBits) -> [u64] {
+    d.words.view_of()
+}
+
+pub fn DirtyBits.words_mut(mut d: DirtyBits) -> [u64] {
+    let n: u64 = d.words.len()
+    d.words.slice_mut(0u64, n)
+}
+
+/// Explicitly grows bit capacity between ticks (never call inside hot `tick` loops).
+pub fn DirtyBits.resize_cap(mut d: DirtyBits, new_bit_cap: u64) {
+    if new_bit_cap <= d.bit_cap {
+        return
+    }
+    let need_words: u64 = words_for_bits(new_bit_cap)
+    let cur_words: u64 = d.words.len()
+    if need_words > cur_words {
+        d.words.reserve(need_words - cur_words)
+        for _i in cur_words..need_words {
+            d.words.push(0u64)
+        }
+    }
+    d.bit_cap = new_bit_cap
+}
+
+@inline
+pub fn DirtyBits.set(mut d: DirtyBits, bit: u64) {
+    if bit >= d.bit_cap {
+        return
+    }
+    let w: u64 = bit >> 6u64
+    let mask: u64 = 1u64 << (bit & 63u64)
+    d.words[w] = d.words[w] | mask
+}
+
+@inline
+pub fn DirtyBits.clear(mut d: DirtyBits, bit: u64) {
+    if bit >= d.bit_cap {
+        return
+    }
+    let w: u64 = bit >> 6u64
+    let mask: u64 = ~(1u64 << (bit & 63u64))
+    d.words[w] = d.words[w] & mask
+}
+
+@inline
+pub fn DirtyBits.get(d: DirtyBits, bit: u64) -> bool {
+    if bit >= d.bit_cap {
+        return false
+    }
+    let w: u64 = bit >> 6u64
+    let mask: u64 = 1u64 << (bit & 63u64)
+    (d.words[w] & mask) != 0u64
+}
+
+pub fn DirtyBits.clear_all(mut d: DirtyBits) {
+    let ws: [u64] = d.words_mut()
+    let n: u64 = ws.len()
+    for i in 0u64..n {
+        ws[i] = 0u64
+    }
+}
+
+pub fn DirtyBits.count_ones(d: DirtyBits) -> u64 {
+    let ws: [u64] = d.words.view_of()
+    let n: u64 = ws.len()
+    let total: u64 = 0u64
+    for i in 0u64..n {
+        total = total + std.u64.popcount(ws[i])
+    }
+    total
+}
+
+/// Visits every set bit index in ascending order in O(words + set_bits) via `tzcnt` + `blsr`.
+pub fn DirtyBits.for_each_set(d: DirtyBits, f: |u64| -> ()) {
+    let ws: [u64] = d.words.view_of()
+    let n: u64 = ws.len()
+    for wi in 0u64..n {
+        let word: u64 = ws[wi]
+        let base: u64 = wi << 6u64
+        while word != 0u64 {
+            let bit: u64 = std.u64.trailing_zeros(word)
+            f(base + bit)
+            word = std.u64.clear_lowest(word)
+        }
+    }
+}
+
+/// Dual per-table dirty tracker:
+/// - `all_dirty`: 1-bit table flag for dense SIMD passes (0 ns overhead inside SIMD loops).
+/// - `bits`: sparse per-row `DirtyBits` for selective mutations, `swap_remove`, and Phase 2 chunks.
+pub struct DirtyTracker {
+    pub all_dirty: bool,
+    pub bits: DirtyBits,
+}
+
+pub fn DirtyTracker.with_capacity(cap: u64) -> DirtyTracker {
+    DirtyTracker {
+        all_dirty: false,
+        bits: DirtyBits.with_capacity(cap),
+    }
+}
+
+@inline
+pub fn DirtyTracker.mark_all(mut t: DirtyTracker) {
+    t.all_dirty = true
+}
+
+@inline
+pub fn DirtyTracker.mark_row(mut t: DirtyTracker, row: u64) {
+    if !t.all_dirty {
+        t.bits.set(row)
+    }
+}
+
+@inline
+pub fn DirtyTracker.is_row_dirty(t: DirtyTracker, row: u64) -> bool {
+    t.all_dirty || t.bits.get(row)
+}
+
+/// Synchronizes dirty tracking with `swap_remove(row)` where `old_last` was the final row before removal.
+/// Rule: if another row relocated into `row` (`row < old_last`), always mark `row` dirty;
+/// always clear `old_last`'s bit.
+@inline
+pub fn DirtyTracker.on_swap_remove(mut t: DirtyTracker, row: u64, old_last: u64) {
+    if row < old_last {
+        t.bits.set(row)
+    }
+    t.bits.clear(old_last)
+}
+
+pub fn DirtyTracker.clear_all(mut t: DirtyTracker) {
+    t.all_dirty = false
+    t.bits.clear_all()
+}
+
+pub fn DirtyTracker.dirty_count(t: DirtyTracker, live_len: u64) -> u64 {
+    if t.all_dirty {
+        live_len
+    } else {
+        t.bits.count_ones()
+    }
+}

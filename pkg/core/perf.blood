@@ -1,0 +1,120 @@
+namespace rome.core
+
+/// Point-in-time hardware counter snapshot using `std.perf` intrinsics (requires `caps: []`).
+@derive(Copy, Eq, Show)
+pub struct PerfSnapshot {
+    pub time_ns: u64,
+    pub heap_allocs: u64,
+    pub heap_bytes: u64,
+    pub buffer_copies: u64,
+}
+
+/// Counter deltas measured between `PerfProbe.start()` and `PerfProbe.stop()`.
+@derive(Copy, Eq, Show)
+pub struct PerfDelta {
+    pub elapsed_ns: u64,
+    pub heap_allocs: u64,
+    pub heap_bytes: u64,
+    pub buffer_copies: u64,
+}
+
+/// Lightweight zero-allocation probe wrapping `std.perf.*` intrinsics.
+@derive(Copy, Eq, Show)
+pub struct PerfProbe {
+    pub start: PerfSnapshot,
+}
+
+priv fn saturating_sub_u64(after: u64, before: u64) -> u64 {
+    if after >= before {
+        after - before
+    } else {
+        0u64
+    }
+}
+
+pub fn PerfSnapshot.capture() -> PerfSnapshot {
+    PerfSnapshot {
+        time_ns: std.perf.now_ns(),
+        heap_allocs: std.perf.heap_allocs(),
+        heap_bytes: std.perf.heap_bytes(),
+        buffer_copies: std.perf.buffer_copies(),
+    }
+}
+
+pub fn PerfProbe.start() -> PerfProbe {
+    PerfProbe { start: PerfSnapshot.capture() }
+}
+
+pub fn PerfProbe.stop(p: PerfProbe) -> PerfDelta {
+    let end: PerfSnapshot = PerfSnapshot.capture()
+    PerfDelta {
+        elapsed_ns: saturating_sub_u64(end.time_ns, p.start.time_ns),
+        heap_allocs: saturating_sub_u64(end.heap_allocs, p.start.heap_allocs),
+        heap_bytes: saturating_sub_u64(end.heap_bytes, p.start.heap_bytes),
+        buffer_copies: saturating_sub_u64(end.buffer_copies, p.start.buffer_copies),
+    }
+}
+
+/// Machine-checkable resource budget for hot simulation steps.
+/// A limit set to `std.u64.MAX` disables checking that specific metric.
+@derive(Copy, Eq, Show)
+pub struct HardwareBudget {
+    pub max_elapsed_ns: u64,
+    pub max_heap_allocs: u64,
+    pub max_heap_bytes: u64,
+    pub max_buffer_copies: u64,
+}
+
+/// Structured failure returned when a measured `PerfDelta` exceeds a `HardwareBudget`.
+@derive(Copy, Eq, Show)
+pub enum BudgetViolation {
+    ElapsedExceeded { actual_ns: u64, limit_ns: u64 },
+    HeapAllocsExceeded { actual: u64, limit: u64 },
+    HeapBytesExceeded { actual: u64, limit: u64 },
+    BufferCopiesExceeded { actual: u64, limit: u64 },
+}
+
+pub fn HardwareBudget.zero_alloc(max_elapsed_ns: u64) -> HardwareBudget {
+    HardwareBudget {
+        max_elapsed_ns,
+        max_heap_allocs: 0u64,
+        max_heap_bytes: 0u64,
+        max_buffer_copies: 0u64,
+    }
+}
+
+pub fn HardwareBudget.strict_zero_io() -> HardwareBudget {
+    HardwareBudget {
+        max_elapsed_ns: std.u64.MAX,
+        max_heap_allocs: 0u64,
+        max_heap_bytes: 0u64,
+        max_buffer_copies: 0u64,
+    }
+}
+
+pub fn HardwareBudget.verify(b: HardwareBudget, d: PerfDelta) fails { BudgetViolation } {
+    if d.heap_allocs > b.max_heap_allocs {
+        fail BudgetViolation.HeapAllocsExceeded {
+            actual: d.heap_allocs,
+            limit: b.max_heap_allocs,
+        }
+    }
+    if d.heap_bytes > b.max_heap_bytes {
+        fail BudgetViolation.HeapBytesExceeded {
+            actual: d.heap_bytes,
+            limit: b.max_heap_bytes,
+        }
+    }
+    if d.buffer_copies > b.max_buffer_copies {
+        fail BudgetViolation.BufferCopiesExceeded {
+            actual: d.buffer_copies,
+            limit: b.max_buffer_copies,
+        }
+    }
+    if d.elapsed_ns > b.max_elapsed_ns {
+        fail BudgetViolation.ElapsedExceeded {
+            actual_ns: d.elapsed_ns,
+            limit_ns: b.max_elapsed_ns,
+        }
+    }
+}

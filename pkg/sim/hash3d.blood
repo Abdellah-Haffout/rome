@@ -1,0 +1,374 @@
+namespace rome.sim.hash3d
+
+/// Unbounded 3D CSR Spatial Hash configuration.
+/// Memory scales strictly with `entry_cap` / `bucket_count` — zero empty-air memory!
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub cell_size: f32,
+    /// Power-of-two bucket count (pass `0u32` to auto-select `next_pow2(entry_cap * 2)`).
+    pub bucket_count: u32,
+}
+
+/// Compact 20-byte cached 3D CSR entry for zero-indirection open-world 3D radius queries.
+@derive(Copy, Eq, Show)
+pub struct Entry {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub loc: rome.core.Location,
+}
+
+/// Unbounded 3D Flat CSR Spatial Hash (`0 allocs` inside `tick`, deterministic without cell sorting).
+pub struct HashGrid {
+    pub config: Config,
+    priv inv_cell_size: f32,
+    priv bucket_count: u64,
+    priv bucket_mask: u64,
+    priv entry_cap: u64,
+    priv entry_count: u64,
+    priv count_cursor: u64,
+    priv scatter_cursor: u64,
+    priv bucket_offsets: Vec<u32>,
+    priv write_cursors: Vec<u32>,
+    priv entries: Vec<Entry>,
+    priv scratch_buckets: Vec<u32>,
+}
+
+priv fn next_pow2_u64(v: u64) -> u64 {
+    let p: u64 = 64u64
+    while p < v && p < 16777216u64 {
+        p = p << 1u64
+    }
+    p
+}
+
+pub fn HashGrid.with_capacity(config: Config, entry_cap: u32) -> HashGrid {
+    let cs: f32 = if config.cell_size <= 0.000001f32 { 4.0f32 } else { config.cell_size }
+    let cap_u64: u64 = entry_cap.to_u64()
+    let desired: u64 = if config.bucket_count == 0u32 {
+        cap_u64.wrapping_mul(2u64)
+    } else {
+        config.bucket_count.to_u64()
+    }
+    let buckets: u64 = next_pow2_u64(desired)
+    let empty_entry = Entry {
+        x: 0.0f32,
+        y: 0.0f32,
+        z: 0.0f32,
+        loc: rome.core.Location.new(0u32, 0u32),
+    }
+    HashGrid {
+        config: Config {
+            cell_size: cs,
+            bucket_count: buckets.to_u32(),
+        },
+        inv_cell_size: 1.0f32 / cs,
+        bucket_count: buckets,
+        bucket_mask: buckets.wrapping_sub(1u64),
+        entry_cap: cap_u64,
+        entry_count: 0u64,
+        count_cursor: 0u64,
+        scatter_cursor: 0u64,
+        bucket_offsets: Vec.filled<u32>(buckets.wrapping_add(1u64), 0u32),
+        write_cursors: Vec.filled<u32>(buckets, 0u32),
+        entries: Vec.filled<Entry>(cap_u64, empty_entry),
+        scratch_buckets: Vec.filled<u32>(cap_u64, 0u32),
+    }
+}
+
+pub fn HashGrid.bucket_count(g: HashGrid) -> u64 {
+    g.bucket_count
+}
+
+pub fn HashGrid.entry_count(g: HashGrid) -> u64 {
+    g.entry_count
+}
+
+@inline
+priv fn floor_cell_3d(v: f32, inv_cs: f32) -> i32 {
+    std.f32.floor(v * inv_cs).to_i32_sat()
+}
+
+@inline
+priv fn hash_cell_3d(cx: i32, cy: i32, cz: i32, mask: u64) -> u64 {
+    let hx: u32 = cx.to_u32().wrapping_mul(0x9E3779B1u32)
+    let hy: u32 = cy.to_u32().wrapping_mul(0x85EBCA77u32)
+    let hz: u32 = cz.to_u32().wrapping_mul(0xC2B2AE3Du32)
+    let h: u32 = hx ^ hy ^ hz
+    let m: u32 = (h ^ (h >> 16u32)).wrapping_mul(0x7FEB352Du32)
+    (m ^ (m >> 15u32)).to_u64() & mask
+}
+
+pub fn HashGrid.begin_build(mut g: HashGrid) {
+    let n: u64 = g.bucket_offsets.len()
+    let offs: [u32] = g.bucket_offsets.slice_mut(0u64, n)
+    for i in 0u64..n {
+        offs[i] = 0u32
+    }
+    g.entry_count = 0u64
+    g.count_cursor = 0u64
+    g.scatter_cursor = 0u64
+}
+
+pub fn HashGrid.count_points(mut g: HashGrid, xs: [f32], ys: [f32], zs: [f32]) {
+    let n_in: u64 = xs.len()
+    if ys.len() < n_in || zs.len() < n_in || n_in == 0u64 {
+        return
+    }
+    let avail: u64 = if g.entry_cap > g.count_cursor {
+        g.entry_cap - g.count_cursor
+    } else {
+        0u64
+    }
+    let count: u64 = if n_in < avail { n_in } else { avail }
+    if count == 0u64 {
+        return
+    }
+
+    let inv_cs: f32 = g.inv_cell_size
+    let mask: u64 = g.bucket_mask
+    let num_buckets: u64 = g.bucket_count
+    let base: u64 = g.count_cursor
+    let sc_end: u64 = base.wrapping_add(count)
+    let offs_len: u64 = g.bucket_offsets.len()
+    let sc_len: u64 = g.scratch_buckets.len()
+    if offs_len < num_buckets.wrapping_add(1u64) || sc_end > sc_len || sc_end < base {
+        return
+    }
+
+    let offs: [u32] = g.bucket_offsets.slice_mut(0u64, offs_len)
+    let sc: [u32] = g.scratch_buckets.slice_mut(base, sc_end)
+    let x_view: [f32] = xs[0u64..count]
+    let y_view: [f32] = ys[0u64..count]
+    let z_view: [f32] = zs[0u64..count]
+
+    for i in 0u64..count {
+        let cx: i32 = floor_cell_3d(x_view[i], inv_cs)
+        let cy: i32 = floor_cell_3d(y_view[i], inv_cs)
+        let cz: i32 = floor_cell_3d(z_view[i], inv_cs)
+        let bucket: u64 = hash_cell_3d(cx, cy, cz, mask)
+        if bucket < num_buckets {
+            sc[i] = bucket.to_u32()
+            let next_idx: u64 = bucket.wrapping_add(1u64)
+            if next_idx < offs_len {
+                offs[next_idx] = offs[next_idx].wrapping_add(1u32)
+            }
+        }
+    }
+    g.count_cursor = sc_end
+}
+
+pub fn HashGrid.finish_counts(mut g: HashGrid) {
+    let num_buckets: u64 = g.bucket_count
+    let offs_len: u64 = g.bucket_offsets.len()
+    let cur_len: u64 = g.write_cursors.len()
+    if offs_len < num_buckets.wrapping_add(1u64) || cur_len < num_buckets {
+        return
+    }
+    let offs: [u32] = g.bucket_offsets.slice_mut(0u64, offs_len)
+    let curs: [u32] = g.write_cursors.slice_mut(0u64, cur_len)
+    let running: u32 = 0u32
+    offs[0u64] = 0u32
+    for b in 0u64..num_buckets {
+        curs[b] = running
+        let next_idx: u64 = b.wrapping_add(1u64)
+        if next_idx < offs_len {
+            running = running.wrapping_add(offs[next_idx])
+            offs[next_idx] = running
+        }
+    }
+    g.entry_count = g.count_cursor
+    g.scatter_cursor = 0u64
+}
+
+pub fn HashGrid.scatter_points(
+    mut g: HashGrid,
+    table_id: u32,
+    base_row: u32,
+    xs: [f32],
+    ys: [f32],
+    zs: [f32],
+) {
+    let n_in: u64 = xs.len()
+    if ys.len() < n_in || zs.len() < n_in || n_in == 0u64 {
+        return
+    }
+    let avail: u64 = if g.entry_count > g.scatter_cursor {
+        g.entry_count - g.scatter_cursor
+    } else {
+        0u64
+    }
+    let count: u64 = if n_in < avail { n_in } else { avail }
+    if count == 0u64 {
+        return
+    }
+
+    let base: u64 = g.scatter_cursor
+    let sc_end: u64 = base.wrapping_add(count)
+    let sc_all: [u32] = g.scratch_buckets.view_of()
+    if sc_end > sc_all.len() || sc_end < base {
+        return
+    }
+    let sc: [u32] = sc_all[base..sc_end]
+    let x_view: [f32] = xs[0u64..count]
+    let y_view: [f32] = ys[0u64..count]
+    let z_view: [f32] = zs[0u64..count]
+
+    let cur_len: u64 = g.write_cursors.len()
+    let curs: [u32] = g.write_cursors.slice_mut(0u64, cur_len)
+    let ent_len: u64 = g.entries.len()
+    let ents: [Entry] = g.entries.slice_mut(0u64, ent_len)
+
+    for i in 0u64..count {
+        let bucket: u64 = sc[i].to_u64()
+        if bucket < cur_len {
+            let pos: u64 = curs[bucket].to_u64()
+            if pos < ent_len {
+                ents[pos] = Entry {
+                    x: x_view[i],
+                    y: y_view[i],
+                    z: z_view[i],
+                    loc: rome.core.Location.new(table_id, base_row.wrapping_add(i.to_u32())),
+                }
+                curs[bucket] = curs[bucket].wrapping_add(1u32)
+            }
+        }
+    }
+    g.scatter_cursor = sc_end
+}
+
+pub fn HashGrid.for_each_in_radius(
+    g: HashGrid,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius: f32,
+    f: |rome.core.Location| -> (),
+) {
+    if g.entry_count == 0u64 || radius < 0.0f32 {
+        return
+    }
+    let inv_cs: f32 = g.inv_cell_size
+    let mask: u64 = g.bucket_mask
+    let x0: i32 = floor_cell_3d(cx - radius, inv_cs)
+    let x1: i32 = floor_cell_3d(cx + radius, inv_cs)
+    let y0: i32 = floor_cell_3d(cy - radius, inv_cs)
+    let y1: i32 = floor_cell_3d(cy + radius, inv_cs)
+    let z0: i32 = floor_cell_3d(cz - radius, inv_cs)
+    let z1: i32 = floor_cell_3d(cz + radius, inv_cs)
+    if x1 < x0 || y1 < y0 || z1 < z0 {
+        return
+    }
+    let nx: u64 = x1.wrapping_sub(x0).to_u32().to_u64().wrapping_add(1u64)
+    let ny: u64 = y1.wrapping_sub(y0).to_u32().to_u64().wrapping_add(1u64)
+    let nz: u64 = z1.wrapping_sub(z0).to_u32().to_u64().wrapping_add(1u64)
+    let r2: f32 = radius * radius
+
+    let offs: [u32] = g.bucket_offsets.view_of()
+    let ents: [Entry] = g.entries.view_of()
+    let offs_len: u64 = offs.len()
+    let ent_len: u64 = ents.len()
+
+    for dz_i in 0u64..nz {
+        let cell_z: i32 = z0.wrapping_add(dz_i.to_u32().to_i32())
+        for dy_i in 0u64..ny {
+            let cell_y: i32 = y0.wrapping_add(dy_i.to_u32().to_i32())
+            for dx_i in 0u64..nx {
+                let cell_x: i32 = x0.wrapping_add(dx_i.to_u32().to_i32())
+                let bucket: u64 = hash_cell_3d(cell_x, cell_y, cell_z, mask)
+                let next_idx: u64 = bucket.wrapping_add(1u64)
+                if next_idx < offs_len && bucket < next_idx {
+                    let start: u64 = offs[bucket].to_u64()
+                    let end: u64 = offs[next_idx].to_u64()
+                    let clamped_end: u64 = if end <= ent_len { end } else { ent_len }
+                    if start < clamped_end {
+                        let slice: [Entry] = ents[start..clamped_end]
+                        for k in 0u64..slice.len() {
+                            let e: Entry = slice[k]
+                            let dx: f32 = e.x - cx
+                            let dy: f32 = e.y - cy
+                            let dz: f32 = e.z - cz
+                            if dx * dx + dy * dy + dz * dz <= r2 {
+                                if floor_cell_3d(e.x, inv_cs) == cell_x
+                                    && floor_cell_3d(e.y, inv_cs) == cell_y
+                                    && floor_cell_3d(e.z, inv_cs) == cell_z
+                                {
+                                    f(e.loc)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@inline
+pub fn HashGrid.count_in_radius(
+    g: HashGrid,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius: f32,
+) -> u64 {
+    if g.entry_count == 0u64 || radius < 0.0f32 {
+        return 0u64
+    }
+    let inv_cs: f32 = g.inv_cell_size
+    let mask: u64 = g.bucket_mask
+    let x0: i32 = floor_cell_3d(cx - radius, inv_cs)
+    let x1: i32 = floor_cell_3d(cx + radius, inv_cs)
+    let y0: i32 = floor_cell_3d(cy - radius, inv_cs)
+    let y1: i32 = floor_cell_3d(cy + radius, inv_cs)
+    let z0: i32 = floor_cell_3d(cz - radius, inv_cs)
+    let z1: i32 = floor_cell_3d(cz + radius, inv_cs)
+    if x1 < x0 || y1 < y0 || z1 < z0 {
+        return 0u64
+    }
+    let nx: u64 = x1.wrapping_sub(x0).to_u32().to_u64().wrapping_add(1u64)
+    let ny: u64 = y1.wrapping_sub(y0).to_u32().to_u64().wrapping_add(1u64)
+    let nz: u64 = z1.wrapping_sub(z0).to_u32().to_u64().wrapping_add(1u64)
+    let r2: f32 = radius * radius
+
+    let offs: [u32] = g.bucket_offsets.view_of()
+    let ents: [Entry] = g.entries.view_of()
+    let offs_len: u64 = offs.len()
+    let ent_len: u64 = ents.len()
+    let hits: u64 = 0u64
+
+    for dz_i in 0u64..nz {
+        let cell_z: i32 = z0.wrapping_add(dz_i.to_u32().to_i32())
+        for dy_i in 0u64..ny {
+            let cell_y: i32 = y0.wrapping_add(dy_i.to_u32().to_i32())
+            for dx_i in 0u64..nx {
+                let cell_x: i32 = x0.wrapping_add(dx_i.to_u32().to_i32())
+                let bucket: u64 = hash_cell_3d(cell_x, cell_y, cell_z, mask)
+                let next_idx: u64 = bucket.wrapping_add(1u64)
+                if next_idx < offs_len && bucket < next_idx {
+                    let start: u64 = offs[bucket].to_u64()
+                    let end: u64 = offs[next_idx].to_u64()
+                    let clamped_end: u64 = if end <= ent_len { end } else { ent_len }
+                    if start < clamped_end {
+                        let slice: [Entry] = ents[start..clamped_end]
+                        for k in 0u64..slice.len() {
+                            let e: Entry = slice[k]
+                            let dx: f32 = e.x - cx
+                            let dy: f32 = e.y - cy
+                            let dz: f32 = e.z - cz
+                            if dx * dx + dy * dy + dz * dz <= r2 {
+                                if floor_cell_3d(e.x, inv_cs) == cell_x
+                                    && floor_cell_3d(e.y, inv_cs) == cell_y
+                                    && floor_cell_3d(e.z, inv_cs) == cell_z
+                                {
+                                    hits = hits.wrapping_add(1u64)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hits
+}

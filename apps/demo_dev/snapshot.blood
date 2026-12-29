@@ -1,0 +1,160 @@
+namespace demo.dev
+
+// Zero-dep cross-package `@deriver` proxies mounted in `apps/demo_dev` (dev build ONLY):
+// `demo.game` and `pkg/*` NEVER depend on `tools/agent`, while `rome.agent.derive_component_schema`
+// reflects `OpenStaticRow` and `OpenDynamicRow` read-only at compile time with ZERO drift!
+@derive(Copy, rome.agent.ComponentSchema)
+pub struct OpenStaticProxy {
+    pub row: demo.game.OpenStaticRow,
+}
+
+@derive(Copy, rome.agent.ComponentSchema)
+pub struct OpenDynamicProxy {
+    pub row: demo.game.OpenDynamicRow,
+}
+
+pub const TABLE_OPEN_STATICS: u32 = 0u32
+pub const TABLE_OPEN_DYNAMICS: u32 = 1u32
+pub const DEFAULT_DT_NS: u64 = 16666667u64
+/// Hard cap on retained dev snapshots (slot `0` = baseline, slots `1..MAX_SNAPSHOTS` = ring).
+pub const MAX_SNAPSHOTS: u64 = 16u64
+
+/// Packs `clock` + `OpenWorld` (`Entities`, flat `statics` SoA, chunked `dynamics` SoA)
+/// into `snap` as tight raw binary (`RMSN` v1). Zero JSON, zero string allocation.
+@inline(never)
+pub fn pack_open_world_snapshot(
+    world: demo.game.OpenWorld,
+    clock: rome.core.SimClock,
+    mut snap: rome.agent.SnapshotBuf,
+) {
+    let wh: u64 = world.world_hash(clock)
+    snap.clear()
+    snap.tick = clock.tick
+    snap.world_hash = wh
+    rome.agent.write_snapshot_header(mut snap.bytes, clock.tick, wh)
+    rome.agent.pack_clock(clock, mut snap.bytes)
+    rome.agent.pack_entities(world.entities, mut snap.bytes)
+
+    let sv = world.statics.cols.view_of()
+    rome.agent.pack_entity_slice(world.statics.row_to_entity_view(), mut snap.bytes)
+    rome.agent.pack_f32_slice(sv.x, mut snap.bytes)
+    rome.agent.pack_f32_slice(sv.y, mut snap.bytes)
+    rome.agent.pack_f32_slice(sv.radius, mut snap.bytes)
+    rome.agent.pack_u32_slice(sv.sector_id, mut snap.bytes)
+
+    let chunks = world.dynamics.chunks_view()
+    snap.bytes.push_u64_le(chunks.len())
+    for ci in 0u64..chunks.len() {
+        let ch = chunks[ci]
+        let dv = ch.cols.view_of()
+        rome.agent.pack_entity_slice(ch.row_to_entity_view(), mut snap.bytes)
+        rome.agent.pack_f32_slice(dv.x, mut snap.bytes)
+        rome.agent.pack_f32_slice(dv.y, mut snap.bytes)
+        rome.agent.pack_f32_slice(dv.vx, mut snap.bytes)
+        rome.agent.pack_f32_slice(dv.vy, mut snap.bytes)
+        rome.agent.pack_f32_slice(dv.radius, mut snap.bytes)
+    }
+}
+
+/// Restores `clock` + `OpenWorld` bit-identically in place from `snap` (`0 allocs` when scratch
+/// buffers and table capacities are pre-allocated), then rebuilds `dyn_hash`.
+@inline(never)
+pub fn unpack_open_world_snapshot(
+    snap: rome.agent.SnapshotBuf,
+    mut world: demo.game.OpenWorld,
+    mut clock: rome.core.SimClock,
+    mut scratch_slots: Vec<rome.core.SlotEntry>,
+    mut scratch_ents: Vec<rome.core.Entity>,
+    mut scratch_x: Vec<f32>,
+    mut scratch_y: Vec<f32>,
+    mut scratch_vx: Vec<f32>,
+    mut scratch_vy: Vec<f32>,
+    mut scratch_r: Vec<f32>,
+    mut scratch_u32: Vec<u32>,
+) fails { std.Malformed, rome.core.TableError } {
+    let r = std.bytes.Reader.new(snap.bytes.view_of())
+    let (expected_tick, expected_wh) = rome.agent.read_snapshot_header(mut r)?
+    clock = rome.agent.unpack_clock(mut r)?
+    rome.agent.unpack_entities(mut r, mut world.entities, mut scratch_slots)?
+
+    let Some(s_len) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    scratch_ents.clear()
+    for _i in 0u64..s_len {
+        let Some(raw) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+        scratch_ents.push(rome.core.Entity.from_u64(raw))
+    }
+    ensure_f32_len(mut scratch_x, s_len)
+    ensure_f32_len(mut scratch_y, s_len)
+    ensure_f32_len(mut scratch_r, s_len)
+    ensure_u32_len(mut scratch_u32, s_len)
+    let _ = rome.agent.unpack_f32_into(mut r, mut scratch_x.slice_mut(0u64, s_len))?
+    let _ = rome.agent.unpack_f32_into(mut r, mut scratch_y.slice_mut(0u64, s_len))?
+    let _ = rome.agent.unpack_f32_into(mut r, mut scratch_r.slice_mut(0u64, s_len))?
+    let _ = rome.agent.unpack_u32_into(mut r, mut scratch_u32.slice_mut(0u64, s_len))?
+
+    world.statics.clear()
+    for i in 0u64..s_len {
+        let row = demo.game.OpenStaticRow {
+            x: scratch_x[i],
+            y: scratch_y[i],
+            radius: scratch_r[i],
+            sector_id: scratch_u32[i],
+        }
+        let _ = world.statics.push_with(scratch_ents[i]) { mut cols => cols.push(row) }?
+    }
+    world.statics.begin_tick_changes()
+
+    let Some(n_chunks) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+    world.dynamics.clear()
+    for _ci in 0u64..n_chunks {
+        let Some(clen) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+        scratch_ents.clear()
+        for _i in 0u64..clen {
+            let Some(raw) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+            scratch_ents.push(rome.core.Entity.from_u64(raw))
+        }
+        ensure_f32_len(mut scratch_x, clen)
+        ensure_f32_len(mut scratch_y, clen)
+        ensure_f32_len(mut scratch_vx, clen)
+        ensure_f32_len(mut scratch_vy, clen)
+        ensure_f32_len(mut scratch_r, clen)
+        let _ = rome.agent.unpack_f32_into(mut r, mut scratch_x.slice_mut(0u64, clen))?
+        let _ = rome.agent.unpack_f32_into(mut r, mut scratch_y.slice_mut(0u64, clen))?
+        let _ = rome.agent.unpack_f32_into(mut r, mut scratch_vx.slice_mut(0u64, clen))?
+        let _ = rome.agent.unpack_f32_into(mut r, mut scratch_vy.slice_mut(0u64, clen))?
+        let _ = rome.agent.unpack_f32_into(mut r, mut scratch_r.slice_mut(0u64, clen))?
+        for i in 0u64..clen {
+            let row = demo.game.OpenDynamicRow {
+                x: scratch_x[i],
+                y: scratch_y[i],
+                vx: scratch_vx[i],
+                vy: scratch_vy[i],
+                radius: scratch_r[i],
+            }
+            let _ = world.dynamics.push_with(scratch_ents[i]) { mut cols => cols.push(row) }?
+        }
+    }
+    world.dynamics.begin_tick_changes()
+    world.rebuild_dynamic_hash()
+    if clock.tick != expected_tick || world.world_hash(clock) != expected_wh {
+        fail std.Malformed { at: 0u64 }
+    }
+}
+
+priv fn ensure_f32_len(mut v: Vec<f32>, need: u64) {
+    if v.len() < need {
+        v.reserve(need - v.len())
+        while v.len() < need {
+            v.push(0.0f32)
+        }
+    }
+}
+
+priv fn ensure_u32_len(mut v: Vec<u32>, need: u64) {
+    if v.len() < need {
+        v.reserve(need - v.len())
+        while v.len() < need {
+            v.push(0u32)
+        }
+    }
+}

@@ -1,0 +1,743 @@
+namespace demo.game
+
+// ============================================================================
+// Reference benchmark scenario constants (`bench_scenario_v1`)
+// ============================================================================
+
+pub const SCENARIO_VERSION: str = "bench_scenario_v1"
+pub const SCENARIO_SEED: u64 = 0x5EEDu64
+pub const WORLD_SIZE: f32 = 1024.0f32
+pub const GRID_CELL_SIZE: f32 = 4.0f32
+pub const GRID_DIM: u32 = 256u32
+pub const FIXED_DT_NS: u64 = 16666667u64
+pub const QUERY_RADIUS: f32 = 2.0f32
+pub const MAX_SPEED: f32 = 10.0f32
+
+pub const TABLE_STATICS: u32 = 0u32
+pub const TABLE_MOVERS: u32 = 1u32
+pub const TABLE_PROJECTILES: u32 = 2u32
+
+pub const STATIC_COUNT: u32 = 70000u32
+pub const MOVER_COUNT: u32 = 25000u32
+pub const PROJECTILE_COUNT: u32 = 5000u32
+pub const TOTAL_ENTITIES: u32 = 100000u32
+
+// Declared hot SoA payload bytes per entity for each table (verified in tests).
+pub const STATIC_SOA_BYTES_PER_ENTITY: u64 = 16u64
+pub const MOVER_SOA_BYTES_PER_ENTITY: u64 = 20u64
+pub const PROJECTILE_SOA_BYTES_PER_ENTITY: u64 = 24u64
+// Core hot ECS metadata: 12 B SlotEntry + 8 B row_to_entity + 0.125 B dirty bits (~20 B integer floor).
+pub const CORE_META_BYTES_PER_ENTITY: u64 = 20u64
+
+// ============================================================================
+// Game-defined hot SoA component schemas (never inside `rome.core` or `rome.sim`)
+// ============================================================================
+
+/// Static tier entity (`16 B` hot SoA payload).
+@derive(Copy, Eq, std.SoA)
+pub struct StaticRow {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub tag: u32,
+}
+
+/// Active moving tier entity (`20 B` hot SoA payload).
+@derive(Copy, Eq, std.SoA)
+pub struct MoverRow {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub radius: f32,
+}
+
+/// Active projectile tier entity (`24 B` hot SoA payload).
+@derive(Copy, Eq, std.SoA)
+pub struct ProjectileRow {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub radius: f32,
+    pub ttl: f32,
+}
+
+impl rome.core.Columns for StaticRow.SoA {
+    fn col_len(c: Self) -> u64 { StaticRow.SoA.len(c) }
+    fn col_swap_remove_row(mut c: Self, row: u64) fails { std.NotFound } {
+        let _r: StaticRow = StaticRow.SoA.swap_remove(mut c, row)?
+    }
+    fn col_swap_remove_from(mut dst: Self, dst_row: u64, mut src: Self) fails { std.NotFound } {
+        let moved: StaticRow = match StaticRow.SoA.pop(mut src) {
+            .Some(v) => v,
+            .None => fail std.NotFound {},
+        }
+        StaticRow.SoA.set(mut dst, dst_row, move moved)?
+    }
+    fn col_truncate(mut c: Self, len: u64) { StaticRow.SoA.truncate(mut c, len) }
+    fn col_clear(mut c: Self) { StaticRow.SoA.clear(mut c) }
+}
+
+impl rome.core.Columns for MoverRow.SoA {
+    fn col_len(c: Self) -> u64 { MoverRow.SoA.len(c) }
+    fn col_swap_remove_row(mut c: Self, row: u64) fails { std.NotFound } {
+        let _r: MoverRow = MoverRow.SoA.swap_remove(mut c, row)?
+    }
+    fn col_swap_remove_from(mut dst: Self, dst_row: u64, mut src: Self) fails { std.NotFound } {
+        let moved: MoverRow = match MoverRow.SoA.pop(mut src) {
+            .Some(v) => v,
+            .None => fail std.NotFound {},
+        }
+        MoverRow.SoA.set(mut dst, dst_row, move moved)?
+    }
+    fn col_truncate(mut c: Self, len: u64) { MoverRow.SoA.truncate(mut c, len) }
+    fn col_clear(mut c: Self) { MoverRow.SoA.clear(mut c) }
+}
+
+impl rome.core.Columns for ProjectileRow.SoA {
+    fn col_len(c: Self) -> u64 { ProjectileRow.SoA.len(c) }
+    fn col_swap_remove_row(mut c: Self, row: u64) fails { std.NotFound } {
+        let _r: ProjectileRow = ProjectileRow.SoA.swap_remove(mut c, row)?
+    }
+    fn col_swap_remove_from(mut dst: Self, dst_row: u64, mut src: Self) fails { std.NotFound } {
+        let moved: ProjectileRow = match ProjectileRow.SoA.pop(mut src) {
+            .Some(v) => v,
+            .None => fail std.NotFound {},
+        }
+        ProjectileRow.SoA.set(mut dst, dst_row, move moved)?
+    }
+    fn col_truncate(mut c: Self, len: u64) { ProjectileRow.SoA.truncate(mut c, len) }
+    fn col_clear(mut c: Self) { ProjectileRow.SoA.clear(mut c) }
+}
+
+// ============================================================================
+// Game-owned typed SpawnQueue (zero byte serialization inside `tick`)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum SpawnCommand {
+    Static { row: StaticRow },
+    Mover { row: MoverRow },
+    Projectile { row: ProjectileRow },
+}
+
+pub struct SpawnQueue {
+    priv items: Vec<SpawnCommand>,
+    priv cap: u64,
+}
+
+pub fn SpawnQueue.with_capacity(cap: u64) -> SpawnQueue {
+    SpawnQueue {
+        items: Vec.with_capacity<SpawnCommand>(cap),
+        cap,
+    }
+}
+
+pub fn SpawnQueue.len(q: SpawnQueue) -> u64 {
+    q.items.len()
+}
+
+pub fn SpawnQueue.push(mut q: SpawnQueue, cmd: SpawnCommand) -> bool {
+    if q.items.len() >= q.cap {
+        return false
+    }
+    q.items.push(cmd)
+    true
+}
+
+pub fn SpawnQueue.clear(mut q: SpawnQueue) {
+    q.items.clear()
+}
+
+pub fn SpawnQueue.items_view(q: SpawnQueue) -> [SpawnCommand] {
+    q.items.view_of()
+}
+
+// ============================================================================
+// DemoWorld: Static Flat Table + Active ChunkedTables + Dual CSR Grids
+// ============================================================================
+
+pub struct DemoWorld {
+    pub entities: rome.core.Entities,
+    pub statics: rome.core.Table<StaticRow.SoA>,
+    pub movers: rome.core.ChunkedTable<MoverRow.SoA>,
+    pub projectiles: rome.core.ChunkedTable<ProjectileRow.SoA>,
+    pub clock: rome.core.SimClock,
+    pub commands: rome.core.CommandQueue,
+    pub spawns: SpawnQueue,
+    pub arena: rome.core.FrameArena,
+    pub static_grid: rome.sim.grid2d.Grid2D,
+    pub dynamic_grid: rome.sim.grid2d.Grid2D,
+    pub full_grid: rome.sim.grid2d.Grid2D,
+    pub seed: u64,
+    pub last_spawn_rejected: u64,
+}
+
+pub fn default_grid_config() -> rome.sim.grid2d.Config {
+    rome.sim.grid2d.Config {
+        origin_x: 0.0f32,
+        origin_y: 0.0f32,
+        cell_size: GRID_CELL_SIZE,
+        width: GRID_DIM,
+        height: GRID_DIM,
+        max_entity_radius: 1.0f32,
+    }
+}
+
+pub fn DemoWorld.with_caps(
+    static_cap: u32,
+    mover_cap: u32,
+    proj_cap: u32,
+    seed: u64,
+) -> DemoWorld {
+    let total_cap: u32 = static_cap + mover_cap + proj_cap
+    let dyn_cap: u32 = mover_cap + proj_cap
+    let cfg: rome.sim.grid2d.Config = default_grid_config()
+    let static_ev_cap: u32 = if static_cap < 1024u32 { static_cap } else { 1024u32 }
+    let mover_ev_cap: u32 = if mover_cap < 2048u32 { mover_cap } else { 2048u32 }
+    DemoWorld {
+        entities: rome.core.Entities.with_capacity(total_cap),
+        statics: rome.core.Table.with_event_capacity(
+            TABLE_STATICS,
+            static_cap,
+            static_ev_cap,
+            move StaticRow.SoA.with_capacity(static_cap.to_u64()),
+        ),
+        movers: rome.core.ChunkedTable.with_event_capacity(TABLE_MOVERS, mover_cap, mover_ev_cap) { c =>
+            MoverRow.SoA.with_capacity(c)
+        },
+        projectiles: rome.core.ChunkedTable.with_event_capacity(TABLE_PROJECTILES, proj_cap, proj_cap) { c =>
+            ProjectileRow.SoA.with_capacity(c)
+        },
+        clock: rome.core.SimClock.fixed(FIXED_DT_NS),
+        commands: rome.core.CommandQueue.with_capacity(proj_cap.to_u64() * 2u64 + 64u64),
+        spawns: SpawnQueue.with_capacity(proj_cap.to_u64() * 2u64 + 64u64),
+        arena: rome.core.FrameArena.with_capacity(65536u64),
+        static_grid: rome.sim.grid2d.Grid2D.with_capacity(cfg, static_cap),
+        dynamic_grid: rome.sim.grid2d.Grid2D.with_capacity(cfg, dyn_cap),
+        full_grid: rome.sim.grid2d.Grid2D.with_capacity(cfg, total_cap),
+        seed,
+        last_spawn_rejected: 0u64,
+    }
+}
+
+/// Builds the exact `bench_scenario_v1` world (70k static, 25k mover, 5k projectile, seed `0x5EED`)
+/// and pre-builds `static_grid`, `dynamic_grid`, and `full_grid`.
+pub fn DemoWorld.scenario_v1() -> DemoWorld fails { rome.core.TableError } {
+    DemoWorld.scenario_scaled(STATIC_COUNT, MOVER_COUNT, PROJECTILE_COUNT, SCENARIO_SEED)?
+}
+
+pub fn DemoWorld.scenario_scaled(
+    n_static: u32,
+    n_mover: u32,
+    n_proj: u32,
+    seed: u64,
+) -> DemoWorld fails { rome.core.TableError } {
+    let w: DemoWorld = DemoWorld.with_caps(n_static, n_mover, n_proj, seed)
+
+    for i in 0u32..n_static {
+        let e_seed = rome.core.Entity.new(i, 1u32)
+        let x = rome.core.rand_f32_range(seed, 0u64, e_seed, 0u64, 0.0f32, WORLD_SIZE)
+        let y = rome.core.rand_f32_range(seed, 0u64, e_seed, 1u64, 0.0f32, WORLD_SIZE)
+        let _ = w.statics.spawn_with(mut w.entities) { mut cols =>
+            cols.push(StaticRow { x, y, radius: 0.75f32, tag: i & 15u32 })
+        }?
+    }
+
+    for i in 0u32..n_mover {
+        let e_seed = rome.core.Entity.new(n_static + i, 1u32)
+        let x = rome.core.rand_f32_range(seed, 0u64, e_seed, 0u64, 0.0f32, WORLD_SIZE)
+        let y = rome.core.rand_f32_range(seed, 0u64, e_seed, 1u64, 0.0f32, WORLD_SIZE)
+        let vx = rome.core.rand_f32_range(seed, 0u64, e_seed, 2u64, -MAX_SPEED, MAX_SPEED)
+        let vy = rome.core.rand_f32_range(seed, 0u64, e_seed, 3u64, -MAX_SPEED, MAX_SPEED)
+        let _ = w.movers.spawn_with(mut w.entities) { mut cols =>
+            cols.push(MoverRow { x, y, vx, vy, radius: 0.5f32 })
+        }?
+    }
+
+    for i in 0u32..n_proj {
+        let e_seed = rome.core.Entity.new(n_static + n_mover + i, 1u32)
+        let x = rome.core.rand_f32_range(seed, 0u64, e_seed, 0u64, 0.0f32, WORLD_SIZE)
+        let y = rome.core.rand_f32_range(seed, 0u64, e_seed, 1u64, 0.0f32, WORLD_SIZE)
+        let vx = rome.core.rand_f32_range(seed, 0u64, e_seed, 2u64, -MAX_SPEED, MAX_SPEED)
+        let vy = rome.core.rand_f32_range(seed, 0u64, e_seed, 3u64, -MAX_SPEED, MAX_SPEED)
+        let _ = w.projectiles.spawn_with(mut w.entities) { mut cols =>
+            cols.push(ProjectileRow { x, y, vx, vy, radius: 0.25f32, ttl: 5.0f32 })
+        }?
+    }
+
+    w.rebuild_static_grid()
+    w.rebuild_dynamic_grid()
+    w.rebuild_full_grid()
+    w
+}
+
+impl rome.core.WorldAccess for DemoWorld {
+    fn table_count(w: Self) -> u32 {
+        let _ = w
+        3u32
+    }
+
+    fn table_len(w: Self, table_id: u32) -> u64 fails { rome.core.TableError } {
+        match table_id {
+            0u32 => w.statics.len(),
+            1u32 => w.movers.len(),
+            2u32 => w.projectiles.len(),
+            _ => fail rome.core.TableError.InvalidTable { table_id },
+        }
+    }
+
+    fn table_cap(w: Self, table_id: u32) -> u32 fails { rome.core.TableError } {
+        match table_id {
+            0u32 => w.statics.entity_cap(),
+            1u32 => w.movers.entity_cap(),
+            2u32 => w.projectiles.entity_cap(),
+            _ => fail rome.core.TableError.InvalidTable { table_id },
+        }
+    }
+
+    fn entity_at(w: Self, table_id: u32, row: u32) -> Option<rome.core.Entity> fails { rome.core.TableError } {
+        match table_id {
+            0u32 => w.statics.entity_at(row.to_u64()),
+            1u32 => w.movers.entity_at(row.to_u64()),
+            2u32 => w.projectiles.entity_at(row.to_u64()),
+            _ => fail rome.core.TableError.InvalidTable { table_id },
+        }
+    }
+
+    fn swap_remove_row(mut w: Self, table_id: u32, row: u32) -> rome.core.SwapRemoveResult fails { rome.core.TableError } {
+        match table_id {
+            0u32 => w.statics.swap_remove(row)?,
+            1u32 => w.movers.swap_remove(row)?,
+            2u32 => w.projectiles.swap_remove(row)?,
+            _ => fail rome.core.TableError.InvalidTable { table_id },
+        }
+    }
+}
+
+impl rome.sim.grid2d.Spatial2DView for DemoWorld {
+    fn bounds_2d(w: Self, loc: rome.core.Location) -> rome.sim.Bounds2D {
+        let r: u64 = loc.row.to_u64()
+        match loc.table {
+            0u32 => {
+                let v = w.statics.cols.view_of()
+                rome.sim.Bounds2D.Circle { cx: v.x[r], cy: v.y[r], radius: v.radius[r] }
+            }
+            1u32 => {
+                let ci: u64 = r >> rome.core.CHUNK_SHIFT
+                let lane: u64 = r & rome.core.CHUNK_MASK
+                let v = w.movers.chunks_view()[ci].cols.view_of()
+                rome.sim.Bounds2D.Circle { cx: v.x[lane], cy: v.y[lane], radius: v.radius[lane] }
+            }
+            2u32 => {
+                let ci: u64 = r >> rome.core.CHUNK_SHIFT
+                let lane: u64 = r & rome.core.CHUNK_MASK
+                let v = w.projectiles.chunks_view()[ci].cols.view_of()
+                rome.sim.Bounds2D.Circle { cx: v.x[lane], cy: v.y[lane], radius: v.radius[lane] }
+            }
+            _ => rome.sim.Bounds2D.Circle { cx: 0.0f32, cy: 0.0f32, radius: 0.0f32 },
+        }
+    }
+}
+
+// ============================================================================
+// Hot SIMD kernels (`100% loop-proved`, `f32x8 + fma` + `std.f32.fma` tail)
+// ============================================================================
+
+@inline(never)
+pub fn step_mover_chunk(mut ch: rome.core.TableChunk<MoverRow.SoA>, dt: f32) {
+    let v = ch.cols.view_of_mut()
+    let n = v.x.len()
+    if v.y.len() < n || v.vx.len() < n || v.vy.len() < n {
+        return
+    }
+    let vdt = std.simd.f32x8.splat(dt)
+    let vlo = std.simd.f32x8.splat(0.0f32)
+    let vhi = std.simd.f32x8.splat(WORLD_SIZE)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let px = std.simd.f32x8.load_slice(v.x, i)
+        let py = std.simd.f32x8.load_slice(v.y, i)
+        let vx = std.simd.f32x8.load_slice(v.vx, i)
+        let vy = std.simd.f32x8.load_slice(v.vy, i)
+        let nx = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.fma(vx, vdt, px), vlo), vhi)
+        let ny = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.fma(vy, vdt, py), vlo), vhi)
+        std.simd.f32x8.store_slice(nx, mut v.x, i)
+        std.simd.f32x8.store_slice(ny, mut v.y, i)
+        i = i + 8u64
+    }
+    while i < n {
+        let nx = std.f32.fma(v.vx[i], dt, v.x[i])
+        let ny = std.f32.fma(v.vy[i], dt, v.y[i])
+        v.x[i] = if nx < 0.0f32 { 0.0f32 } else if nx > WORLD_SIZE { WORLD_SIZE } else { nx }
+        v.y[i] = if ny < 0.0f32 { 0.0f32 } else if ny > WORLD_SIZE { WORLD_SIZE } else { ny }
+        i = i + 1u64
+    }
+    ch.mark_all_dirty()
+}
+
+@inline(never)
+pub fn step_projectile_chunk(mut ch: rome.core.TableChunk<ProjectileRow.SoA>, dt: f32) {
+    let v = ch.cols.view_of_mut()
+    let n = v.x.len()
+    if v.y.len() < n || v.vx.len() < n || v.vy.len() < n || v.ttl.len() < n {
+        return
+    }
+    let vdt = std.simd.f32x8.splat(dt)
+    let vlo = std.simd.f32x8.splat(0.0f32)
+    let vhi = std.simd.f32x8.splat(WORLD_SIZE)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let px = std.simd.f32x8.load_slice(v.x, i)
+        let py = std.simd.f32x8.load_slice(v.y, i)
+        let vx = std.simd.f32x8.load_slice(v.vx, i)
+        let vy = std.simd.f32x8.load_slice(v.vy, i)
+        let ttl = std.simd.f32x8.load_slice(v.ttl, i)
+        let nx = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.fma(vx, vdt, px), vlo), vhi)
+        let ny = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.fma(vy, vdt, py), vlo), vhi)
+        let nttl = std.simd.f32x8.sub(ttl, vdt)
+        std.simd.f32x8.store_slice(nx, mut v.x, i)
+        std.simd.f32x8.store_slice(ny, mut v.y, i)
+        std.simd.f32x8.store_slice(nttl, mut v.ttl, i)
+        i = i + 8u64
+    }
+    while i < n {
+        let nx = std.f32.fma(v.vx[i], dt, v.x[i])
+        let ny = std.f32.fma(v.vy[i], dt, v.y[i])
+        v.x[i] = if nx < 0.0f32 { 0.0f32 } else if nx > WORLD_SIZE { WORLD_SIZE } else { nx }
+        v.y[i] = if ny < 0.0f32 { 0.0f32 } else if ny > WORLD_SIZE { WORLD_SIZE } else { ny }
+        v.ttl[i] = v.ttl[i] - dt
+        i = i + 1u64
+    }
+    ch.mark_all_dirty()
+}
+
+// ============================================================================
+// Spatial Grid Rebuild (Static 0 ms/tick vs Dynamic 30k vs Full 100k)
+// ============================================================================
+
+@inline(never)
+pub fn DemoWorld.rebuild_static_grid(mut w: DemoWorld) {
+    let sv = w.statics.cols.view_of()
+    w.static_grid.begin_build()
+    w.static_grid.count_points(sv.x, sv.y)
+    w.static_grid.finish_counts()
+    w.static_grid.scatter_points(TABLE_STATICS, 0u32, sv.x, sv.y)
+}
+
+@inline(never)
+pub fn DemoWorld.rebuild_dynamic_grid(mut w: DemoWorld) {
+    w.dynamic_grid.begin_build()
+    let mchunks = w.movers.chunks_view()
+    for ci in 0u64..mchunks.len() {
+        let mv = mchunks[ci].cols.view_of()
+        w.dynamic_grid.count_points(mv.x, mv.y)
+    }
+    let pchunks = w.projectiles.chunks_view()
+    for ci in 0u64..pchunks.len() {
+        let pv = pchunks[ci].cols.view_of()
+        w.dynamic_grid.count_points(pv.x, pv.y)
+    }
+    w.dynamic_grid.finish_counts()
+    for ci in 0u64..mchunks.len() {
+        let mv = mchunks[ci].cols.view_of()
+        w.dynamic_grid.scatter_points(TABLE_MOVERS, mchunks[ci].base_row(), mv.x, mv.y)
+    }
+    for ci in 0u64..pchunks.len() {
+        let pv = pchunks[ci].cols.view_of()
+        w.dynamic_grid.scatter_points(TABLE_PROJECTILES, pchunks[ci].base_row(), pv.x, pv.y)
+    }
+}
+
+@inline(never)
+pub fn DemoWorld.rebuild_full_grid(mut w: DemoWorld) {
+    w.full_grid.begin_build()
+    let sv = w.statics.cols.view_of()
+    w.full_grid.count_points(sv.x, sv.y)
+    let mchunks = w.movers.chunks_view()
+    for ci in 0u64..mchunks.len() {
+        let mv = mchunks[ci].cols.view_of()
+        w.full_grid.count_points(mv.x, mv.y)
+    }
+    let pchunks = w.projectiles.chunks_view()
+    for ci in 0u64..pchunks.len() {
+        let pv = pchunks[ci].cols.view_of()
+        w.full_grid.count_points(pv.x, pv.y)
+    }
+    w.full_grid.finish_counts()
+    w.full_grid.scatter_points(TABLE_STATICS, 0u32, sv.x, sv.y)
+    for ci in 0u64..mchunks.len() {
+        let mv = mchunks[ci].cols.view_of()
+        w.full_grid.scatter_points(TABLE_MOVERS, mchunks[ci].base_row(), mv.x, mv.y)
+    }
+    for ci in 0u64..pchunks.len() {
+        let pv = pchunks[ci].cols.view_of()
+        w.full_grid.scatter_points(TABLE_PROJECTILES, pchunks[ci].base_row(), pv.x, pv.y)
+    }
+}
+
+@inline(never)
+priv fn query_projectiles_against_grid(
+    projectiles: rome.core.ChunkedTable<ProjectileRow.SoA>,
+    grid: rome.sim.grid2d.Grid2D,
+    dt: f32,
+) -> u64 {
+    let hits: u64 = 0u64
+    let pchunks = projectiles.chunks_view()
+    for ci in 0u64..pchunks.len() {
+        let pv = pchunks[ci].cols.view_of()
+        let n = pv.x.len()
+        if pv.y.len() < n || pv.vx.len() < n || pv.vy.len() < n {
+            continue
+        }
+        for i in 0u64..n {
+            let qx1 = pv.x[i]
+            let qy1 = pv.y[i]
+            let qx2 = std.f32.fma(pv.vx[i], dt, qx1)
+            let qy2 = std.f32.fma(pv.vy[i], dt, qy1)
+            hits = hits.wrapping_add(grid.count_in_radius(qx1, qy1, QUERY_RADIUS))
+            hits = hits.wrapping_add(grid.count_in_radius(qx2, qy2, QUERY_RADIUS))
+        }
+    }
+    hits
+}
+
+/// Runs `2 * projectile_count` (`10,000` in `bench_scenario_v1`) radius-`2.0` neighbor queries.
+/// When `use_full_grid` is false, queries `static_grid` and `dynamic_grid` in two cache-friendly passes.
+@inline(never)
+pub fn DemoWorld.run_projectile_queries(w: DemoWorld, dt: f32, use_full_grid: bool) -> u64 {
+    if use_full_grid {
+        query_projectiles_against_grid(w.projectiles, w.full_grid, dt)
+    } else {
+        let h_static = query_projectiles_against_grid(w.projectiles, w.static_grid, dt)
+        let h_dyn = query_projectiles_against_grid(w.projectiles, w.dynamic_grid, dt)
+        h_static.wrapping_add(h_dyn)
+    }
+}
+
+/// Flushes deferred `CommandQueue` (despawns/clock/cap) and typed `SpawnQueue` deterministically.
+pub fn DemoWorld.flush_commands(mut w: DemoWorld) fails { rome.core.TableError } {
+    w.commands.apply_meta(mut w.clock, mut w.entities)
+    let items = w.commands.items_view()
+    for i in 0u64..items.len() {
+        if items[i].cmd is rome.core.Command.Despawn { entity } {
+            if w.entities.get(entity) is .Some(loc) {
+                match loc.table {
+                    0u32 => { let _ = w.statics.despawn_entity(mut w.entities, entity)? }
+                    1u32 => { let _ = w.movers.despawn_entity(mut w.entities, entity)? }
+                    2u32 => { let _ = w.projectiles.despawn_entity(mut w.entities, entity)? }
+                    _ => {}
+                }
+            }
+        }
+    }
+    w.commands.clear()
+
+    w.last_spawn_rejected = 0u64
+    let sp_items = w.spawns.items_view()
+    for i in 0u64..sp_items.len() {
+        let ok_spawn: bool = try {
+            match sp_items[i] {
+                SpawnCommand.Static { row } => {
+                    let _ = w.statics.spawn_with(mut w.entities) { mut cols => cols.push(row) }?
+                }
+                SpawnCommand.Mover { row } => {
+                    let _ = w.movers.spawn_with(mut w.entities) { mut cols => cols.push(row) }?
+                }
+                SpawnCommand.Projectile { row } => {
+                    let _ = w.projectiles.spawn_with(mut w.entities) { mut cols => cols.push(row) }?
+                }
+            }
+            true
+        } catch {
+            rome.core.TableError.SpawnRejected { .. } => {
+                w.last_spawn_rejected = w.last_spawn_rejected + 1u64
+                false
+            }
+            _ => ?,
+        }
+        let _ = ok_spawn
+    }
+    w.spawns.clear()
+}
+
+/// Runs one full `bench_scenario_v1` tick using split Static/Dynamic grids (`grid_build_dynamic(30k)`).
+pub fn DemoWorld.step_tick_dynamic(mut w: DemoWorld, dt_ns: u64) -> u64 fails { rome.core.TableError } {
+    w.statics.begin_tick_changes()
+    w.movers.begin_tick_changes()
+    w.projectiles.begin_tick_changes()
+    w.arena.reset()
+
+    let dt: f32 = w.clock.advance(dt_ns)
+
+    let mchunks = w.movers.chunks_mut()
+    for ci in 0u64..mchunks.len() {
+        step_mover_chunk(mut mchunks[ci], dt)
+    }
+    let pchunks = w.projectiles.chunks_mut()
+    for ci in 0u64..pchunks.len() {
+        step_projectile_chunk(mut pchunks[ci], dt)
+    }
+
+    w.rebuild_dynamic_grid()
+    let hits: u64 = w.run_projectile_queries(dt, false)
+    w.flush_commands()?
+    hits
+}
+
+/// Phase 2b conditional-parallel `bench_scenario_v1` tick:
+/// - Light SIMD loops (`25k` movers, `5k` projectiles) stay inline serial via `rome.core.parallel`
+///   threshold ("no 6 potatoes" — `0 ns` dispatch overhead!).
+/// - Heavy query pass runs parallel over projectile chunks when work exceeds threshold, storing
+///   per-chunk hits in `ch.scratch_u64` (zero false sharing) and folding in chunk order.
+pub fn DemoWorld.step_tick_dynamic_par(
+    mut w: DemoWorld,
+    dt_ns: u64,
+) -> u64 needs { std.tasks.Tasks } fails { rome.core.TableError } {
+    w.statics.begin_tick_changes()
+    w.movers.begin_tick_changes()
+    w.projectiles.begin_tick_changes()
+    w.arena.reset()
+
+    let dt: f32 = w.clock.advance(dt_ns)
+
+    // Cost = 1 per simple SIMD entity: 25,000 < 65,536 -> automatically stays inline serial!
+    let m_work: u64 = w.movers.len()
+    let mchunks = w.movers.chunks_mut()
+    rome.core.parallel.for_chunks_mut(mut mchunks, m_work, rome.core.parallel.DEFAULT_MIN_WORK, 1u64) { _bi, mut sub =>
+        for li in 0u64..sub.len() {
+            step_mover_chunk(mut sub[li], dt)
+        }
+    }
+
+    // Cost = 1 per simple SIMD entity: 5,000 < 65,536 -> automatically stays inline serial!
+    let p_work: u64 = w.projectiles.len()
+    let pchunks = w.projectiles.chunks_mut()
+    rome.core.parallel.for_chunks_mut(mut pchunks, p_work, rome.core.parallel.DEFAULT_MIN_WORK, 1u64) { _bi, mut sub =>
+        for li in 0u64..sub.len() {
+            step_projectile_chunk(mut sub[li], dt)
+        }
+    }
+
+    w.rebuild_dynamic_grid()
+
+    // Heavy query pass (2 grids x 2 queries/projectile -> cost = 32): 5,000 * 32 = 160,000 >= 65,536!
+    let q_work: u64 = w.projectiles.len().wrapping_mul(32u64)
+    let sg = w.static_grid
+    let dg = w.dynamic_grid
+    let qchunks = w.projectiles.chunks_mut()
+    rome.core.parallel.for_chunks_mut(mut qchunks, q_work, rome.core.parallel.DEFAULT_MIN_WORK, 1u64) { _bi, mut sub =>
+        for li in 0u64..sub.len() {
+            let pv = sub[li].cols.view_of()
+            let n = pv.x.len()
+            let ch_hits: u64 = 0u64
+            if pv.y.len() >= n && pv.vx.len() >= n && pv.vy.len() >= n {
+                for i in 0u64..n {
+                    let qx1 = pv.x[i]
+                    let qy1 = pv.y[i]
+                    let qx2 = std.f32.fma(pv.vx[i], dt, qx1)
+                    let qy2 = std.f32.fma(pv.vy[i], dt, qy1)
+                    ch_hits = ch_hits.wrapping_add(sg.count_in_radius(qx1, qy1, QUERY_RADIUS))
+                    ch_hits = ch_hits.wrapping_add(sg.count_in_radius(qx2, qy2, QUERY_RADIUS))
+                }
+            }
+            sub[li].scratch_u64 = ch_hits
+        }
+        for li in 0u64..sub.len() {
+            let pv = sub[li].cols.view_of()
+            let n = pv.x.len()
+            let ch_hits: u64 = sub[li].scratch_u64
+            if pv.y.len() >= n && pv.vx.len() >= n && pv.vy.len() >= n {
+                for i in 0u64..n {
+                    let qx1 = pv.x[i]
+                    let qy1 = pv.y[i]
+                    let qx2 = std.f32.fma(pv.vx[i], dt, qx1)
+                    let qy2 = std.f32.fma(pv.vy[i], dt, qy1)
+                    ch_hits = ch_hits.wrapping_add(dg.count_in_radius(qx1, qy1, QUERY_RADIUS))
+                    ch_hits = ch_hits.wrapping_add(dg.count_in_radius(qx2, qy2, QUERY_RADIUS))
+                }
+            }
+            sub[li].scratch_u64 = ch_hits
+        }
+    }
+    let hits: u64 = w.projectiles.reduce_scratch_u64()
+    w.flush_commands()?
+    hits
+}
+
+/// Runs one full `bench_scenario_v1` tick rebuilding the full 100k grid (`grid_build(100k)`).
+pub fn DemoWorld.step_tick_full_rebuild(mut w: DemoWorld, dt_ns: u64) -> u64 fails { rome.core.TableError } {
+    w.statics.begin_tick_changes()
+    w.movers.begin_tick_changes()
+    w.projectiles.begin_tick_changes()
+    w.arena.reset()
+
+    let dt: f32 = w.clock.advance(dt_ns)
+
+    let mchunks = w.movers.chunks_mut()
+    for ci in 0u64..mchunks.len() {
+        step_mover_chunk(mut mchunks[ci], dt)
+    }
+    let pchunks = w.projectiles.chunks_mut()
+    for ci in 0u64..pchunks.len() {
+        step_projectile_chunk(mut pchunks[ci], dt)
+    }
+
+    w.rebuild_full_grid()
+    let hits: u64 = w.run_projectile_queries(dt, true)
+    w.flush_commands()?
+    hits
+}
+
+/// Headless 2D ray pick across both `static_grid` and `dynamic_grid` returning the closest hit.
+pub fn DemoWorld.pick_2d(w: DemoWorld, ray: rome.sim.Ray2D) -> Option<rome.sim.PickHit2D> {
+    let hit_static = w.static_grid.pick_at(w, ray)
+    let hit_dyn = w.dynamic_grid.pick_at(w, ray)
+    match (hit_static, hit_dyn) {
+        (.Some(hs), .Some(hd)) => if hs.dist <= hd.dist { .Some(hs) } else { .Some(hd) },
+        (.Some(hs), .None) => .Some(hs),
+        (.None, .Some(hd)) => .Some(hd),
+        (.None, .None) => .None,
+    }
+}
+
+/// On-demand deterministic raw-bit `world_hash` covering clock, entities (incl. retired slots),
+/// and all three tables. Never called automatically inside `tick`.
+pub fn DemoWorld.world_hash(w: DemoWorld) -> u64 {
+    let h = rome.core.WorldHasher.new(w.seed)
+    h.write_clock(w.clock)
+    h.write_entities(w.entities)
+
+    h.write_table_header(w.statics)
+    let sv = w.statics.cols.view_of()
+    h.write_f32_slice_raw(sv.x)
+    h.write_f32_slice_raw(sv.y)
+    h.write_f32_slice_raw(sv.radius)
+    h.write_u32_slice(sv.tag)
+
+    h.write_chunked_table_header(w.movers)
+    let mchunks = w.movers.chunks_view()
+    for ci in 0u64..mchunks.len() {
+        let mv = mchunks[ci].cols.view_of()
+        h.write_f32_slice_raw(mv.x)
+        h.write_f32_slice_raw(mv.y)
+        h.write_f32_slice_raw(mv.vx)
+        h.write_f32_slice_raw(mv.vy)
+        h.write_f32_slice_raw(mv.radius)
+    }
+
+    h.write_chunked_table_header(w.projectiles)
+    let pchunks = w.projectiles.chunks_view()
+    for ci in 0u64..pchunks.len() {
+        let pv = pchunks[ci].cols.view_of()
+        h.write_f32_slice_raw(pv.x)
+        h.write_f32_slice_raw(pv.y)
+        h.write_f32_slice_raw(pv.vx)
+        h.write_f32_slice_raw(pv.vy)
+        h.write_f32_slice_raw(pv.radius)
+        h.write_f32_slice_raw(pv.ttl)
+    }
+
+    h.finish()
+}

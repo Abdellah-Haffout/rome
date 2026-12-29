@@ -1,0 +1,130 @@
+namespace demo.game
+
+priv fn build_bench_world() -> DemoWorld {
+    try {
+        DemoWorld.scenario_v1()?
+    } catch {
+        rome.core.TableError.InvalidTable { .. } => DemoWorld.with_caps(1u32, 1u32, 1u32, SCENARIO_SEED),
+        rome.core.TableError.RowOutOfBounds { .. } => DemoWorld.with_caps(1u32, 1u32, 1u32, SCENARIO_SEED),
+        rome.core.TableError.SpawnRejected { .. } => DemoWorld.with_caps(1u32, 1u32, 1u32, SCENARIO_SEED),
+        rome.core.TableError.RowCountMismatch { .. } => DemoWorld.with_caps(1u32, 1u32, 1u32, SCENARIO_SEED),
+    }
+}
+
+/// Phase 1 Gate Benchmark #1: Full CSR grid build on all 100,000 entities (measured separately).
+pub fn bench_v1_grid_build_100k(mut b: std.perf.Bencher) -> u64 {
+    let w = build_bench_world()
+    while b.step() {
+        w.rebuild_full_grid()
+    }
+    std.u64.black_box(w.full_grid.entry_count())
+}
+
+/// Phase 1 Gate Benchmark #2: Split Static/Dynamic CSR rebuild on 30,000 active entities only.
+pub fn bench_v1_grid_build_dynamic_30k(mut b: std.perf.Bencher) -> u64 {
+    let w = build_bench_world()
+    while b.step() {
+        w.rebuild_dynamic_grid()
+    }
+    std.u64.black_box(w.dynamic_grid.entry_count())
+}
+
+/// Phase 1 Gate Benchmark #3: 10,000 radius-2 queries (2 per projectile) on full 100k CSR grid.
+pub fn bench_v1_queries_10k_full_grid(mut b: std.perf.Bencher) -> u64 {
+    let w = build_bench_world()
+    let dt = w.clock.dt_f32()
+    let last: u64 = 0u64
+    while b.step() {
+        last = std.u64.black_box(w.run_projectile_queries(dt, true))
+    }
+    last
+}
+
+/// Phase 1 Gate Benchmark #4: 10,000 radius-2 queries across split Static (70k) + Dynamic (30k) grids.
+pub fn bench_v1_queries_10k_split_grids(mut b: std.perf.Bencher) -> u64 {
+    let w = build_bench_world()
+    let dt = w.clock.dt_f32()
+    let last: u64 = 0u64
+    while b.step() {
+        last = std.u64.black_box(w.run_projectile_queries(dt, false))
+    }
+    last
+}
+
+/// Phase 1 Gate Benchmark #5: Full `bench_scenario_v1` tick with split Static/Dynamic grids (< 2ms gate).
+pub fn bench_v1_full_tick_split_30k(mut b: std.perf.Bencher) -> u64 {
+    let w = build_bench_world()
+    let last: u64 = 0u64
+    while b.step() {
+        let hits = try {
+            w.step_tick_dynamic(FIXED_DT_NS)?
+        } catch {
+            rome.core.TableError.InvalidTable { .. } => 0u64,
+            rome.core.TableError.RowOutOfBounds { .. } => 0u64,
+            rome.core.TableError.SpawnRejected { .. } => 0u64,
+            rome.core.TableError.RowCountMismatch { .. } => 0u64,
+        }
+        last = std.u64.black_box(hits)
+    }
+    let _ = last
+    w.entities.live_count()
+}
+
+/// Phase 1 Gate Benchmark #6: Full `bench_scenario_v1` tick rebuilding all 100k entities in full_grid.
+pub fn bench_v1_full_tick_rebuild_100k(mut b: std.perf.Bencher) -> u64 {
+    let w = build_bench_world()
+    let last: u64 = 0u64
+    while b.step() {
+        let hits = try {
+            w.step_tick_full_rebuild(FIXED_DT_NS)?
+        } catch {
+            rome.core.TableError.InvalidTable { .. } => 0u64,
+            rome.core.TableError.RowOutOfBounds { .. } => 0u64,
+            rome.core.TableError.SpawnRejected { .. } => 0u64,
+            rome.core.TableError.RowCountMismatch { .. } => 0u64,
+        }
+        last = std.u64.black_box(hits)
+    }
+    let _ = last
+    w.entities.live_count()
+}
+
+/// Phase 1 Gate Benchmark #7: `bench_churn_v1` steady-state 500 despawns + 500 spawns + 30k dynamic rebuild.
+pub fn bench_churn_v1_500_per_tick(mut b: std.perf.Bencher) -> u64 {
+    let w = build_bench_world()
+    let step_idx: u64 = 1u64
+    while b.step() {
+        w.projectiles.begin_tick_changes()
+        let p_len = w.projectiles.len()
+        let n_churn: u64 = if 500u64 < p_len { 500u64 } else { p_len }
+        for k in 0u64..n_churn {
+            let row = (k * 9u64 + step_idx) % p_len
+            if w.projectiles.entity_at(row) is .Some(victim) {
+                let _ = try {
+                    w.commands.push_despawn(10u32, victim)?
+                    true
+                } catch {
+                    rome.core.CommandQueueError.QueueFull { .. } => false,
+                }
+            }
+            let e_seed = rome.core.Entity.new(k.to_u32(), 1u32)
+            let x = rome.core.rand_f32_range(w.seed, step_idx, e_seed, 1u64, 0.0f32, WORLD_SIZE)
+            let y = rome.core.rand_f32_range(w.seed, step_idx, e_seed, 2u64, 0.0f32, WORLD_SIZE)
+            let _ = w.spawns.push(SpawnCommand.Projectile {
+                row: ProjectileRow { x, y, vx: 3.0f32, vy: -2.0f32, radius: 0.25f32, ttl: 5.0f32 },
+            })
+        }
+        let _ = try {
+            w.flush_commands()?
+            true
+        } catch {
+            rome.core.TableError.InvalidTable { .. } => false,
+            rome.core.TableError.RowOutOfBounds { .. } => false,
+            rome.core.TableError.SpawnRejected { .. } => false,
+            rome.core.TableError.RowCountMismatch { .. } => false,
+        }
+        w.rebuild_dynamic_grid()
+        step_idx = step_idx + 1u64
+    }
+    std.u64.black_box(w.dynamic_grid.entry_count())
+}

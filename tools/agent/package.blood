@@ -1,0 +1,9 @@
+Package {
+    name: "rome.agent"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Stdio, .Scheduler]
+    deps: [
+        Dep { name: "rome.core", caps: [] }
+    ]
+}

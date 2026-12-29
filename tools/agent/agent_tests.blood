@@ -1,0 +1,210 @@
+namespace rome.agent
+
+/// Test hot component row deriving our pure read-only compile-time `@deriver(ComponentSchema)`!
+@derive(Copy, Eq, std.SoA, rome.agent.ComponentSchema)
+priv struct AgentTestRow {
+    pub x: f32,
+    pub y: f32,
+    pub hp: i32,
+    pub team: u32,
+    pub active: bool,
+}
+
+impl rome.core.Columns for AgentTestRow.SoA {
+    fn col_len(c: Self) -> u64 {
+        AgentTestRow.SoA.len(c)
+    }
+
+    fn col_swap_remove_row(mut c: Self, row: u64) fails { std.NotFound } {
+        let _r: AgentTestRow = AgentTestRow.SoA.swap_remove(mut c, row)?
+    }
+
+    fn col_swap_remove_from(mut dst: Self, dst_row: u64, mut src: Self) fails { std.NotFound } {
+        let moved: AgentTestRow = match AgentTestRow.SoA.pop(mut src) {
+            .Some(v) => v,
+            .None => fail std.NotFound {},
+        }
+        AgentTestRow.SoA.set(mut dst, dst_row, move moved)?
+    }
+
+    fn col_truncate(mut c: Self, len: u64) {
+        AgentTestRow.SoA.truncate(mut c, len)
+    }
+
+    fn col_clear(mut c: Self) {
+        AgentTestRow.SoA.clear(mut c)
+    }
+}
+
+/// Verifies signed small integer fields (`i8`, `i16`) reflect accurately without falling back to `Unsupported`.
+@derive(Copy, Eq, rome.agent.ComponentSchema)
+priv struct SignedSmallRow {
+    pub lod: i8,
+    pub layer: i16,
+}
+
+test "compile-time @deriver ComponentSchema generates pure read-only schema and field inspection" {
+    let tname = AgentTestRow.type_name()
+    assert tname.ends_with("AgentTestRow")
+
+    let schemas: Vec<FieldSchema> = Vec.new<FieldSchema>()
+    AgentTestRow.field_schemas(mut schemas)
+    assert schemas.len() == 5u64
+    assert schemas[0u64].col_index == 0u32 && schemas[0u64].name == "x" && schemas[0u64].kind == .F32
+    assert schemas[1u64].col_index == 1u32 && schemas[1u64].name == "y" && schemas[1u64].kind == .F32
+    assert schemas[2u64].col_index == 2u32 && schemas[2u64].name == "hp" && schemas[2u64].kind == .I32
+    assert schemas[3u64].col_index == 3u32 && schemas[3u64].name == "team" && schemas[3u64].kind == .U32
+    assert schemas[4u64].col_index == 4u32 && schemas[4u64].name == "active" && schemas[4u64].kind == .Bool
+
+    let row = AgentTestRow { x: 12.5f32, y: -4.0f32, hp: 100i32, team: 2u32, active: true }
+    let inspected: Vec<NamedField> = Vec.new<NamedField>()
+    AgentTestRow.inspect_fields(row, mut inspected)
+    assert inspected.len() == 5u64
+    assert inspected[0u64].value == FieldValue.F32(12.5f32)
+    assert inspected[2u64].value == FieldValue.I64(100i64)
+    assert inspected[4u64].value == FieldValue.Bool(true)
+
+    let small_schemas: Vec<FieldSchema> = Vec.new<FieldSchema>()
+    SignedSmallRow.field_schemas(mut small_schemas)
+    assert small_schemas.len() == 2u64
+    assert small_schemas[0u64].kind == .I8 && small_schemas[1u64].kind == .I16
+    let small_fields: Vec<NamedField> = Vec.new<NamedField>()
+    SignedSmallRow.inspect_fields(SignedSmallRow { lod: -5i8, layer: -1024i16 }, mut small_fields)
+    assert small_fields.len() == 2u64
+    assert small_fields[0u64].value == FieldValue.I64(-5i64)
+    assert small_fields[1u64].value == FieldValue.I64(-1024i64)
+}
+
+test "cold StringInterner and ColdMetaTable deduplicate, resolve, and prune dead entities" {
+    let interner = StringInterner.new()
+    let id1 = interner.intern("tower_north")
+    let id2 = interner.intern("tower_north")
+    let role = interner.intern("static_building")
+    assert id1 == id2
+    assert interner.len() == 2u64
+    assert interner.resolve(id1) == "tower_north"
+    assert interner.resolve(role) == "static_building"
+
+    let ents = rome.core.Entities.with_capacity(16u32)
+    let e0 = ents.alloc(rome.core.Location.new(0u32, 0u32))?
+    let e1 = ents.alloc(rome.core.Location.new(0u32, 1u32))?
+
+    let meta = ColdMetaTable.with_capacity(16u32)
+    meta.set(e0, EntityMeta { label: id1, role, tag_bits: 0x5u64, source_hint: StringId.invalid() })
+    meta.set(e1, EntityMeta { label: id1, role, tag_bits: 0x2u64, source_hint: StringId.invalid() })
+    assert meta.len() == 2u64
+
+    let _ = ents.free(e0)
+    assert meta.prune_dead(ents) == 1u64
+    assert meta.len() == 1u64
+    assert meta.get(e0).is_none()
+    assert meta.resolve_view(interner, e1) is .Some(v) && v.label == "tower_north" && v.role == "static_building"
+
+    interner.clear()
+    assert interner.len() == 0u64 && interner.arena_bytes() == 0u64
+}
+
+test "binary snapshot/restore round-trips clock, entities, and raw f32/u32 slices bit-identically" {
+    let clk = rome.core.SimClock.variable(5000000u64, 33333333u64)
+    let _ = clk.advance(16666667u64)
+    let _ = clk.advance(12500000u64)
+
+    let ents = rome.core.Entities.with_capacity(32u32)
+    let e0 = ents.alloc(rome.core.Location.new(0u32, 0u32))?
+    let e1 = ents.alloc(rome.core.Location.new(0u32, 1u32))?
+    let _ = ents.free(e0)
+    let _e2 = ents.alloc(rome.core.Location.new(0u32, 2u32))?
+
+    let h_before = rome.core.WorldHasher.new(0xBEEFu64)
+    h_before.write_clock(clk)
+    h_before.write_entities(ents)
+    let expected_hash = h_before.finish()
+
+    let src_f: [f32; 4] = [1.5f32, -0.0f32, 42.25f32, 1024.0f32]
+    let src_u: [u32; 3] = [7u32, 0u32, 0xCAFEu32]
+
+    let snap = SnapshotBuf.with_capacity(4096u64)
+    write_snapshot_header(mut snap.bytes, clk.tick, expected_hash)
+    pack_clock(clk, mut snap.bytes)
+    pack_entities(ents, mut snap.bytes)
+    pack_f32_slice(src_f, mut snap.bytes)
+    pack_u32_slice(src_u, mut snap.bytes)
+
+    let r = std.bytes.Reader.new(snap.bytes.view_of())
+    let (rtick, rhash) = read_snapshot_header(mut r)?
+    assert rtick == clk.tick && rhash == expected_hash
+    let rclk = unpack_clock(mut r)?
+    let rents = rome.core.Entities.with_capacity(32u32)
+    let scratch_slots: Vec<rome.core.SlotEntry> = Vec.with_capacity<rome.core.SlotEntry>(32u64)
+    unpack_entities(mut r, mut rents, mut scratch_slots)?
+
+    let dst_f: [f32; 4] = [0.0f32; 4]
+    let dst_u: [u32; 3] = [0u32; 3]
+    assert unpack_f32_into(mut r, mut dst_f)? == 4u64
+    assert unpack_u32_into(mut r, mut dst_u)? == 3u64
+    for i in 0u64..4u64 {
+        assert std.f32.to_bits(src_f[i]) == std.f32.to_bits(dst_f[i])
+    }
+    for i in 0u64..3u64 {
+        assert src_u[i] == dst_u[i]
+    }
+
+    let h_after = rome.core.WorldHasher.new(0xBEEFu64)
+    h_after.write_clock(rclk)
+    h_after.write_entities(rents)
+    assert h_after.finish() == expected_hash
+    assert rents.is_alive(e1) && !rents.is_alive(e0)
+}
+
+test "O(changed) diff skips clean rows via SIMD u64x4 and filters all_dirty tables by default" {
+    let ents = rome.core.Entities.with_capacity(2500u32)
+    let t = rome.core.ChunkedTable.with_event_capacity(1u32, 2500u32, 64u32) { c =>
+        AgentTestRow.SoA.with_capacity(c)
+    }
+    for i in 0u32..2500u32 {
+        let _ = t.spawn_with(mut ents) { mut cols =>
+            cols.push(AgentTestRow { x: i.to_f32(), y: 0.0f32, hp: 10i32, team: 1u32, active: true })
+        }?
+    }
+
+    t.begin_tick_changes()
+    t.mark_row_dirty(7u64)
+    t.mark_row_dirty(2050u64)
+    let d_sparse = collect_chunked_delta(t, "units", false, 0u64)
+    assert !d_sparse.all_dirty_filtered
+    assert d_sparse.total_dirty_rows == 2u64
+    assert d_sparse.changed_rows.len() == 2u64
+    assert d_sparse.changed_rows[0u64].row == 7u32
+    assert d_sparse.changed_rows[1u64].row == 2050u32
+
+    t.begin_tick_changes()
+    let chs = t.chunks_mut()
+    chs[0u64].mark_all_dirty()
+    let d_filtered = collect_chunked_delta(t, "units", false, 0u64)
+    assert d_filtered.all_dirty_filtered
+    assert d_filtered.total_dirty_rows == 1024u64
+    assert d_filtered.changed_rows.is_empty()
+}
+
+test "JSON-RPC 2.0 stdio server handles NDJSON requests end-to-end via Stdio.Capture" {
+    let out_text: str = ""
+    let count: u64 = 0u64
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"k\":7}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"echo\",\"params\":{\"msg\":\"rome\"}}\n",
+        )
+        count = serve_stdio_ndjson() { req =>
+            if req.method == "ping" {
+                format_rpc_ok(req.id, "{\"pong\":true}")
+            } else if req.method == "echo" {
+                format_rpc_ok(req.id, req.params_json)
+            } else {
+                format_rpc_err(req.id, -32601i64, "method not found")
+            }
+        }?
+        out_text = std.sys.Stdio.Capture.stdout_text()?
+    }
+    assert count == 2u64
+    assert out_text.contains("\"id\":1,\"result\":{\"pong\":true}")
+    assert out_text.contains("\"id\":2,\"result\":{\"msg\":\"rome\"}")
+}

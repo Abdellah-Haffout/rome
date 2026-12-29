@@ -1,0 +1,609 @@
+namespace demo.dev
+
+// ============================================================================
+// Pure Read-Only & Deterministic `AgentSession` (Mounted On Top of `pkg/*`)
+// Zero editor state, zero live field patching, zero screenshot capture!
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct WorldInspectResult {
+    pub scenario: str,
+    pub tick: u64,
+    pub dt_ns: u64,
+    pub world_hash: u64,
+    pub live_entities: u64,
+    pub recorded_input_ticks: u64,
+    pub pending_feedback: u64,
+    pub snapshot_count: u64,
+    pub tables: Vec<rome.agent.TableSchema>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EntityInspectResult {
+    pub found: bool,
+    pub entity: rome.agent.EntityView,
+    pub table_id: Option<u32>,
+    pub row: Option<u32>,
+    pub meta: Option<rome.agent.EntityMetaView>,
+    pub fields: Vec<rome.agent.NamedField>,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StepResult {
+    pub tick: u64,
+    pub dt_ns: u64,
+    pub steps_run: u64,
+    pub recorded_input_ticks: u64,
+    pub elapsed_us: u64,
+    pub live_statics: u64,
+    pub live_dynamics: u64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SnapshotResult {
+    pub snapshot_id: u64,
+    pub tick: u64,
+    pub world_hash: u64,
+    pub byte_len: u64,
+    pub elapsed_us: u64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct RestoreResult {
+    pub snapshot_id: u64,
+    pub tick: u64,
+    pub world_hash: u64,
+    pub pruned_cold_meta: u64,
+    pub elapsed_us: u64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClickResult {
+    pub queued: bool,
+    pub hit_entity: Option<rome.agent.EntityView>,
+    pub hit_dist: f32,
+    pub pending_feedback: u64,
+}
+
+pub struct AgentSession {
+    pub world: demo.game.OpenWorld,
+    pub clock: rome.core.SimClock,
+    pub input_log: rome.core.InputLog,
+    pub interner: rome.agent.StringInterner,
+    pub cold_meta: rome.agent.ColdMetaTable,
+    pub feedback: rome.agent.FeedbackQueue,
+    pub snapshots: Vec<rome.agent.SnapshotBuf>,
+    pub next_snapshot_slot: u64,
+    pub scratch_slots: Vec<rome.core.SlotEntry>,
+    pub scratch_ents: Vec<rome.core.Entity>,
+    pub scratch_x: Vec<f32>,
+    pub scratch_y: Vec<f32>,
+    pub scratch_vx: Vec<f32>,
+    pub scratch_vy: Vec<f32>,
+    pub scratch_r: Vec<f32>,
+    pub scratch_u32: Vec<u32>,
+    pub last_energy: f32,
+    pub n_sectors: u32,
+    pub statics_per_sector: u32,
+    pub n_dynamics: u32,
+}
+
+/// Constructs a headless `AgentSession` mounted cleanly on top of `demo.game.OpenWorld`,
+/// seeding cold semantic metadata exclusively in `cold_meta` (`0` bytes in hot SoA).
+pub fn AgentSession.new_scaled(
+    n_sectors: u32,
+    statics_per_sector: u32,
+    n_dynamics: u32,
+) -> AgentSession fails { rome.core.TableError } {
+    let world = demo.game.OpenWorld.scenario_scaled(
+        n_sectors,
+        statics_per_sector,
+        n_dynamics,
+        demo.game.OW_SEED,
+    )?
+    world.statics.begin_tick_changes()
+    world.dynamics.begin_tick_changes()
+
+    let total_cap: u32 = world.entities.slot_cap()
+    let interner = rome.agent.StringInterner.with_capacity(8192u64, 512u64)
+    let cold_meta = rome.agent.ColdMetaTable.with_capacity(total_cap)
+
+    let role_static = interner.intern("static_landmark")
+    let role_dynamic = interner.intern("active_actor")
+    let src_ow = interner.intern("apps/demo_game/open_world.blood:scenario_scaled")
+
+    let s_r2e = world.statics.row_to_entity_view()
+    let s_tag_limit: u64 = if s_r2e.len() < 128u64 { s_r2e.len() } else { 128u64 }
+    for i in 0u64..s_tag_limit {
+        let lbl = interner.intern("landmark_${i}")
+        cold_meta.set(
+            s_r2e[i],
+            rome.agent.EntityMeta { label: lbl, role: role_static, tag_bits: 1u64, source_hint: src_ow },
+        )
+    }
+    let d_chunks = world.dynamics.chunks_view()
+    if !d_chunks.is_empty() {
+        let d_r2e = d_chunks[0u64].row_to_entity_view()
+        let d_tag_limit: u64 = if d_r2e.len() < 128u64 { d_r2e.len() } else { 128u64 }
+        for i in 0u64..d_tag_limit {
+            let lbl = interner.intern("actor_${i}")
+            cold_meta.set(
+                d_r2e[i],
+                rome.agent.EntityMeta { label: lbl, role: role_dynamic, tag_bits: 2u64, source_hint: src_ow },
+            )
+        }
+    }
+
+    let max_rows: u64 = if world.statics.len() > 1024u64 { world.statics.len() } else { 1024u64 }
+    let snap_cap: u64 = total_cap.to_u64().wrapping_mul(48u64).wrapping_add(1024u64)
+    let snaps: Vec<rome.agent.SnapshotBuf> = Vec.with_capacity<rome.agent.SnapshotBuf>(MAX_SNAPSHOTS)
+    snaps.push(rome.agent.SnapshotBuf.with_capacity(snap_cap))
+
+    let s = AgentSession {
+        world,
+        clock: rome.core.SimClock.fixed(DEFAULT_DT_NS),
+        input_log: rome.core.InputLog.with_capacity(256u64, 4096u64),
+        interner,
+        cold_meta,
+        feedback: rome.agent.FeedbackQueue.with_capacity(64u64),
+        snapshots: snaps,
+        next_snapshot_slot: 1u64,
+        scratch_slots: Vec.with_capacity<rome.core.SlotEntry>(total_cap.to_u64()),
+        scratch_ents: Vec.with_capacity<rome.core.Entity>(max_rows),
+        scratch_x: Vec.filled<f32>(max_rows, 0.0f32),
+        scratch_y: Vec.filled<f32>(max_rows, 0.0f32),
+        scratch_vx: Vec.filled<f32>(1024u64, 0.0f32),
+        scratch_vy: Vec.filled<f32>(1024u64, 0.0f32),
+        scratch_r: Vec.filled<f32>(max_rows, 0.0f32),
+        scratch_u32: Vec.filled<u32>(max_rows, 0u32),
+        last_energy: 0.0f32,
+        n_sectors,
+        statics_per_sector,
+        n_dynamics,
+    }
+    pack_open_world_snapshot(s.world, s.clock, mut s.snapshots[0u64])
+    s
+}
+
+/// Normal simulation tick: **ZERO picking instructions, ZERO `world_hash`, ZERO cold reads, ZERO allocs**.
+@inline(never)
+pub fn AgentSession.step_idle_tick(mut s: AgentSession, dt_ns: u64) -> u64 {
+    s.world.statics.begin_tick_changes()
+    s.world.dynamics.begin_tick_changes()
+    let dt: f32 = s.clock.advance(dt_ns)
+    s.world.rebuild_dynamic_hash()
+    let (nb, en) = s.world.step_heavy_gather_serial(dt)
+    s.last_energy = en
+    nb
+}
+
+/// Normal parallel simulation tick under caller-provided `Tasks`, recording every tick into `input_log`.
+@inline(never)
+pub fn AgentSession.step_recorded_tick_par(
+    mut s: AgentSession,
+    dt_ns: u64,
+) -> u64 needs { std.tasks.Tasks } {
+    let empty: [u8; 0] = []
+    let _rec: bool = try {
+        s.input_log.push_tick(s.clock.tick, dt_ns, empty)?
+        true
+    } catch {
+        rome.core.InputLogError.TickCapReached { .. } => false,
+        rome.core.InputLogError.BufferFull { .. } => false,
+        rome.core.InputLogError.TickOutOfRange { .. } => false,
+        rome.core.InputLogError.CorruptHeader { .. } => false,
+    }
+    s.world.statics.begin_tick_changes()
+    s.world.dynamics.begin_tick_changes()
+    let dt: f32 = s.clock.advance(dt_ns)
+    s.world.rebuild_dynamic_hash()
+    let (nb, en) = s.world.step_heavy_gather_parallel(dt, 1u64)
+    s.last_energy = en
+    nb
+}
+
+/// Read-only inspection of one entity via compiler-generated `ComponentSchema` + cold plane.
+pub fn AgentSession.inspect_entity(s: AgentSession, e: rome.core.Entity) -> EntityInspectResult {
+    let ev = rome.agent.EntityView.from_entity(e)
+    let fields: Vec<rome.agent.NamedField> = Vec.new<rome.agent.NamedField>()
+    if s.world.entities.get(e) is .Some(loc) {
+        if loc.table == TABLE_OPEN_STATICS {
+            let r: u64 = loc.row.to_u64()
+            let sv = s.world.statics.cols.view_of()
+            if r < sv.x.len() {
+                let proxy = OpenStaticProxy {
+                    row: demo.game.OpenStaticRow {
+                        x: sv.x[r], y: sv.y[r], radius: sv.radius[r], sector_id: sv.sector_id[r],
+                    },
+                }
+                OpenStaticProxy.inspect_fields(proxy, mut fields)
+            }
+        } else if loc.table == TABLE_OPEN_DYNAMICS {
+            let r: u64 = loc.row.to_u64()
+            let ci: u64 = r >> rome.core.CHUNK_SHIFT
+            let lane: u64 = r & rome.core.CHUNK_MASK
+            let chunks = s.world.dynamics.chunks_view()
+            if ci < chunks.len() {
+                let dv = chunks[ci].cols.view_of()
+                if lane < dv.x.len() {
+                    let proxy = OpenDynamicProxy {
+                        row: demo.game.OpenDynamicRow {
+                            x: dv.x[lane], y: dv.y[lane], vx: dv.vx[lane], vy: dv.vy[lane], radius: dv.radius[lane],
+                        },
+                    }
+                    OpenDynamicProxy.inspect_fields(proxy, mut fields)
+                }
+            }
+        }
+        EntityInspectResult {
+            found: true,
+            entity: ev,
+            table_id: .Some(loc.table),
+            row: .Some(loc.row),
+            meta: s.cold_meta.resolve_view(s.interner, e),
+            fields,
+        }
+    } else {
+        EntityInspectResult {
+            found: false,
+            entity: ev,
+            table_id: .None,
+            row: .None,
+            meta: .None,
+            fields,
+        }
+    }
+}
+
+/// Click-only pure geometric & semantic `PickFeedbackEvent` generator
+/// (2 km BVH static hit, dynamic actor hit, OR empty world-space click — zero screenshots!).
+pub fn AgentSession.click_ray(
+    mut s: AgentSession,
+    ray: rome.sim.Ray2D,
+    screen_x: u32,
+    screen_y: u32,
+    camera: rome.agent.CameraPose,
+    human_note: str,
+    max_neighbors: u64,
+    neighbor_radius: f32,
+) -> ClickResult {
+    let best_hit: Option<rome.sim.PickHit2D> = s.world.static_tlas.pick_at(
+        s.world.sector_blases.view_of(),
+        s.world,
+        ray,
+    )
+    let best_t: f32 = if best_hit is .Some(h) { h.dist } else { ray.max_dist }
+
+    let end_x: f32 = std.f32.fma(ray.dx, best_t, ray.ox)
+    let end_y: f32 = std.f32.fma(ray.dy, best_t, ray.oy)
+    let min_x: f32 = if ray.ox < end_x { ray.ox } else { end_x }
+    let max_x: f32 = if ray.ox > end_x { ray.ox } else { end_x }
+    let min_y: f32 = if ray.oy < end_y { ray.oy } else { end_y }
+    let max_y: f32 = if ray.oy > end_y { ray.oy } else { end_y }
+    let dyn_chunks = s.world.dynamics.chunks_view()
+    s.world.dyn_hash.for_each_in_aabb(min_x - 2.0f32, min_y - 2.0f32, max_x + 2.0f32, max_y + 2.0f32) { loc =>
+        if loc.table == TABLE_OPEN_DYNAMICS {
+            let r: u64 = loc.row.to_u64()
+            let ci: u64 = r >> rome.core.CHUNK_SHIFT
+            let lane: u64 = r & rome.core.CHUNK_MASK
+            if ci < dyn_chunks.len() {
+                let dv = dyn_chunks[ci].cols.view_of()
+                if lane < dv.x.len() {
+                    let b = rome.sim.Bounds2D.Circle { cx: dv.x[lane], cy: dv.y[lane], radius: dv.radius[lane] }
+                    if rome.sim.intersect_ray_bounds_2d(ray, b, loc, best_t) is .Some(dh) {
+                        if dh.dist < best_t {
+                            best_t = dh.dist
+                            best_hit = .Some(dh)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let wh: u64 = s.world.world_hash(s.clock)
+    let hit_entity: Option<rome.agent.EntityView> = .None
+    let hit_table: Option<u32> = .None
+    let hit_row: Option<u32> = .None
+    let hit_x: f32 = std.f32.fma(ray.dx, ray.max_dist, ray.ox)
+    let hit_y: f32 = std.f32.fma(ray.dy, ray.max_dist, ray.oy)
+    let nx: f32 = 0.0f32
+    let ny: f32 = 0.0f32
+    let hit_dist: f32 = ray.max_dist
+    let meta: Option<rome.agent.EntityMetaView> = .None
+    let fields: Vec<rome.agent.NamedField> = Vec.new<rome.agent.NamedField>()
+
+    if best_hit is .Some(h) {
+        hit_table = .Some(h.loc.table)
+        hit_row = .Some(h.loc.row)
+        hit_x = h.hit_x
+        hit_y = h.hit_y
+        nx = h.normal_x
+        ny = h.normal_y
+        hit_dist = h.dist
+        let maybe_ent: Option<rome.core.Entity> = if h.loc.table == TABLE_OPEN_STATICS {
+            s.world.statics.entity_at(h.loc.row.to_u64())
+        } else {
+            s.world.dynamics.entity_at(h.loc.row.to_u64())
+        }
+        if maybe_ent is .Some(ent) {
+            let insp = s.inspect_entity(ent)
+            hit_entity = .Some(insp.entity)
+            meta = insp.meta
+            fields = insp.fields
+        }
+    }
+
+    let k_cap: u64 = if max_neighbors == 0u64 { 8u64 } else { max_neighbors }
+    let rad: f32 = if neighbor_radius <= 0.0f32 { 32.0f32 } else { neighbor_radius }
+    let neighbors: Vec<rome.agent.NeighborSummary> = Vec.with_capacity<rome.agent.NeighborSummary>(k_cap)
+    s.world.dyn_hash.for_each_in_radius(hit_x, hit_y, rad) { loc =>
+        if neighbors.len() < k_cap && loc.table == TABLE_OPEN_DYNAMICS {
+            let r: u64 = loc.row.to_u64()
+            let ci: u64 = r >> rome.core.CHUNK_SHIFT
+            let lane: u64 = r & rome.core.CHUNK_MASK
+            if ci < dyn_chunks.len() {
+                let dv = dyn_chunks[ci].cols.view_of()
+                if lane < dv.x.len() {
+                    if dyn_chunks[ci].entity_at(lane) is .Some(ne) {
+                        let dx = dv.x[lane] - hit_x
+                        let dy = dv.y[lane] - hit_y
+                        let dist = std.f32.sqrt(dx * dx + dy * dy)
+                        let lbl: str = if s.cold_meta.resolve_view(s.interner, ne) is .Some(mv) {
+                            mv.label
+                        } else {
+                            ""
+                        }
+                        neighbors.push(rome.agent.NeighborSummary {
+                            entity: rome.agent.EntityView.from_entity(ne),
+                            table_id: loc.table,
+                            row: loc.row,
+                            x: dv.x[lane],
+                            y: dv.y[lane],
+                            dist,
+                            label: lbl,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let ev = rome.agent.PickFeedbackEvent {
+        tick: s.clock.tick,
+        world_hash: wh,
+        hit_entity,
+        table_id: hit_table,
+        row: hit_row,
+        hit_x,
+        hit_y,
+        hit_z: 0.0f32,
+        normal_x: nx,
+        normal_y: ny,
+        normal_z: 0.0f32,
+        hit_dist,
+        screen_x,
+        screen_y,
+        meta,
+        fields,
+        neighbors,
+        camera,
+        human_note: human_note.clone(),
+    }
+    let queued = s.feedback.push(move ev)
+    ClickResult {
+        queued,
+        hit_entity,
+        hit_dist,
+        pending_feedback: s.feedback.len(),
+    }
+}
+
+/// Checks Level 2 invariants (zero NaN/Inf, bijective `Entities` <-> `row_to_entity`) + aggregates.
+pub fn compute_level2_metrics(world: demo.game.OpenWorld) -> (bool, bool, u64, f32, f32, f32) {
+    let finite: bool = true
+    let bijective: bool = true
+    let sv = world.statics.cols.view_of()
+    let s_r2e = world.statics.row_to_entity_view()
+    for i in 0u64..sv.x.len() {
+        if !std.f32.is_finite(sv.x[i]) || !std.f32.is_finite(sv.y[i]) || !std.f32.is_finite(sv.radius[i]) {
+            finite = false
+        }
+        if world.entities.get(s_r2e[i]) != .Some(rome.core.Location.new(TABLE_OPEN_STATICS, i.to_u32())) {
+            bijective = false
+        }
+    }
+    let sum_x: f64 = 0.0f64
+    let sum_y: f64 = 0.0f64
+    let energy: f32 = 0.0f32
+    let d_count: u64 = 0u64
+    let chunks = world.dynamics.chunks_view()
+    for ci in 0u64..chunks.len() {
+        let ch = chunks[ci]
+        let dv = ch.cols.view_of()
+        let r2e = ch.row_to_entity_view()
+        let base_r: u64 = ch.base_row().to_u64()
+        for li in 0u64..dv.x.len() {
+            let x = dv.x[li]
+            let y = dv.y[li]
+            let vx = dv.vx[li]
+            let vy = dv.vy[li]
+            if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(vx) || !std.f32.is_finite(vy) {
+                finite = false
+            }
+            let expected_loc = rome.core.Location.new(TABLE_OPEN_DYNAMICS, base_r.wrapping_add(li).to_u32())
+            if world.entities.get(r2e[li]) != .Some(expected_loc) {
+                bijective = false
+            }
+            sum_x = sum_x + x.to_f64()
+            sum_y = sum_y + y.to_f64()
+            energy = energy + (vx * vx + vy * vy) * 0.0001f32
+            d_count = d_count + 1u64
+        }
+    }
+    let live = world.statics.len().wrapping_add(world.dynamics.len())
+    if live != world.entities.live_count() {
+        bijective = false
+    }
+    let mean_x: f32 = if d_count > 0u64 { (sum_x / d_count.to_f64()).to_f32() } else { 0.0f32 }
+    let mean_y: f32 = if d_count > 0u64 { (sum_y / d_count.to_f64()).to_f32() } else { 0.0f32 }
+    (finite, bijective, live, energy, mean_x, mean_y)
+}
+
+/// Runs Two-Level `verify`:
+/// - Level 1: exact same-build bit-identical `InputLog` replay (`1T` serial vs `PoolTasks` parallel).
+/// - Level 2: invariants, hardware budget audit (`0 allocs / 0 copies` on hot tick), aggregates,
+///   and short-window (`1–5` tick) field drift comparison against `compare_snapshot_id`.
+pub fn AgentSession.run_verify(
+    mut s: AgentSession,
+    window_ticks: u64,
+    compare_snapshot_id: u64,
+    pos_tol: f32,
+) -> rome.agent.VerifyReport needs { std.tasks.Tasks } fails { std.Malformed, rome.core.TableError } {
+    let w_ticks: u64 = if window_ticks == 0u64 { 3u64 } else if window_ticks > 5u64 { 5u64 } else { window_ticks }
+    let tol: f32 = if pos_tol <= 0.0f32 { 0.001f32 } else { pos_tol }
+
+    // Build replay `dt_ns` sequence from the recorded `InputLog` when available!
+    let dts: Vec<u64> = Vec.with_capacity<u64>(w_ticks)
+    let log_len: u64 = s.input_log.len()
+    let used_log: bool = log_len > 0u64
+    if used_log {
+        let take_n: u64 = if log_len < w_ticks { log_len } else { w_ticks }
+        let start_i: u64 = log_len - take_n
+        for k in 0u64..take_n {
+            let dt_rec: u64 = try {
+                s.input_log.header_at(start_i + k)?.dt_ns
+            } catch {
+                rome.core.InputLogError.TickCapReached { .. } => DEFAULT_DT_NS,
+                rome.core.InputLogError.BufferFull { .. } => DEFAULT_DT_NS,
+                rome.core.InputLogError.TickOutOfRange { .. } => DEFAULT_DT_NS,
+                rome.core.InputLogError.CorruptHeader { .. } => DEFAULT_DT_NS,
+            }
+            dts.push(dt_rec)
+        }
+    } else {
+        for _k in 0u64..w_ticks {
+            dts.push(DEFAULT_DT_NS)
+        }
+    }
+
+    let tmp_snap = rome.agent.SnapshotBuf.with_capacity(s.snapshots[0u64].len().wrapping_add(1024u64))
+    pack_open_world_snapshot(s.world, s.clock, mut tmp_snap)
+
+    let w_ser = demo.game.OpenWorld.scenario_scaled(s.n_sectors, s.statics_per_sector, s.n_dynamics, demo.game.OW_SEED)?
+    let w_par = demo.game.OpenWorld.scenario_scaled(s.n_sectors, s.statics_per_sector, s.n_dynamics, demo.game.OW_SEED)?
+    let c_ser = s.clock
+    let c_par = s.clock
+    unpack_open_world_snapshot(
+        tmp_snap, mut w_ser, mut c_ser,
+        mut s.scratch_slots, mut s.scratch_ents, mut s.scratch_x, mut s.scratch_y,
+        mut s.scratch_vx, mut s.scratch_vy, mut s.scratch_r, mut s.scratch_u32,
+    )?
+    unpack_open_world_snapshot(
+        tmp_snap, mut w_par, mut c_par,
+        mut s.scratch_slots, mut s.scratch_ents, mut s.scratch_x, mut s.scratch_y,
+        mut s.scratch_vx, mut s.scratch_vy, mut s.scratch_r, mut s.scratch_u32,
+    )?
+
+    let tick_allocs: u64 = 0u64
+    let tick_copies: u64 = 0u64
+    let n_replay: u64 = dts.len()
+    for t in 0u64..n_replay {
+        let dt_ns_t: u64 = dts[t]
+        let dt_s = c_ser.advance(dt_ns_t)
+        let p = rome.core.PerfProbe.start()
+        w_ser.rebuild_dynamic_hash()
+        let _ = w_ser.step_heavy_gather_serial(dt_s)
+        let d = p.stop()
+        if t == 0u64 {
+            tick_allocs = d.heap_allocs
+            tick_copies = d.buffer_copies
+        }
+
+        let dt_p = c_par.advance(dt_ns_t)
+        w_par.rebuild_dynamic_hash()
+        let _ = w_par.step_heavy_gather_parallel(dt_p, 1u64)
+    }
+    let h_ser = w_ser.world_hash(c_ser)
+    let h_par = w_par.world_hash(c_par)
+    let bit_id = h_ser == h_par
+
+    let (finite, bijective, live, energy, mean_x, mean_y) = compute_level2_metrics(w_ser)
+
+    let max_pos_drift: f32 = 0.0f32
+    let max_vel_drift: f32 = 0.0f32
+    if compare_snapshot_id < s.snapshots.len() {
+        let w_base = demo.game.OpenWorld.scenario_scaled(s.n_sectors, s.statics_per_sector, s.n_dynamics, demo.game.OW_SEED)?
+        let c_base = s.clock
+        unpack_open_world_snapshot(
+            s.snapshots[compare_snapshot_id], mut w_base, mut c_base,
+            mut s.scratch_slots, mut s.scratch_ents, mut s.scratch_x, mut s.scratch_y,
+            mut s.scratch_vx, mut s.scratch_vy, mut s.scratch_r, mut s.scratch_u32,
+        )?
+        for t in 0u64..n_replay {
+            let dt_b = c_base.advance(dts[t])
+            w_base.rebuild_dynamic_hash()
+            let _ = w_base.step_heavy_gather_serial(dt_b)
+        }
+        let ca = w_ser.dynamics.chunks_view()
+        let cb = w_base.dynamics.chunks_view()
+        let nc = if ca.len() < cb.len() { ca.len() } else { cb.len() }
+        for ci in 0u64..nc {
+            let va = ca[ci].cols.view_of()
+            let vb = cb[ci].cols.view_of()
+            let nl = if va.x.len() < vb.x.len() { va.x.len() } else { vb.x.len() }
+            for li in 0u64..nl {
+                let dx = std.f32.abs(va.x[li] - vb.x[li])
+                let dy = std.f32.abs(va.y[li] - vb.y[li])
+                let dvx = std.f32.abs(va.vx[li] - vb.vx[li])
+                let dvy = std.f32.abs(va.vy[li] - vb.vy[li])
+                if dx > max_pos_drift { max_pos_drift = dx }
+                if dy > max_pos_drift { max_pos_drift = dy }
+                if dvx > max_vel_drift { max_vel_drift = dvx }
+                if dvy > max_vel_drift { max_vel_drift = dvy }
+            }
+        }
+    }
+
+    let inv_ok = finite && bijective
+    let budget_ok = tick_allocs == 0u64 && tick_copies == 0u64
+    let drift_ok = max_pos_drift <= tol && max_vel_drift <= tol
+    let all_ok = bit_id && inv_ok && budget_ok && drift_ok
+
+    rome.agent.VerifyReport {
+        ok: all_ok,
+        level1: rome.agent.VerifyLevel1 {
+            checked: true,
+            bit_identical: bit_id,
+            hash_serial: h_ser,
+            hash_parallel: h_par,
+            ticks_replayed: n_replay,
+            used_recorded_input_log: used_log,
+        },
+        level2: rome.agent.VerifyLevel2 {
+            invariants_ok: inv_ok,
+            finite_floats: finite,
+            entities_bijective: bijective,
+            budget_ok,
+            tick_heap_allocs: tick_allocs,
+            tick_buffer_copies: tick_copies,
+            live_entities: live,
+            energy_checksum: energy,
+            mean_x,
+            mean_y,
+            window_ticks: n_replay,
+            max_pos_drift,
+            max_vel_drift,
+            drift_within_tolerance: drift_ok,
+        },
+        notes: if all_ok {
+            "level1 bit-identical + level2 invariants/budget/drift passed"
+        } else if !drift_ok {
+            "drift detected against baseline snapshot on short window"
+        } else if !budget_ok {
+            "hardware budget violation detected on hot tick"
+        } else {
+            "invariant or determinism check failed"
+        },
+    }
+}

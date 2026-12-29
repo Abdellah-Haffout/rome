@@ -1,0 +1,249 @@
+namespace rome.core
+
+/// Reason a deterministic spawn attempt was rejected without heap reallocation.
+@derive(Copy, Eq, Show)
+pub enum SpawnRejectReason {
+    TableCapReached,
+    EntityCapReached,
+}
+
+/// Deterministic failure returned when spawning would exceed a pre-allocated cap.
+@derive(Copy, Eq, Show)
+pub struct SpawnRejected {
+    pub table_id: u32,
+    pub cap: u32,
+    pub reason: SpawnRejectReason,
+}
+
+/// Single-hop entity slot entry (12 bytes).
+/// - Odd `gen`: occupied (`table` and `row` hold the live `Location`).
+/// - Even `gen != 0`: free (`row` holds the next free slot index, or `INVALID_INDEX`).
+/// - `gen == 0`: permanently retired after reaching `u32.MAX` (never reused, never traps).
+@derive(Copy, Eq, Show)
+pub struct SlotEntry {
+    pub gen: u32,
+    pub table: u32,
+    pub row: u32,
+}
+
+/// Central single-hop generational entity registry backed by `Vec<SlotEntry>`.
+/// Chosen over `std.SlotMap<Location>` in Blood 0.0.25 because:
+/// 1. Single-hop lookup (`slots[index]` -> `Location`) instead of two-hop `slots -> values`.
+/// 2. Zero redundant `keys` array (tables already own `row_to_entity`).
+/// 3. Exposes `slots_view()` so retired slots are hashed directly into `world_hash`.
+pub struct Entities {
+    priv slots: Vec<SlotEntry>,
+    priv free_head: u32,
+    priv live_count: u64,
+    priv retired_count: u64,
+    priv slot_cap: u32,
+}
+
+pub fn Entities.with_capacity(slot_cap: u32) -> Entities {
+    let clamped_cap: u32 = if slot_cap == INVALID_INDEX {
+        INVALID_INDEX - 1u32
+    } else {
+        slot_cap
+    }
+    Entities {
+        slots: Vec.with_capacity<SlotEntry>(clamped_cap.to_u64()),
+        free_head: INVALID_INDEX,
+        live_count: 0u64,
+        retired_count: 0u64,
+        slot_cap: clamped_cap,
+    }
+}
+
+pub fn Entities.live_count(e: Entities) -> u64 {
+    e.live_count
+}
+
+pub fn Entities.slot_count(e: Entities) -> u64 {
+    e.slots.len()
+}
+
+pub fn Entities.retired_count(e: Entities) -> u64 {
+    e.retired_count
+}
+
+pub fn Entities.slot_cap(e: Entities) -> u32 {
+    e.slot_cap
+}
+
+pub fn Entities.free_head(e: Entities) -> u32 {
+    e.free_head
+}
+
+pub fn Entities.slots_view(e: Entities) -> [SlotEntry] {
+    e.slots.view_of()
+}
+
+/// Explicitly grows `slot_cap` between ticks (never call inside hot `tick` loops).
+pub fn Entities.resize_cap(mut e: Entities, new_slot_cap: u32) {
+    let clamped: u32 = if new_slot_cap == INVALID_INDEX {
+        INVALID_INDEX - 1u32
+    } else {
+        new_slot_cap
+    }
+    if clamped > e.slot_cap {
+        let cur_len: u64 = e.slots.len()
+        let target: u64 = clamped.to_u64()
+        if target > cur_len {
+            e.slots.reserve(target - cur_len)
+        }
+        e.slot_cap = clamped
+    }
+}
+
+/// Allocates a generational `Entity` pointing directly to `loc`.
+/// Reuses free slots in LIFO order; retired slots (`gen == 0`) are never reused.
+pub fn Entities.alloc(mut e: Entities, loc: Location) -> Entity fails { SpawnRejected } {
+    if e.free_head != INVALID_INDEX {
+        let idx_u32: u32 = e.free_head
+        let idx: u64 = idx_u32.to_u64()
+        let old: SlotEntry = e.slots[idx]
+        e.free_head = old.row
+        // Free slots always have even `gen != 0`, so `old.gen <= 0xFFFFFFFE` and `+ 1` never traps.
+        let next_gen: u32 = old.gen + 1u32
+        e.slots[idx] = SlotEntry {
+            gen: next_gen,
+            table: loc.table,
+            row: loc.row,
+        }
+        e.live_count = e.live_count + 1u64
+        return Entity.new(idx_u32, next_gen)
+    }
+
+    let len: u64 = e.slots.len()
+    if len >= e.slot_cap.to_u64() {
+        fail SpawnRejected {
+            table_id: loc.table,
+            cap: e.slot_cap,
+            reason: SpawnRejectReason.EntityCapReached,
+        }
+    }
+
+    let idx_u32: u32 = len.to_u32()
+    e.slots.push(SlotEntry {
+        gen: 1u32,
+        table: loc.table,
+        row: loc.row,
+    })
+    e.live_count = e.live_count + 1u64
+    Entity.new(idx_u32, 1u32)
+}
+
+/// Single-hop O(1) lookup of an entity's current `Location`.
+@inline
+pub fn Entities.get(e: Entities, entity: Entity) -> Option<Location> {
+    if (entity.gen & 1u32) == 0u32 {
+        return .None
+    }
+    let idx: u64 = entity.index.to_u64()
+    if idx >= e.slots.len() {
+        return .None
+    }
+    let s: SlotEntry = e.slots[idx]
+    if s.gen == entity.gen {
+        .Some(Location.new(s.table, s.row))
+    } else {
+        .None
+    }
+}
+
+@inline
+pub fn Entities.is_alive(e: Entities, entity: Entity) -> bool {
+    e.get(entity).is_some()
+}
+
+/// Updates an alive entity's `Location` in O(1) (e.g. after table `swap_remove`).
+@inline
+pub fn Entities.set_location(mut e: Entities, entity: Entity, loc: Location) -> bool {
+    if (entity.gen & 1u32) == 0u32 {
+        return false
+    }
+    let idx: u64 = entity.index.to_u64()
+    if idx >= e.slots.len() {
+        return false
+    }
+    let s: SlotEntry = e.slots[idx]
+    if s.gen != entity.gen {
+        return false
+    }
+    e.slots[idx] = SlotEntry {
+        gen: s.gen,
+        table: loc.table,
+        row: loc.row,
+    }
+    true
+}
+
+/// Releases an alive entity's slot.
+/// When `gen == 0xFFFFFFFFu32`, `wrapping_add(1)` wraps to `0u32` and permanently retires the slot
+/// (excluded from `free_head`, never wraps to an active generation, never traps).
+@inline
+pub fn Entities.free(mut e: Entities, entity: Entity) -> Option<Location> {
+    if (entity.gen & 1u32) == 0u32 {
+        return .None
+    }
+    let idx: u64 = entity.index.to_u64()
+    if idx >= e.slots.len() {
+        return .None
+    }
+    let s: SlotEntry = e.slots[idx]
+    if s.gen != entity.gen {
+        return .None
+    }
+    let prev_loc: Location = Location.new(s.table, s.row)
+    let next_gen: u32 = s.gen.wrapping_add(1u32)
+    if next_gen == 0u32 {
+        e.slots[idx] = SlotEntry {
+            gen: 0u32,
+            table: INVALID_INDEX,
+            row: INVALID_INDEX,
+        }
+        e.retired_count = e.retired_count + 1u64
+    } else {
+        let next_free: u32 = e.free_head
+        e.slots[idx] = SlotEntry {
+            gen: next_gen,
+            table: INVALID_INDEX,
+            row: next_free,
+        }
+        e.free_head = entity.index
+    }
+    e.live_count = e.live_count - 1u64
+    .Some(prev_loc)
+}
+
+/// Restores exact `Entities` slot table, free list head, and counters in place
+/// (`0 allocs` when `slots.len() <= slot_cap`) for bit-identical snapshot restoration.
+pub fn Entities.restore_raw(
+    mut e: Entities,
+    slots: [SlotEntry],
+    free_head: u32,
+    live_count: u64,
+    retired_count: u64,
+) {
+    e.slots.clear()
+    for i in 0u64..slots.len() {
+        e.slots.push(slots[i])
+    }
+    e.free_head = free_head
+    e.live_count = live_count
+    e.retired_count = retired_count
+    let n_u32: u32 = slots.len().to_u32()
+    if n_u32 > e.slot_cap && n_u32 < INVALID_INDEX {
+        e.slot_cap = n_u32
+    }
+}
+
+/// Namespace-private helper used strictly by sibling tests in `rome.core` to stage near-max
+/// generations without running 2^31 alloc/free cycles.
+priv fn set_slot_gen_for_test(mut e: Entities, index: u32, gen: u32) {
+    let idx: u64 = index.to_u64()
+    if idx < e.slots.len() {
+        let cur: SlotEntry = e.slots[idx]
+        e.slots[idx] = SlotEntry { gen, table: cur.table, row: cur.row }
+    }
+}

@@ -1,0 +1,167 @@
+namespace demo.game
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_scenario_v1_tick(mut w: DemoWorld) -> (u64, rome.core.PerfDelta) fails { rome.core.TableError } {
+    let probe = rome.core.PerfProbe.start()
+    let hits = w.step_tick_dynamic(FIXED_DT_NS)?
+    (hits, probe.stop())
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_churn_tick(
+    mut w: DemoWorld,
+    tick_num: u64,
+    churn_count: u32,
+) -> (u64, u64) fails { rome.core.TableError, rome.core.CommandQueueError } {
+    w.statics.begin_tick_changes()
+    w.movers.begin_tick_changes()
+    w.projectiles.begin_tick_changes()
+    w.arena.reset()
+
+    let dt: f32 = w.clock.advance(FIXED_DT_NS)
+
+    // Deterministically schedule `churn_count` projectile despawns + equal typed respawns.
+    let p_len: u64 = w.projectiles.len()
+    let queued_despawns: u64 = 0u64
+    let to_churn: u64 = if churn_count.to_u64() < p_len { churn_count.to_u64() } else { p_len }
+    for k in 0u64..to_churn {
+        let seed_e = rome.core.Entity.new(k.to_u32(), 1u32)
+        let pick_row: u64 = rome.core.rand_u64(w.seed, tick_num, seed_e, 10u64) % p_len
+        if w.projectiles.entity_at(pick_row) is .Some(victim) {
+            // Issue with varying system_order to stress deterministic CommandQueue sorting.
+            let sys_ord: u32 = if (k & 1u64) == 0u64 { 20u32 } else { 10u32 }
+            w.commands.push_despawn(sys_ord, victim)?
+            queued_despawns = queued_despawns + 1u64
+        }
+    }
+
+    for k in 0u64..to_churn {
+        let seed_e = rome.core.Entity.new(k.to_u32(), 1u32)
+        let x = rome.core.rand_f32_range(w.seed, tick_num, seed_e, 20u64, 0.0f32, WORLD_SIZE)
+        let y = rome.core.rand_f32_range(w.seed, tick_num, seed_e, 21u64, 0.0f32, WORLD_SIZE)
+        let vx = rome.core.rand_f32_range(w.seed, tick_num, seed_e, 22u64, -MAX_SPEED, MAX_SPEED)
+        let vy = rome.core.rand_f32_range(w.seed, tick_num, seed_e, 23u64, -MAX_SPEED, MAX_SPEED)
+        let _ = w.spawns.push(SpawnCommand.Projectile {
+            row: ProjectileRow { x, y, vx, vy, radius: 0.25f32, ttl: 5.0f32 },
+        })
+    }
+
+    let pchunks = w.projectiles.chunks_mut()
+    for ci in 0u64..pchunks.len() {
+        step_projectile_chunk(mut pchunks[ci], dt)
+    }
+
+    w.flush_commands()?
+    w.rebuild_dynamic_grid()
+    (w.projectiles.despawned_view().len(), w.projectiles.spawned_view().len())
+}
+
+test "scenario_v1 hot_bytes_per_entity, 100k zero-alloc tick, and determinism" {
+    // Verify declared hot_bytes_per_entity invariants for all 3 tables.
+    assert STATIC_SOA_BYTES_PER_ENTITY == 16u64
+    assert MOVER_SOA_BYTES_PER_ENTITY == 20u64
+    assert PROJECTILE_SOA_BYTES_PER_ENTITY == 24u64
+    assert CORE_META_BYTES_PER_ENTITY + STATIC_SOA_BYTES_PER_ENTITY == 36u64
+    assert CORE_META_BYTES_PER_ENTITY + MOVER_SOA_BYTES_PER_ENTITY == 40u64
+    assert CORE_META_BYTES_PER_ENTITY + PROJECTILE_SOA_BYTES_PER_ENTITY == 44u64
+
+    let w1 = DemoWorld.scenario_v1()?
+    assert rome.core.total_live_entities(w1)? == TOTAL_ENTITIES.to_u64()
+    assert w1.entities.live_count() == TOTAL_ENTITIES.to_u64()
+    assert w1.static_grid.entry_count() == STATIC_COUNT.to_u64()
+    assert w1.dynamic_grid.entry_count() == (MOVER_COUNT + PROJECTILE_COUNT).to_u64()
+    assert w1.full_grid.entry_count() == TOTAL_ENTITIES.to_u64()
+
+    // Warmup one tick outside budget probe.
+    let _ = w1.step_tick_dynamic(FIXED_DT_NS)?
+
+    // Measured tick under @budget(max_heap_allocs: 0, max_buffer_copies: 0) + PerfProbe.
+    let (hits, delta) = guarded_scenario_v1_tick(mut w1)?
+    rome.core.HardwareBudget.strict_zero_io().verify(delta)?
+    assert delta.heap_allocs == 0u64
+    assert delta.heap_bytes == 0u64
+    assert delta.buffer_copies == 0u64
+    // At least every projectile finds itself in radius 2.0 (10,000 queries -> >= 5,000 hits).
+    assert hits >= PROJECTILE_COUNT.to_u64()
+
+    // Check zero NaN across hot columns.
+    assert rome.core.find_nan_f32(w1.statics.cols.view_of().x).is_none()
+    assert rome.core.find_nan_f32(w1.movers.chunks_view()[0u64].cols.view_of().x).is_none()
+    assert rome.core.find_nan_f32(w1.projectiles.chunks_view()[0u64].cols.view_of().x).is_none()
+
+    // Bit-identical determinism across two independent worlds.
+    let w2 = DemoWorld.scenario_v1()?
+    let _ = w2.step_tick_dynamic(FIXED_DT_NS)?
+    let _ = w2.step_tick_dynamic(FIXED_DT_NS)?
+    assert w1.world_hash() == w2.world_hash()
+}
+
+test "bench_churn_v1 seeded chaos proves generational safety, column sync, and zero allocs" {
+    let w = DemoWorld.scenario_scaled(500u32, 400u32, 300u32, SCENARIO_SEED)?
+    assert w.entities.live_count() == 1200u64
+
+    // Track a few initial projectile handles to confirm despawned handles NEVER revive as stale hits.
+    let initial_handles: Vec<rome.core.Entity> = Vec.with_capacity<rome.core.Entity>(16u64)
+    for r in 0u64..16u64 {
+        if w.projectiles.entity_at(r) is .Some(e) {
+            initial_handles.push(e)
+        }
+    }
+
+    // Run 60 ticks of heavy deterministic projectile churn (80 random despawns + 80 spawns/tick).
+    for tick in 1u64..=60u64 {
+        let before_live: u64 = w.projectiles.len()
+        let (despawned_cnt, spawned_cnt) = guarded_churn_tick(mut w, tick, 80u32)?
+        // Note: duplicate random picks in the same tick are safely ignored on second despawn,
+        // so `spawned_cnt <= 80` (capped by `entity_cap = 300`), and exact balance MUST hold!
+        assert w.projectiles.len() == before_live - despawned_cnt + spawned_cnt
+        assert w.entities.live_count() == w.statics.len() + w.movers.len() + w.projectiles.len()
+        assert w.dynamic_grid.entry_count() == w.movers.len() + w.projectiles.len()
+    }
+
+    // Full structural integrity audit across EVERY live projectile row <-> Entities!
+    let pchunks = w.projectiles.chunks_view()
+    let seen: u64 = 0u64
+    for ci in 0u64..pchunks.len() {
+        let ch = pchunks[ci]
+        let ents = ch.row_to_entity_view()
+        assert ents.len() == ch.cols.len()
+        for lane in 0u64..ents.len() {
+            let e = ents[lane]
+            let expected_row: u32 = ch.base_row() + lane.to_u32()
+            assert w.entities.get(e) == .Some(rome.core.Location.new(TABLE_PROJECTILES, expected_row))
+            seen = seen + 1u64
+        }
+    }
+    assert seen == w.projectiles.len()
+
+    // Every initial handle that is no longer at its slot MUST return .None or match its exact row.
+    for i in 0u64..initial_handles.len() {
+        let e = initial_handles[i]
+        if w.entities.get(e) is .Some(loc) {
+            assert loc.table == TABLE_PROJECTILES
+            assert w.projectiles.entity_at(loc.row.to_u64()) == .Some(e)
+        }
+    }
+}
+
+test "demo_world headless pick_2d returns exact nearest entity and normal" {
+    let w = DemoWorld.with_caps(8u32, 8u32, 8u32, SCENARIO_SEED)
+    let (_e_far, _) = w.statics.spawn_with(mut w.entities) { mut cols =>
+        cols.push(StaticRow { x: 40.0f32, y: 20.0f32, radius: 1.0f32, tag: 1u32 })
+    }?
+    let (_e_near, near_row) = w.movers.spawn_with(mut w.entities) { mut cols =>
+        cols.push(MoverRow { x: 15.0f32, y: 20.0f32, vx: 0.0f32, vy: 0.0f32, radius: 1.0f32 })
+    }?
+    w.rebuild_static_grid()
+    w.rebuild_dynamic_grid()
+
+    let ray = rome.sim.Ray2D.new(0.0f32, 20.0f32, 1.0f32, 0.0f32, 100.0f32)
+    let hit = w.pick_2d(ray)
+    assert hit is .Some(_)
+    if hit is .Some(h) {
+        assert h.loc == rome.core.Location.new(TABLE_MOVERS, near_row)
+        assert std.f32.abs(h.dist - 14.0f32) < 0.001f32
+        assert std.f32.abs(h.normal_x + 1.0f32) < 0.001f32
+    }
+}

@@ -1,0 +1,40 @@
+namespace rome.core
+
+/// Stateless SplitMix64 mixing primitive with explicit `@overflow(wrap)` (zero trap checks).
+@inline
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z: u64 = x + 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Counter-based stateless deterministic RNG: `rand(seed, tick, entity, stream)`.
+/// Completely independent of iteration order and `BLOOD_THREADS` (zero shared mutable state).
+@inline
+@overflow(wrap)
+pub fn rand_u64(seed: u64, tick: u64, entity: Entity, stream: u64) -> u64 {
+    let h: u64 = splitmix64(seed ^ (tick * 0x9E3779B97F4A7C15u64))
+    h = splitmix64(h ^ entity.to_u64())
+    splitmix64(h ^ (stream * 0xBF58476D1CE4E5B9u64))
+}
+
+@inline
+pub fn rand_u32(seed: u64, tick: u64, entity: Entity, stream: u64) -> u32 {
+    (rand_u64(seed, tick, entity, stream) >> 32u64).to_u32()
+}
+
+/// Uniform `f32` in `[0.0, 1.0)` derived from the top 24 bits of `rand_u64`.
+@inline
+pub fn rand_f32_unit(seed: u64, tick: u64, entity: Entity, stream: u64) -> f32 {
+    let bits24: u64 = rand_u64(seed, tick, entity, stream) >> 40u64
+    bits24.to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+/// Uniform `f32` in `[lo, hi)` using single-rounding `std.f32.fma`.
+@inline
+pub fn rand_f32_range(seed: u64, tick: u64, entity: Entity, stream: u64, lo: f32, hi: f32) -> f32 {
+    let u: f32 = rand_f32_unit(seed, tick, entity, stream)
+    std.f32.fma(u, hi - lo, lo)
+}

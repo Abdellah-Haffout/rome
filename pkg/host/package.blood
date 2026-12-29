@@ -1,0 +1,18 @@
+Package {
+    name: "rome.host"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Stdio]
+    ffi: Ffi {
+        symbols: ["rome_gfx_*"]
+        linux: Link {
+            c_sources: ["c/rome_gfx.c"]
+            include_dirs: ["c"]
+            libs: ["vulkan", "glfw"]
+        }
+    }
+    deps: [
+        Dep { name: "rome.core", caps: [] }
+        Dep { name: "rome.sim", caps: [] }
+    ]
+}

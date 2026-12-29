@@ -1,0 +1,626 @@
+namespace rome.core
+
+/// Bit-shift for `CHUNK_CAP = 1024` rows per L1-cache-resident SoA chunk (`16–32 KiB`).
+/// Multiple of 64 (dirty bitset words) and 8 (`f32x8` SIMD lanes).
+pub const CHUNK_SHIFT: u64 = 10u64
+pub const CHUNK_CAP: u64 = 1024u64
+pub const CHUNK_MASK: u64 = 1023u64
+pub const CHUNK_DIRTY_WORDS: u64 = 16u64
+
+/// Inline 128-byte (2 cache lines) dirty bitset + `all_dirty` flag owned by a single `TableChunk`.
+/// Zero heap allocations and zero cross-chunk false sharing during parallel `par_for_chunks_mut`.
+/// Intentionally non-Copy (136 bytes > 64-byte lint ceiling) so parameters always borrow by ref.
+@derive(Eq, Show)
+pub struct ChunkDirty {
+    pub all_dirty: bool,
+    pub words: [u64; 16],
+}
+
+pub fn ChunkDirty.empty() -> ChunkDirty {
+    ChunkDirty {
+        all_dirty: false,
+        words: [0u64; 16],
+    }
+}
+
+@inline
+pub fn ChunkDirty.mark_all(mut d: ChunkDirty) {
+    d.all_dirty = true
+}
+
+@inline
+pub fn ChunkDirty.mark_lane(mut d: ChunkDirty, lane: u64) {
+    if !d.all_dirty && lane < CHUNK_CAP {
+        let w: u64 = lane >> 6u64
+        let mask: u64 = 1u64 << (lane & 63u64)
+        d.words[w] = d.words[w] | mask
+    }
+}
+
+@inline
+pub fn ChunkDirty.set_bit(mut d: ChunkDirty, lane: u64) {
+    if lane < CHUNK_CAP {
+        let w: u64 = lane >> 6u64
+        let mask: u64 = 1u64 << (lane & 63u64)
+        d.words[w] = d.words[w] | mask
+    }
+}
+
+@inline
+pub fn ChunkDirty.clear_bit(mut d: ChunkDirty, lane: u64) {
+    if lane < CHUNK_CAP {
+        let w: u64 = lane >> 6u64
+        let mask: u64 = ~(1u64 << (lane & 63u64))
+        d.words[w] = d.words[w] & mask
+    }
+}
+
+@inline
+pub fn ChunkDirty.is_lane_dirty(d: ChunkDirty, lane: u64) -> bool {
+    if lane >= CHUNK_CAP {
+        return false
+    }
+    if d.all_dirty {
+        return true
+    }
+    let w: u64 = lane >> 6u64
+    let mask: u64 = 1u64 << (lane & 63u64)
+    (d.words[w] & mask) != 0u64
+}
+
+pub fn ChunkDirty.clear_all(mut d: ChunkDirty) {
+    d.all_dirty = false
+    for i in 0u64..CHUNK_DIRTY_WORDS {
+        d.words[i] = 0u64
+    }
+}
+
+pub fn ChunkDirty.any_dirty(d: ChunkDirty) -> bool {
+    if d.all_dirty {
+        return true
+    }
+    for i in 0u64..CHUNK_DIRTY_WORDS {
+        if d.words[i] != 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ChunkDirty.dirty_count(d: ChunkDirty, live_len: u64) -> u64 {
+    if d.all_dirty {
+        return live_len
+    }
+    let total: u64 = 0u64
+    for i in 0u64..CHUNK_DIRTY_WORDS {
+        total = total + std.u64.popcount(d.words[i])
+    }
+    total
+}
+
+pub fn ChunkDirty.for_each_set(d: ChunkDirty, f: |u64| -> ()) {
+    for wi in 0u64..CHUNK_DIRTY_WORDS {
+        let word: u64 = d.words[wi]
+        let base: u64 = wi << 6u64
+        while word != 0u64 {
+            let bit: u64 = std.u64.trailing_zeros(word)
+            f(base + bit)
+            word = std.u64.clear_lowest(word)
+        }
+    }
+}
+
+/// One L1-cache-sized tile (`<= 1024` rows) of `@derive(std.SoA)` columns + inline `ChunkDirty`.
+/// Structurally `std.Portable` in Blood 0.0.25, enabling single-call multi-column parallel
+/// Kernel Fusion via `std.tasks.par_for_chunks_mut(mut table.chunks_mut(), 1u64, ...)`.
+/// Carries `scratch_u64`/`scratch_f32` (`16 B / 1024 rows = 0.015 B/entity`) so parallel workers
+/// write per-chunk reduction outputs with zero external `mut` captures and zero false sharing.
+pub struct TableChunk<C: Columns> {
+    pub cols: C,
+    pub dirty: ChunkDirty,
+    pub scratch_u64: u64,
+    pub scratch_f32: f32,
+    priv row_to_entity: Vec<Entity>,
+    priv base_row: u32,
+}
+
+pub fn TableChunk.len<C: Columns>(ch: TableChunk<C>) -> u64 {
+    ch.row_to_entity.len()
+}
+
+pub fn TableChunk.is_empty<C: Columns>(ch: TableChunk<C>) -> bool {
+    ch.row_to_entity.len() == 0u64
+}
+
+pub fn TableChunk.base_row<C: Columns>(ch: TableChunk<C>) -> u32 {
+    ch.base_row
+}
+
+pub fn TableChunk.row_to_entity_view<C: Columns>(ch: TableChunk<C>) -> [Entity] {
+    ch.row_to_entity.view_of()
+}
+
+pub fn TableChunk.entity_at<C: Columns>(ch: TableChunk<C>, lane: u64) -> Option<Entity> {
+    if lane < ch.row_to_entity.len() {
+        .Some(ch.row_to_entity[lane])
+    } else {
+        .None
+    }
+}
+
+@inline
+pub fn TableChunk.mark_all_dirty<C: Columns>(mut ch: TableChunk<C>) {
+    ch.dirty.mark_all()
+}
+
+@inline
+pub fn TableChunk.mark_lane_dirty<C: Columns>(mut ch: TableChunk<C>, lane: u64) {
+    ch.dirty.mark_lane(lane)
+}
+
+/// Chunked SoA table (`CHUNK_CAP = 1024` rows/chunk) designed for active parallel tiers.
+/// - All chunks `0..active-1` are full (`1024` rows); the final active chunk has `1..1024` rows.
+/// - Pre-allocates all chunks into `spare_chunks` up front: zero heap allocs inside `tick`.
+/// - Encodes global `row: u32` as `(chunk_idx = row >> 10, lane = row & 1023)`, staying 100%
+///   compatible with single-hop `Entities` (`Location { table, row }`).
+pub struct ChunkedTable<C: Columns> {
+    priv chunks: Vec<TableChunk<C>>,
+    priv spare_chunks: Vec<TableChunk<C>>,
+    priv spawned: Vec<Entity>,
+    priv despawned: Vec<Entity>,
+    priv table_id: u32,
+    priv entity_cap: u32,
+    priv event_cap: u32,
+    priv live_count: u64,
+    priv spawn_rejected_count: u64,
+}
+
+priv fn chunk_count_for_cap(entity_cap: u32) -> u64 {
+    let cap: u64 = entity_cap.to_u64()
+    if cap == 0u64 {
+        0u64
+    } else {
+        (cap - 1u64) / CHUNK_CAP + 1u64
+    }
+}
+
+pub fn ChunkedTable.with_capacity<C: Columns>(
+    table_id: u32,
+    entity_cap: u32,
+    make_cols: |u64| -> C,
+) -> ChunkedTable<C> {
+    ChunkedTable.with_event_capacity(table_id, entity_cap, entity_cap, make_cols)
+}
+
+pub fn ChunkedTable.with_event_capacity<C: Columns>(
+    table_id: u32,
+    entity_cap: u32,
+    event_cap: u32,
+    make_cols: |u64| -> C,
+) -> ChunkedTable<C> {
+    let num_chunks: u64 = chunk_count_for_cap(entity_cap)
+    let spares: Vec<TableChunk<C>> = Vec.with_capacity<TableChunk<C>>(num_chunks)
+    for _i in 0u64..num_chunks {
+        spares.push(TableChunk {
+            cols: make_cols(CHUNK_CAP),
+            dirty: ChunkDirty.empty(),
+            scratch_u64: 0u64,
+            scratch_f32: 0.0f32,
+            row_to_entity: Vec.with_capacity<Entity>(CHUNK_CAP),
+            base_row: 0u32,
+        })
+    }
+    let ev_u64: u64 = event_cap.to_u64()
+    ChunkedTable {
+        chunks: Vec.with_capacity<TableChunk<C>>(num_chunks),
+        spare_chunks: spares,
+        spawned: Vec.with_capacity<Entity>(ev_u64),
+        despawned: Vec.with_capacity<Entity>(ev_u64),
+        table_id,
+        entity_cap,
+        event_cap,
+        live_count: 0u64,
+        spawn_rejected_count: 0u64,
+    }
+}
+
+pub fn ChunkedTable.table_id<C: Columns>(t: ChunkedTable<C>) -> u32 {
+    t.table_id
+}
+
+pub fn ChunkedTable.entity_cap<C: Columns>(t: ChunkedTable<C>) -> u32 {
+    t.entity_cap
+}
+
+pub fn ChunkedTable.len<C: Columns>(t: ChunkedTable<C>) -> u64 {
+    t.live_count
+}
+
+pub fn ChunkedTable.is_empty<C: Columns>(t: ChunkedTable<C>) -> bool {
+    t.live_count == 0u64
+}
+
+pub fn ChunkedTable.chunk_count<C: Columns>(t: ChunkedTable<C>) -> u64 {
+    t.chunks.len()
+}
+
+pub fn ChunkedTable.spare_chunk_count<C: Columns>(t: ChunkedTable<C>) -> u64 {
+    t.spare_chunks.len()
+}
+
+/// Deterministic ordered sum of `scratch_u64` across active chunks (`0..chunk_count`).
+pub fn ChunkedTable.reduce_scratch_u64<C: Columns>(t: ChunkedTable<C>) -> u64 {
+    let chunks = t.chunks.view_of()
+    let total: u64 = 0u64
+    for i in 0u64..chunks.len() {
+        total = total.wrapping_add(chunks[i].scratch_u64)
+    }
+    total
+}
+
+/// Deterministic IEEE-754 ordered sum of `scratch_f32` across active chunks (`0..chunk_count`),
+/// producing bit-identical floats regardless of `BLOOD_THREADS` or batch size.
+pub fn ChunkedTable.reduce_scratch_f32_ordered<C: Columns>(t: ChunkedTable<C>) -> f32 {
+    let chunks = t.chunks.view_of()
+    let total: f32 = 0.0f32
+    for i in 0u64..chunks.len() {
+        total = total + chunks[i].scratch_f32
+    }
+    total
+}
+
+pub fn ChunkedTable.spawn_rejected_count<C: Columns>(t: ChunkedTable<C>) -> u64 {
+    t.spawn_rejected_count
+}
+
+pub fn ChunkedTable.chunks_view<C: Columns>(t: ChunkedTable<C>) -> [TableChunk<C>] {
+    t.chunks.view_of()
+}
+
+/// Returns a mutable slice of all active `TableChunk<C>` tiles for `par_for_chunks_mut`.
+pub fn ChunkedTable.chunks_mut<C: Columns>(mut t: ChunkedTable<C>) -> [TableChunk<C>] {
+    let n: u64 = t.chunks.len()
+    t.chunks.slice_mut(0u64, n)
+}
+
+pub fn ChunkedTable.spawned_view<C: Columns>(t: ChunkedTable<C>) -> [Entity] {
+    t.spawned.view_of()
+}
+
+pub fn ChunkedTable.despawned_view<C: Columns>(t: ChunkedTable<C>) -> [Entity] {
+    t.despawned.view_of()
+}
+
+@inline
+pub fn ChunkedTable.entity_at<C: Columns>(t: ChunkedTable<C>, row: u64) -> Option<Entity> {
+    if row >= t.live_count {
+        return .None
+    }
+    let ci: u64 = row >> CHUNK_SHIFT
+    let lane: u64 = row & CHUNK_MASK
+    t.chunks[ci].entity_at(lane)
+}
+
+pub fn ChunkedTable.begin_tick_changes<C: Columns>(mut t: ChunkedTable<C>) {
+    let n: u64 = t.chunks.len()
+    for ci in 0u64..n {
+        t.chunks[ci].dirty.clear_all()
+    }
+    t.spawned.clear()
+    t.despawned.clear()
+}
+
+pub fn ChunkedTable.dirty_chunk_count<C: Columns>(t: ChunkedTable<C>) -> u64 {
+    let n: u64 = t.chunks.len()
+    let count: u64 = 0u64
+    for ci in 0u64..n {
+        if t.chunks[ci].dirty.any_dirty() {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+pub fn ChunkedTable.is_row_dirty<C: Columns>(t: ChunkedTable<C>, row: u64) -> bool {
+    if row >= t.live_count {
+        return false
+    }
+    let ci: u64 = row >> CHUNK_SHIFT
+    let lane: u64 = row & CHUNK_MASK
+    t.chunks[ci].dirty.is_lane_dirty(lane)
+}
+
+pub fn ChunkedTable.mark_row_dirty<C: Columns>(mut t: ChunkedTable<C>, row: u64) {
+    if row >= t.live_count {
+        return
+    }
+    let ci: u64 = row >> CHUNK_SHIFT
+    let lane: u64 = row & CHUNK_MASK
+    t.chunks[ci].dirty.mark_lane(lane)
+}
+
+/// Inserts a row for a pre-existing `entity` handle (mirror of `Table.push_with`, used for
+/// snapshot restoration without allocating a new generation in `Entities`).
+pub fn ChunkedTable.push_with<C: Columns>(
+    mut t: ChunkedTable<C>,
+    entity: Entity,
+    write_row: |mut C| -> (),
+) -> u32 fails { TableError } {
+    let row: u64 = t.live_count
+    if row >= t.entity_cap.to_u64() {
+        t.spawn_rejected_count = t.spawn_rejected_count + 1u64
+        fail TableError.SpawnRejected {
+            info: SpawnRejected {
+                table_id: t.table_id,
+                cap: t.entity_cap,
+                reason: SpawnRejectReason.TableCapReached,
+            },
+        }
+    }
+    let need_new_chunk: bool = t.chunks.is_empty()
+        || t.chunks[t.chunks.len() - 1u64].row_to_entity.len() >= CHUNK_CAP
+    if need_new_chunk {
+        let fresh: TableChunk<C> = try {
+            t.spare_chunks.pop()?
+        } catch {
+            std.NotFound {} => {
+                t.spawn_rejected_count = t.spawn_rejected_count + 1u64
+                fail TableError.SpawnRejected {
+                    info: SpawnRejected {
+                        table_id: t.table_id,
+                        cap: t.entity_cap,
+                        reason: SpawnRejectReason.TableCapReached,
+                    },
+                }
+            }
+        }
+        let next_ci: u64 = t.chunks.len()
+        fresh.base_row = (next_ci << CHUNK_SHIFT).to_u32()
+        t.chunks.push(move fresh)
+    }
+    let ci: u64 = t.chunks.len() - 1u64
+    let lane: u64 = t.chunks[ci].row_to_entity.len()
+    write_row(mut t.chunks[ci].cols)
+    let actual: u64 = Columns.col_len(t.chunks[ci].cols)
+    let expected: u64 = lane + 1u64
+    if actual != expected {
+        Columns.col_truncate(mut t.chunks[ci].cols, lane)
+        if lane == 0u64 {
+            if t.chunks.try_pop() is .Some(empty_ch) {
+                t.spare_chunks.push(move empty_ch)
+            }
+        }
+        fail TableError.RowCountMismatch { table_id: t.table_id, expected, actual }
+    }
+    t.chunks[ci].row_to_entity.push(entity)
+    t.chunks[ci].dirty.mark_lane(lane)
+    t.live_count = t.live_count + 1u64
+    row.to_u32()
+}
+
+/// Atomically allocates an `Entity` in `entities` and inserts its typed row into the tail chunk.
+/// Pulls a pre-allocated chunk from `spare_chunks` when crossing a `1024`-row boundary (`0 allocs`).
+pub fn ChunkedTable.spawn_with<C: Columns>(
+    mut t: ChunkedTable<C>,
+    mut entities: Entities,
+    write_row: |mut C| -> (),
+) -> (Entity, u32) fails { TableError } {
+    let row: u64 = t.live_count
+    if row >= t.entity_cap.to_u64() {
+        t.spawn_rejected_count = t.spawn_rejected_count + 1u64
+        fail TableError.SpawnRejected {
+            info: SpawnRejected {
+                table_id: t.table_id,
+                cap: t.entity_cap,
+                reason: SpawnRejectReason.TableCapReached,
+            },
+        }
+    }
+
+    let need_new_chunk: bool = t.chunks.is_empty()
+        || t.chunks[t.chunks.len() - 1u64].row_to_entity.len() >= CHUNK_CAP
+    if need_new_chunk {
+        let fresh: TableChunk<C> = try {
+            t.spare_chunks.pop()?
+        } catch {
+            std.NotFound {} => {
+                t.spawn_rejected_count = t.spawn_rejected_count + 1u64
+                fail TableError.SpawnRejected {
+                    info: SpawnRejected {
+                        table_id: t.table_id,
+                        cap: t.entity_cap,
+                        reason: SpawnRejectReason.TableCapReached,
+                    },
+                }
+            }
+        }
+        fresh.base_row = row.to_u32()
+        fresh.dirty.clear_all()
+        t.chunks.push(move fresh)
+    }
+
+    let ci: u64 = t.chunks.len() - 1u64
+    let lane: u64 = t.chunks[ci].row_to_entity.len()
+    let row_u32: u32 = row.to_u32()
+
+    let entity: Entity = try {
+        entities.alloc(Location.new(t.table_id, row_u32))?
+    } catch {
+        SpawnRejected { table_id, cap, reason } => {
+            if lane == 0u64 {
+                if t.chunks.try_pop() is .Some(empty_ch) {
+                    t.spare_chunks.push(move empty_ch)
+                }
+            }
+            t.spawn_rejected_count = t.spawn_rejected_count + 1u64
+            fail TableError.SpawnRejected {
+                info: SpawnRejected { table_id, cap, reason },
+            }
+        }
+    }
+
+    write_row(mut t.chunks[ci].cols)
+    let actual: u64 = Columns.col_len(t.chunks[ci].cols)
+    let expected: u64 = lane + 1u64
+    if actual != expected {
+        Columns.col_truncate(mut t.chunks[ci].cols, lane)
+        let _ = entities.free(entity)
+        if lane == 0u64 {
+            if t.chunks.try_pop() is .Some(empty_ch) {
+                t.spare_chunks.push(move empty_ch)
+            }
+        }
+        fail TableError.RowCountMismatch { table_id: t.table_id, expected, actual }
+    }
+
+    t.chunks[ci].row_to_entity.push(entity)
+    t.chunks[ci].dirty.mark_lane(lane)
+    t.live_count = t.live_count + 1u64
+    if t.spawned.len() < t.event_cap.to_u64() {
+        t.spawned.push(entity)
+    }
+    (entity, row_u32)
+}
+
+/// Removes `row` in O(1) across chunks with zero heap allocations.
+/// Recycles an emptied tail chunk straight back into `spare_chunks`.
+pub fn ChunkedTable.swap_remove<C: Columns>(
+    mut t: ChunkedTable<C>,
+    row: u32,
+) -> SwapRemoveResult fails { TableError } {
+    let row_u64: u64 = row.to_u64()
+    if row_u64 >= t.live_count {
+        fail TableError.RowOutOfBounds { table_id: t.table_id, row, len: t.live_count }
+    }
+
+    let dst_ci: u64 = row_u64 >> CHUNK_SHIFT
+    let dst_lane: u64 = row_u64 & CHUNK_MASK
+    let last_ci: u64 = t.chunks.len() - 1u64
+
+    if dst_ci == last_ci {
+        let old_len: u64 = t.chunks[dst_ci].row_to_entity.len()
+        try {
+            Columns.col_swap_remove_row(mut t.chunks[dst_ci].cols, dst_lane)?
+        } catch {
+            std.NotFound {} => {
+                fail TableError.RowCountMismatch {
+                    table_id: t.table_id,
+                    expected: old_len,
+                    actual: Columns.col_len(t.chunks[dst_ci].cols),
+                }
+            }
+        }
+        let removed: Entity = try {
+            t.chunks[dst_ci].row_to_entity.swap_remove(dst_lane)?
+        } catch {
+            std.NotFound {} => {
+                fail TableError.RowOutOfBounds { table_id: t.table_id, row, len: t.live_count }
+            }
+        }
+        let old_last_lane: u64 = old_len - 1u64
+        if dst_lane < old_last_lane {
+            t.chunks[dst_ci].dirty.set_bit(dst_lane)
+        }
+        t.chunks[dst_ci].dirty.clear_bit(old_last_lane)
+
+        let moved: Option<Entity> = if dst_lane < t.chunks[dst_ci].row_to_entity.len() {
+            .Some(t.chunks[dst_ci].row_to_entity[dst_lane])
+        } else {
+            .None
+        }
+
+        if t.chunks[dst_ci].row_to_entity.is_empty() {
+            if t.chunks.try_pop() is .Some(empty_ch) {
+                t.spare_chunks.push(move empty_ch)
+            }
+        }
+        t.live_count = t.live_count - 1u64
+        if t.despawned.len() < t.event_cap.to_u64() {
+            t.despawned.push(removed)
+        }
+        return SwapRemoveResult { removed, moved, row }
+    }
+
+    // Cross-chunk swap-remove: temporarily pop the last chunk (O(1) struct move, 0 allocs)
+    // so `dst` and `last_ch` are provably disjoint mutable owners.
+    let last_ch: TableChunk<C> = try {
+        t.chunks.pop()?
+    } catch {
+        std.NotFound {} => {
+            fail TableError.RowOutOfBounds { table_id: t.table_id, row, len: t.live_count }
+        }
+    }
+    let old_last_lane: u64 = last_ch.row_to_entity.len() - 1u64
+    let moved_ent: Entity = try {
+        last_ch.row_to_entity.pop()?
+    } catch {
+        std.NotFound {} => {
+            t.chunks.push(move last_ch)
+            fail TableError.RowOutOfBounds { table_id: t.table_id, row, len: t.live_count }
+        }
+    }
+    try {
+        Columns.col_swap_remove_from(mut t.chunks[dst_ci].cols, dst_lane, mut last_ch.cols)?
+    } catch {
+        std.NotFound {} => {
+            last_ch.row_to_entity.push(moved_ent)
+            t.chunks.push(move last_ch)
+            fail TableError.RowCountMismatch {
+                table_id: t.table_id,
+                expected: old_last_lane + 1u64,
+                actual: 0u64,
+            }
+        }
+    }
+
+    let removed: Entity = t.chunks[dst_ci].row_to_entity[dst_lane]
+    t.chunks[dst_ci].row_to_entity[dst_lane] = moved_ent
+    t.chunks[dst_ci].dirty.set_bit(dst_lane)
+    last_ch.dirty.clear_bit(old_last_lane)
+
+    if last_ch.row_to_entity.is_empty() {
+        t.spare_chunks.push(move last_ch)
+    } else {
+        t.chunks.push(move last_ch)
+    }
+
+    t.live_count = t.live_count - 1u64
+    if t.despawned.len() < t.event_cap.to_u64() {
+        t.despawned.push(removed)
+    }
+    SwapRemoveResult { removed, moved: .Some(moved_ent), row }
+}
+
+/// Despawns `entity` from `t` and updates `entities` atomically in O(1).
+pub fn ChunkedTable.despawn_entity<C: Columns>(
+    mut t: ChunkedTable<C>,
+    mut entities: Entities,
+    entity: Entity,
+) -> Option<SwapRemoveResult> fails { TableError } {
+    let loc: Location = match entities.get(entity) {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    if loc.table != t.table_id {
+        return .None
+    }
+    let res: SwapRemoveResult = t.swap_remove(loc.row)?
+    let _ = entities.free(entity)
+    if res.moved is .Some(moved_ent) {
+        let _ = entities.set_location(moved_ent, Location.new(t.table_id, loc.row))
+    }
+    .Some(res)
+}
+
+/// Clears all rows and recycles every active chunk into `spare_chunks` (0 allocs).
+pub fn ChunkedTable.clear<C: Columns>(mut t: ChunkedTable<C>) {
+    while t.chunks.try_pop() is .Some(ch) {
+        Columns.col_clear(mut ch.cols)
+        ch.row_to_entity.clear()
+        ch.dirty.clear_all()
+        t.spare_chunks.push(move ch)
+    }
+    t.live_count = 0u64
+    t.spawned.clear()
+    t.despawned.clear()
+}

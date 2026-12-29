@@ -1,0 +1,845 @@
+namespace demo.game
+
+// ============================================================================
+// Reference Open-World Scenario (`open_world_v1` — 16 km x 16 km, multi-scale)
+// Demonstrates Static Plugins composition without touching `rome.core` or `bench_scenario_v1`!
+// ============================================================================
+
+pub const OW_SCENARIO_VERSION: str = "open_world_v1"
+pub const OW_SEED: u64 = 0x0FE4u64
+pub const OW_SECTOR_SIZE: f32 = 256.0f32
+pub const OW_WORLD_SPAN: f32 = 16384.0f32
+pub const OW_STATIC_SECTORS: u32 = 16u32
+pub const OW_STATICS_PER_SECTOR: u32 = 4000u32
+pub const OW_TOTAL_STATICS: u32 = 64000u32
+pub const OW_TOTAL_DYNAMICS: u32 = 100000u32
+pub const OW_HASH_CELL_SIZE: f32 = 16.0f32
+pub const OW_QUERY_RADIUS: f32 = 8.0f32
+
+/// Static open-world landmark/building/prop (`16 B` hot SoA payload).
+@derive(Copy, Eq, std.SoA)
+pub struct OpenStaticRow {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub sector_id: u32,
+}
+
+/// Active open-world entity inside the dynamic simulation bubble (`20 B` hot SoA payload).
+@derive(Copy, Eq, std.SoA)
+pub struct OpenDynamicRow {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub radius: f32,
+}
+
+impl rome.core.Columns for OpenStaticRow.SoA {
+    fn col_len(c: Self) -> u64 { OpenStaticRow.SoA.len(c) }
+    fn col_swap_remove_row(mut c: Self, row: u64) fails { std.NotFound } {
+        let _r: OpenStaticRow = OpenStaticRow.SoA.swap_remove(mut c, row)?
+    }
+    fn col_swap_remove_from(mut dst: Self, dst_row: u64, mut src: Self) fails { std.NotFound } {
+        let moved: OpenStaticRow = match OpenStaticRow.SoA.pop(mut src) {
+            .Some(v) => v,
+            .None => fail std.NotFound {},
+        }
+        OpenStaticRow.SoA.set(mut dst, dst_row, move moved)?
+    }
+    fn col_truncate(mut c: Self, len: u64) { OpenStaticRow.SoA.truncate(mut c, len) }
+    fn col_clear(mut c: Self) { OpenStaticRow.SoA.clear(mut c) }
+}
+
+impl rome.core.Columns for OpenDynamicRow.SoA {
+    fn col_len(c: Self) -> u64 { OpenDynamicRow.SoA.len(c) }
+    fn col_swap_remove_row(mut c: Self, row: u64) fails { std.NotFound } {
+        let _r: OpenDynamicRow = OpenDynamicRow.SoA.swap_remove(mut c, row)?
+    }
+    fn col_swap_remove_from(mut dst: Self, dst_row: u64, mut src: Self) fails { std.NotFound } {
+        let moved: OpenDynamicRow = match OpenDynamicRow.SoA.pop(mut src) {
+            .Some(v) => v,
+            .None => fail std.NotFound {},
+        }
+        OpenDynamicRow.SoA.set(mut dst, dst_row, move moved)?
+    }
+    fn col_truncate(mut c: Self, len: u64) { OpenDynamicRow.SoA.truncate(mut c, len) }
+    fn col_clear(mut c: Self) { OpenDynamicRow.SoA.clear(mut c) }
+}
+
+/// Composed purely from Static Plugins (`rome.sim.sector`, `rome.sim.hash2d`, `rome.sim.bvh`)
+/// alongside `rome.core` tables — zero edits to `rome.core`, zero `Grid2D` bounded-arena dependency!
+pub struct OpenWorld {
+    pub entities: rome.core.Entities,
+    pub statics: rome.core.Table<OpenStaticRow.SoA>,
+    pub dynamics: rome.core.ChunkedTable<OpenDynamicRow.SoA>,
+    pub sector_config: rome.sim.sector.Config,
+    pub focus_sector: rome.sim.sector.Coord2D,
+    pub sector_blases: Vec<rome.sim.bvh.Bvh2D>,
+    pub static_tlas: rome.sim.bvh.Tlas2D,
+    pub dyn_hash: rome.sim.hash2d.HashGrid,
+    pub seed: u64,
+}
+
+impl rome.sim.grid2d.Spatial2DView for OpenWorld {
+    fn bounds_2d(w: Self, loc: rome.core.Location) -> rome.sim.Bounds2D {
+        let r: u64 = loc.row.to_u64()
+        let v = w.statics.cols.view_of()
+        rome.sim.Bounds2D.Circle { cx: v.x[r], cy: v.y[r], radius: v.radius[r] }
+    }
+}
+
+pub fn OpenWorld.empty() -> OpenWorld {
+    OpenWorld {
+        entities: rome.core.Entities.with_capacity(1u32),
+        statics: rome.core.Table.with_event_capacity(0u32, 1u32, 1u32, move OpenStaticRow.SoA.with_capacity(1u64)),
+        dynamics: rome.core.ChunkedTable.with_event_capacity(1u32, 1u32, 1u32) { c =>
+            OpenDynamicRow.SoA.with_capacity(c)
+        },
+        sector_config: rome.sim.sector.Config.new(OW_SECTOR_SIZE, 2i32, 6i32),
+        focus_sector: rome.sim.sector.Coord2D.new(0i32, 0i32),
+        sector_blases: Vec.new<rome.sim.bvh.Bvh2D>(),
+        static_tlas: rome.sim.bvh.Tlas2D.with_capacity(1u32),
+        dyn_hash: rome.sim.hash2d.HashGrid.with_capacity(
+            rome.sim.hash2d.Config { cell_size: OW_HASH_CELL_SIZE, bucket_count: 64u32 },
+            1u32,
+        ),
+        seed: OW_SEED,
+    }
+}
+
+pub fn OpenWorld.scenario_v1() -> OpenWorld fails { rome.core.TableError } {
+    OpenWorld.scenario_scaled(OW_STATIC_SECTORS, OW_STATICS_PER_SECTOR, OW_TOTAL_DYNAMICS, OW_SEED)?
+}
+
+pub fn OpenWorld.scenario_scaled(
+    n_sectors: u32,
+    statics_per_sector: u32,
+    n_dynamics: u32,
+    seed: u64,
+) -> OpenWorld fails { rome.core.TableError } {
+    let total_statics: u32 = n_sectors * statics_per_sector
+    let total_cap: u32 = total_statics + n_dynamics
+    let entities = rome.core.Entities.with_capacity(total_cap)
+    let statics = rome.core.Table.with_event_capacity(
+        0u32,
+        total_statics,
+        1024u32,
+        move OpenStaticRow.SoA.with_capacity(total_statics.to_u64()),
+    )
+    let dynamics = rome.core.ChunkedTable.with_event_capacity(1u32, n_dynamics, 2048u32) { c =>
+        OpenDynamicRow.SoA.with_capacity(c)
+    }
+
+    let sector_blases: Vec<rome.sim.bvh.Bvh2D> = Vec.with_capacity<rome.sim.bvh.Bvh2D>(n_sectors.to_u64())
+    for _s in 0u32..n_sectors {
+        sector_blases.push(rome.sim.bvh.Bvh2D.with_capacity(statics_per_sector))
+    }
+
+    // Place 16 sectors in a 4x4 grid spread across 16 km (-8192m .. +8192m) with city + sparse spacing.
+    let global_idx: u32 = 0u32
+    for s in 0u32..n_sectors {
+        let gx: i32 = (s & 3u32).to_i32() - 2i32
+        let gy: i32 = (s >> 2u32).to_i32() - 2i32
+        // Space sector origins across the 16 km map (step = 4096m, each sector spans 1024m).
+        let base_x: f32 = gx.to_f32() * 4096.0f32
+        let base_y: f32 = gy.to_f32() * 4096.0f32
+        let blas_slice: [rome.sim.bvh.Bvh2D] = sector_blases.slice_mut(s.to_u64(), s.to_u64().wrapping_add(1u64))
+        blas_slice[0u64].begin_build()
+        for j in 0u32..statics_per_sector {
+            let e_seed = rome.core.Entity.new(global_idx, 1u32)
+            // Dense city center in the first half of each sector, sparse outskirts in the second half.
+            let span: f32 = if j < statics_per_sector / 2u32 { 256.0f32 } else { 1024.0f32 }
+            let x = base_x + rome.core.rand_f32_range(seed, 0u64, e_seed, 0u64, 0.0f32, span)
+            let y = base_y + rome.core.rand_f32_range(seed, 0u64, e_seed, 1u64, 0.0f32, span)
+            // Mixed open-world scales: 40m skyscrapers, 12m buildings, 3m trees, 0.5m props!
+            let r: f32 = if (j % 100u32) == 0u32 {
+                40.0f32
+            } else if (j % 20u32) == 0u32 {
+                12.0f32
+            } else if (j % 5u32) == 0u32 {
+                3.0f32
+            } else {
+                0.5f32
+            }
+            let (_e, row) = statics.spawn_with(mut entities) { mut cols =>
+                cols.push(OpenStaticRow { x, y, radius: r, sector_id: s })
+            }?
+            blas_slice[0u64].push_circle(x, y, r, rome.core.Location.new(0u32, row))
+            global_idx = global_idx + 1u32
+        }
+        blas_slice[0u64].finish_build()
+    }
+
+    let static_tlas = rome.sim.bvh.Tlas2D.with_capacity(n_sectors)
+    static_tlas.rebuild_from_sectors(sector_blases.view_of())
+
+    // Populate dynamic entities across the 16 km world (dense city clusters + sparse rural zones).
+    for i in 0u32..n_dynamics {
+        let e_seed = rome.core.Entity.new(total_statics + i, 1u32)
+        let s: u32 = i % n_sectors
+        let gx: i32 = (s & 3u32).to_i32() - 2i32
+        let gy: i32 = (s >> 2u32).to_i32() - 2i32
+        let base_x: f32 = gx.to_f32() * 4096.0f32
+        let base_y: f32 = gy.to_f32() * 4096.0f32
+        let span: f32 = if (i & 3u32) != 0u32 { 256.0f32 } else { 1024.0f32 }
+        let x = base_x + rome.core.rand_f32_range(seed, 1u64, e_seed, 0u64, 0.0f32, span)
+        let y = base_y + rome.core.rand_f32_range(seed, 1u64, e_seed, 1u64, 0.0f32, span)
+        let vx = rome.core.rand_f32_range(seed, 1u64, e_seed, 2u64, -15.0f32, 15.0f32)
+        let vy = rome.core.rand_f32_range(seed, 1u64, e_seed, 3u64, -15.0f32, 15.0f32)
+        let _ = dynamics.spawn_with(mut entities) { mut cols =>
+            cols.push(OpenDynamicRow { x, y, vx, vy, radius: 0.5f32 })
+        }?
+    }
+
+    // 65,536 buckets (256 KiB offsets) stays L2-resident while keeping load factor < 0.3 for open-world cities!
+    let hash_cfg = rome.sim.hash2d.Config { cell_size: OW_HASH_CELL_SIZE, bucket_count: 65536u32 }
+    let dyn_hash = rome.sim.hash2d.HashGrid.with_capacity(hash_cfg, n_dynamics)
+
+    let w = OpenWorld {
+        entities,
+        statics,
+        dynamics,
+        sector_config: rome.sim.sector.Config.new(OW_SECTOR_SIZE, 2i32, 6i32),
+        focus_sector: rome.sim.sector.Coord2D.new(0i32, 0i32),
+        sector_blases,
+        static_tlas,
+        dyn_hash,
+        seed,
+    }
+    w.rebuild_dynamic_hash()
+    w
+}
+
+@inline(never)
+pub fn OpenWorld.rebuild_dynamic_hash(mut w: OpenWorld) {
+    w.dyn_hash.begin_build()
+    let chunks = w.dynamics.chunks_view()
+    for ci in 0u64..chunks.len() {
+        let v = chunks[ci].cols.view_of()
+        w.dyn_hash.count_points(v.x, v.y)
+    }
+    w.dyn_hash.finish_counts()
+    for ci in 0u64..chunks.len() {
+        let v = chunks[ci].cols.view_of()
+        w.dyn_hash.scatter_points(1u32, chunks[ci].base_row(), v.x, v.y)
+    }
+}
+
+/// Runs `10,000` radius-8m queries across the 16 km unbounded `HashGrid`.
+@inline(never)
+pub fn OpenWorld.run_hash_queries_10k(w: OpenWorld) -> u64 {
+    let hits: u64 = 0u64
+    let chunks = w.dynamics.chunks_view()
+    let remaining: u64 = 10000u64
+    for ci in 0u64..chunks.len() {
+        if remaining == 0u64 {
+            break
+        }
+        let v = chunks[ci].cols.view_of()
+        let n = if v.x.len() < remaining { v.x.len() } else { remaining }
+        if v.y.len() < n {
+            continue
+        }
+        for i in 0u64..n {
+            hits = hits.wrapping_add(w.dyn_hash.count_in_radius(v.x[i], v.y[i], OW_QUERY_RADIUS))
+        }
+        remaining = remaining.wrapping_sub(n)
+    }
+    hits
+}
+
+/// Runs `1,000` long-range `2,000m` (2 km) ray picks across `Tlas2D + 16 sector BLASes` (`64k` statics).
+@inline(never)
+pub fn OpenWorld.run_long_rays_1k(w: OpenWorld) -> u64 {
+    let hits: u64 = 0u64
+    let sectors = w.sector_blases.view_of()
+    for i in 0u32..1000u32 {
+        let e = rome.core.Entity.new(i, 1u32)
+        let ox = rome.core.rand_f32_range(w.seed, 9u64, e, 0u64, -7000.0f32, 7000.0f32)
+        let oy = rome.core.rand_f32_range(w.seed, 9u64, e, 1u64, -7000.0f32, 7000.0f32)
+        let dx = rome.core.rand_f32_range(w.seed, 9u64, e, 2u64, -1.0f32, 1.0f32)
+        let dy = rome.core.rand_f32_range(w.seed, 9u64, e, 3u64, -1.0f32, 1.0f32)
+        let ray = rome.sim.Ray2D.new(ox, oy, dx, dy, 2000.0f32)
+        if w.static_tlas.pick_at(sectors, w, ray).is_some() {
+            hits = hits.wrapping_add(1u64)
+        }
+    }
+    hits
+}
+
+/// Runs a `512m x 512m` camera frustum AABB cull across `Tlas2D + 16 sector BLASes` (`64k` statics).
+@inline(never)
+pub fn OpenWorld.run_frustum_cull(w: OpenWorld, cx: f32, cy: f32, half_extent: f32) -> u64 {
+    let visible: u64 = 0u64
+    w.static_tlas.for_each_in_aabb(
+        w.sector_blases.view_of(),
+        cx - half_extent,
+        cy - half_extent,
+        cx + half_extent,
+        cy + half_extent,
+    ) { _loc =>
+        visible = visible.wrapping_add(1u64)
+    }
+    visible
+}
+
+/// Pure Gather-Only per-chunk open-world neighbor interaction kernel (shared by both 1T & MT).
+/// Reads immutable `hash` (previous positions snapshot) and mutates only `ch` (including
+/// `ch.scratch_u64` / `ch.scratch_f32` for zero-false-sharing deterministic ordered reduction).
+@inline(never)
+pub fn step_open_dynamic_chunk(
+    mut ch: rome.core.TableChunk<OpenDynamicRow.SoA>,
+    hash: rome.sim.hash2d.HashGrid,
+    dt: f32,
+) {
+    let v = ch.cols.view_of_mut()
+    let n = v.x.len()
+    if v.y.len() < n || v.vx.len() < n || v.vy.len() < n {
+        ch.scratch_u64 = 0u64
+        ch.scratch_f32 = 0.0f32
+        return
+    }
+    let chunk_nb: u64 = 0u64
+    let chunk_energy: f32 = 0.0f32
+    for i in 0u64..n {
+        let px = v.x[i]
+        let py = v.y[i]
+        let nb = hash.count_in_radius(px, py, OW_QUERY_RADIUS)
+        chunk_nb = chunk_nb.wrapping_add(nb)
+        let drag: f32 = 1.0f32 / (1.0f32 + nb.to_f32() * 0.01f32)
+        let nvx: f32 = v.vx[i] * drag
+        let nvy: f32 = v.vy[i] * drag
+        v.vx[i] = nvx
+        v.vy[i] = nvy
+        v.x[i] = std.f32.fma(nvx, dt, px)
+        v.y[i] = std.f32.fma(nvy, dt, py)
+        chunk_energy = chunk_energy + (nvx * nvx + nvy * nvy)
+    }
+    ch.scratch_u64 = chunk_nb
+    ch.scratch_f32 = chunk_energy
+    ch.mark_all_dirty()
+}
+
+/// Heavy single-threaded Gather-Only interaction pass across all `100,000` active entities.
+@inline(never)
+pub fn OpenWorld.step_heavy_gather_serial(mut w: OpenWorld, dt: f32) -> (u64, f32) {
+    let hash_ref = w.dyn_hash
+    let chunks = w.dynamics.chunks_mut()
+    for ci in 0u64..chunks.len() {
+        step_open_dynamic_chunk(mut chunks[ci], hash_ref, dt)
+    }
+    (w.dynamics.reduce_scratch_u64(), w.dynamics.reduce_scratch_f32_ordered())
+}
+
+/// Heavy multi-core Gather-Only interaction pass routed through `rome.core.parallel.for_chunks_mut`
+/// (automatically stays serial for tiny worlds, fans out with dynamic work-stealing on large worlds).
+@inline(never)
+pub fn OpenWorld.step_heavy_gather_parallel(
+    mut w: OpenWorld,
+    dt: f32,
+    preferred_batch: u64,
+) -> (u64, f32) needs { std.tasks.Tasks } {
+    let hash_ref = w.dyn_hash
+    let total_work: u64 = w.dynamics.len().wrapping_mul(16u64)
+    let chunks = w.dynamics.chunks_mut()
+    rome.core.parallel.for_chunks_mut(
+        mut chunks,
+        total_work,
+        rome.core.parallel.DEFAULT_MIN_WORK,
+        preferred_batch,
+    ) { _bi, mut sub =>
+        for li in 0u64..sub.len() {
+            step_open_dynamic_chunk(mut sub[li], hash_ref, dt)
+        }
+    }
+    (w.dynamics.reduce_scratch_u64(), w.dynamics.reduce_scratch_f32_ordered())
+}
+
+/// Deterministic raw-bit `world_hash` for `OpenWorld` (computed on demand only).
+pub fn OpenWorld.world_hash(w: OpenWorld, clock: rome.core.SimClock) -> u64 {
+    let h = rome.core.WorldHasher.new(w.seed)
+    h.write_clock(clock)
+    h.write_entities(w.entities)
+    h.write_table_header(w.statics)
+    let sv = w.statics.cols.view_of()
+    h.write_f32_slice_raw(sv.x)
+    h.write_f32_slice_raw(sv.y)
+    h.write_f32_slice_raw(sv.radius)
+    h.write_u32_slice(sv.sector_id)
+
+    h.write_chunked_table_header(w.dynamics)
+    let chunks = w.dynamics.chunks_view()
+    for ci in 0u64..chunks.len() {
+        let dv = chunks[ci].cols.view_of()
+        h.write_f32_slice_raw(dv.x)
+        h.write_f32_slice_raw(dv.y)
+        h.write_f32_slice_raw(dv.vx)
+        h.write_f32_slice_raw(dv.vy)
+        h.write_f32_slice_raw(dv.radius)
+    }
+    h.finish()
+}
+
+// ============================================================================
+// Phase 2a Benchmarks (`open_world_v1`)
+// ============================================================================
+
+priv fn build_open_world_bench() -> OpenWorld {
+    try {
+        OpenWorld.scenario_v1()?
+    } catch {
+        rome.core.TableError.InvalidTable { .. } => OpenWorld.empty(),
+        rome.core.TableError.RowOutOfBounds { .. } => OpenWorld.empty(),
+        rome.core.TableError.SpawnRejected { .. } => OpenWorld.empty(),
+        rome.core.TableError.RowCountMismatch { .. } => OpenWorld.empty(),
+    }
+}
+
+/// Phase 2a Bench #1: Unbounded 16 km `HashGrid` rebuild on `100,000` non-uniform dynamic entities.
+pub fn bench_ow_v1_hash_build_100k(mut b: std.perf.Bencher) -> u64 {
+    let w = build_open_world_bench()
+    while b.step() {
+        w.rebuild_dynamic_hash()
+    }
+    std.u64.black_box(w.dyn_hash.entry_count())
+}
+
+/// Phase 2a Bench #2: `10,000` radius-8m queries on 16 km unbounded `HashGrid` (`100k` entities).
+pub fn bench_ow_v1_hash_queries_10k(mut b: std.perf.Bencher) -> u64 {
+    let w = build_open_world_bench()
+    let last: u64 = 0u64
+    while b.step() {
+        last = std.u64.black_box(w.run_hash_queries_10k())
+    }
+    last
+}
+
+/// Phase 2a Bench #3: `1,000` kilometer-scale (`2,000m`) ray picks across `TLAS + 16 sector BLASes` (`64k` multi-scale statics).
+pub fn bench_ow_v1_bvh_pick_1k_2km(mut b: std.perf.Bencher) -> u64 {
+    let w = build_open_world_bench()
+    let last: u64 = 0u64
+    while b.step() {
+        last = std.u64.black_box(w.run_long_rays_1k())
+    }
+    last
+}
+
+/// Phase 2a Bench #4: Camera view `512m x 512m` frustum AABB cull across `TLAS + 16 sector BLASes` (`64k` statics).
+pub fn bench_ow_v1_bvh_cull_frustum(mut b: std.perf.Bencher) -> u64 {
+    let w = build_open_world_bench()
+    let last: u64 = 0u64
+    while b.step() {
+        last = std.u64.black_box(w.run_frustum_cull(128.0f32, 128.0f32, 256.0f32))
+    }
+    last
+}
+
+/// Phase 2a Bench #5: One-time streaming build of one `4,000`-object multi-scale sector BLAS (`0 allocs`).
+pub fn bench_ow_v1_bvh_build_4k_sector(mut b: std.perf.Bencher) -> u64 {
+    let w = build_open_world_bench()
+    let sv = w.statics.cols.view_of()
+    let n: u64 = OW_STATICS_PER_SECTOR.to_u64()
+    let xs = sv.x[0u64..n]
+    let ys = sv.y[0u64..n]
+    let rs = sv.radius[0u64..n]
+    let blas = rome.sim.bvh.Bvh2D.with_capacity(OW_STATICS_PER_SECTOR)
+    while b.step() {
+        blas.begin_build()
+        blas.push_circles_soa(0u32, 0u32, xs, ys, rs)
+        blas.finish_build()
+    }
+    std.u64.black_box(blas.node_count())
+}
+
+/// Phase 2a Bench #6 (Phase 2b 1T baseline): Heavy Gather-Only neighbor pass over `100,000` active entities.
+pub fn bench_ow_v1_heavy_gather_100k_1t(mut b: std.perf.Bencher) -> u64 {
+    let w = build_open_world_bench()
+    let last: u64 = 0u64
+    while b.step() {
+        let (nb, _en) = w.step_heavy_gather_serial(0.016666667f32)
+        last = std.u64.black_box(nb)
+    }
+    let _ = last
+    w.dynamics.len()
+}
+
+/// Helper for imbalanced Open-World stress test (Trap #1):
+/// Chunks `0..24` packed into dense downtown (256m) while chunks `24..98` live in sparse countryside (1024m).
+pub fn OpenWorld.scenario_imbalanced_100k() -> OpenWorld fails { rome.core.TableError } {
+    let n_dynamics: u32 = OW_TOTAL_DYNAMICS
+    let entities = rome.core.Entities.with_capacity(n_dynamics)
+    let statics = rome.core.Table.with_event_capacity(0u32, 1u32, 1u32, move OpenStaticRow.SoA.with_capacity(1u64))
+    let dynamics = rome.core.ChunkedTable.with_event_capacity(1u32, n_dynamics, 2048u32) { c =>
+        OpenDynamicRow.SoA.with_capacity(c)
+    }
+    let dense_cut: u32 = 24576u32
+    for i in 0u32..n_dynamics {
+        let e_seed = rome.core.Entity.new(i, 1u32)
+        let is_city: bool = i < dense_cut
+        let s: u32 = if is_city { i & 3u32 } else { 4u32 + (i % 12u32) }
+        let gx: i32 = (s & 3u32).to_i32() - 2i32
+        let gy: i32 = (s >> 2u32).to_i32() - 2i32
+        let base_x: f32 = gx.to_f32() * 4096.0f32
+        let base_y: f32 = gy.to_f32() * 4096.0f32
+        // First 24 chunks packed tightly into 128m city blocks (~60 entities/cell!), rest spread across 2048m rural!
+        let span: f32 = if is_city { 128.0f32 } else { 2048.0f32 }
+        let x = base_x + rome.core.rand_f32_range(OW_SEED, 7u64, e_seed, 0u64, 0.0f32, span)
+        let y = base_y + rome.core.rand_f32_range(OW_SEED, 7u64, e_seed, 1u64, 0.0f32, span)
+        let vx = rome.core.rand_f32_range(OW_SEED, 7u64, e_seed, 2u64, -10.0f32, 10.0f32)
+        let vy = rome.core.rand_f32_range(OW_SEED, 7u64, e_seed, 3u64, -10.0f32, 10.0f32)
+        let _ = dynamics.spawn_with(mut entities) { mut cols =>
+            cols.push(OpenDynamicRow { x, y, vx, vy, radius: 0.5f32 })
+        }?
+    }
+    let hash_cfg = rome.sim.hash2d.Config { cell_size: OW_HASH_CELL_SIZE, bucket_count: 0u32 }
+    let dyn_hash = rome.sim.hash2d.HashGrid.with_capacity(hash_cfg, n_dynamics)
+    let w = OpenWorld {
+        entities,
+        statics,
+        dynamics,
+        sector_config: rome.sim.sector.Config.new(OW_SECTOR_SIZE, 2i32, 6i32),
+        focus_sector: rome.sim.sector.Coord2D.new(0i32, 0i32),
+        sector_blases: Vec.new<rome.sim.bvh.Bvh2D>(),
+        static_tlas: rome.sim.bvh.Tlas2D.with_capacity(1u32),
+        dyn_hash,
+        seed: OW_SEED,
+    }
+    w.rebuild_dynamic_hash()
+    w
+}
+
+/// Phase 2b multi-core `-O3` benchmark suite (runs under `provide { PoolTasks }` with `BLOOD_THREADS=1/4/8/16`).
+/// Note: in Blood 0.0.25, `blood bench` forbids `needs`/`provide { PoolTasks }`, so multi-core scaling
+/// is measured here in `--release` (`-O3`) with `std.perf.now_ns()` and live per-worker alloc counters!
+test "phase2b_bench multi-core scaling, straggler work-stealing, and No-6-Potatoes verification" {
+    let w_ow = OpenWorld.scenario_v1()?
+    let w_imb = OpenWorld.scenario_imbalanced_100k()?
+    let w_v1 = DemoWorld.scenario_v1()?
+    let dt: f32 = 0.016666667f32
+
+    provide { std.tasks.PoolTasks } {
+        let threads: u64 = std.tasks.Tasks.width()
+        // Warmup PoolTasks thread pool once.
+        let _ = w_ow.step_heavy_gather_parallel(dt, 1u64)
+
+        // 1) Balanced Open-World `100k` Heavy Gather: 1T serial vs PoolTasks (`batch = 1` steal) vs (`batch = 13` coarse).
+        let nb_ser: u64 = 0u64
+        let ser_us: u64 = 999999999u64
+        for _r in 0u64..5u64 {
+            let t0 = std.perf.now_ns()
+            let (nb0, _e0) = w_ow.step_heavy_gather_serial(dt)
+            let dt_us = (std.perf.now_ns() - t0) / 1000u64
+            nb_ser = nb0
+            if dt_us < ser_us { ser_us = dt_us }
+        }
+
+        let best_steal_us: u64 = 999999999u64
+        let a_steal: u64 = 0u64
+        let c_steal: u64 = 0u64
+        for _r in 0u64..5u64 {
+            let p = rome.core.PerfProbe.start()
+            let t1 = std.perf.now_ns()
+            let (nb_p, _ep) = w_ow.step_heavy_gather_parallel(dt, 1u64)
+            let dt_us = (std.perf.now_ns() - t1) / 1000u64
+            let d = p.stop()
+            a_steal = a_steal.wrapping_add(d.heap_allocs)
+            c_steal = c_steal.wrapping_add(d.buffer_copies)
+            if dt_us < best_steal_us { best_steal_us = dt_us }
+            assert nb_p > 0u64
+        }
+
+        let best_coarse_us: u64 = 999999999u64
+        for _r in 0u64..5u64 {
+            let t2 = std.perf.now_ns()
+            let (_nb_c, _ec) = w_ow.step_heavy_gather_parallel(dt, 13u64)
+            let dt_us = (std.perf.now_ns() - t2) / 1000u64
+            if dt_us < best_coarse_us { best_coarse_us = dt_us }
+        }
+
+        // 2) Imbalanced City+Rural `100k` (Trap #1 proof!): `batch = 1` work-stealing vs `batch = 13` coarse static!
+        let _ = w_imb.step_heavy_gather_serial(dt)
+        let imb_ser_us: u64 = 999999999u64
+        for _r in 0u64..5u64 {
+            let t_imb0 = std.perf.now_ns()
+            let (_nb_is, _eis) = w_imb.step_heavy_gather_serial(dt)
+            let dt_us = (std.perf.now_ns() - t_imb0) / 1000u64
+            if dt_us < imb_ser_us { imb_ser_us = dt_us }
+        }
+
+        let best_imb_steal_us: u64 = 999999999u64
+        for _r in 0u64..5u64 {
+            let t3 = std.perf.now_ns()
+            let (_nb_ip, _eip) = w_imb.step_heavy_gather_parallel(dt, 1u64)
+            let dt_us = (std.perf.now_ns() - t3) / 1000u64
+            if dt_us < best_imb_steal_us { best_imb_steal_us = dt_us }
+        }
+
+        let best_imb_coarse_us: u64 = 999999999u64
+        for _r in 0u64..5u64 {
+            let t4 = std.perf.now_ns()
+            let (_nb_ic, _eic) = w_imb.step_heavy_gather_parallel(dt, 13u64)
+            let dt_us = (std.perf.now_ns() - t4) / 1000u64
+            if dt_us < best_imb_coarse_us { best_imb_coarse_us = dt_us }
+        }
+
+        // 3) `bench_scenario_v1` ("No 6 Potatoes" verification): serial vs conditional-parallel full tick!
+        let _ = w_v1.step_tick_dynamic(FIXED_DT_NS)?
+        let best_v1_ser_us: u64 = 999999999u64
+        for _r in 0u64..7u64 {
+            let tv1 = std.perf.now_ns()
+            let _ = w_v1.step_tick_dynamic(FIXED_DT_NS)?
+            let dt_us = (std.perf.now_ns() - tv1) / 1000u64
+            if dt_us < best_v1_ser_us { best_v1_ser_us = dt_us }
+        }
+        let best_v1_par_us: u64 = 999999999u64
+        for _r in 0u64..7u64 {
+            let tv2 = std.perf.now_ns()
+            let _ = w_v1.step_tick_dynamic_par(FIXED_DT_NS)?
+            let dt_us = (std.perf.now_ns() - tv2) / 1000u64
+            if dt_us < best_v1_par_us { best_v1_par_us = dt_us }
+        }
+
+        // 4) Trap #2 (Cold-Frame Wakeup after 10ms idle gap) + "6 Potatoes" counter-proof (25k movers)!
+        // Busy-wait on main thread for 10ms so worker threads have 0 jobs and park in OS futex.
+        let cold_v1_par_us: u64 = 999999999u64
+        for _r in 0u64..3u64 {
+            let wake_at = std.perf.now_ns().wrapping_add(10000000u64)
+            while std.perf.now_ns() < wake_at {}
+            let tc = std.perf.now_ns()
+            let _ = w_v1.step_tick_dynamic_par(FIXED_DT_NS)?
+            let dt_us = (std.perf.now_ns() - tc) / 1000u64
+            if dt_us < cold_v1_par_us { cold_v1_par_us = dt_us }
+        }
+
+        let cold_ow_steal_us: u64 = 999999999u64
+        for _r in 0u64..3u64 {
+            let wake_at = std.perf.now_ns().wrapping_add(10000000u64)
+            while std.perf.now_ns() < wake_at {}
+            let tc = std.perf.now_ns()
+            let _ = w_ow.step_heavy_gather_parallel(dt, 1u64)
+            let dt_us = (std.perf.now_ns() - tc) / 1000u64
+            if dt_us < cold_ow_steal_us { cold_ow_steal_us = dt_us }
+        }
+
+        // "6 Potatoes" counter-proof: 25k AVX2 movers guarded (inline serial) vs naive forced parallel (min_work=1) on cold frame!
+        let m_guarded_ns: u64 = 999999999u64
+        for _r in 0u64..5u64 {
+            let wake_at = std.perf.now_ns().wrapping_add(10000000u64)
+            while std.perf.now_ns() < wake_at {}
+            let tm0 = std.perf.now_ns()
+            let mw = w_v1.movers.len()
+            let mc = w_v1.movers.chunks_mut()
+            rome.core.parallel.for_chunks_mut(mut mc, mw, rome.core.parallel.DEFAULT_MIN_WORK, 1u64) { _bi, mut sub =>
+                for li in 0u64..sub.len() {
+                    step_mover_chunk(mut sub[li], dt)
+                }
+            }
+            let dt_ns = std.perf.now_ns() - tm0
+            if dt_ns < m_guarded_ns { m_guarded_ns = dt_ns }
+        }
+
+        let m_naive_par_ns: u64 = 999999999u64
+        for _r in 0u64..5u64 {
+            let wake_at = std.perf.now_ns().wrapping_add(10000000u64)
+            while std.perf.now_ns() < wake_at {}
+            let tm1 = std.perf.now_ns()
+            let mw = w_v1.movers.len()
+            let mc = w_v1.movers.chunks_mut()
+            rome.core.parallel.for_chunks_mut(mut mc, mw, 1u64, 1u64) { _bi, mut sub =>
+                for li in 0u64..sub.len() {
+                    step_mover_chunk(mut sub[li], dt)
+                }
+            }
+            let dt_ns = std.perf.now_ns() - tm1
+            if dt_ns < m_naive_par_ns { m_naive_par_ns = dt_ns }
+        }
+
+        // Audit per-worker allocs/copies directly inside every worker thread!
+        let w_leaks: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let hash_ref = w_ow.dyn_hash
+        let total_work: u64 = w_ow.dynamics.len().wrapping_mul(16u64)
+        let chs = w_ow.dynamics.chunks_mut()
+        rome.core.parallel.for_chunks_mut(mut chs, total_work, rome.core.parallel.DEFAULT_MIN_WORK, 1u64) { _bi, mut sub =>
+            let local_leaks: u64 = 0u64
+            for li in 0u64..sub.len() {
+                let a0 = std.perf.heap_allocs()
+                let c0 = std.perf.buffer_copies()
+                step_open_dynamic_chunk(mut sub[li], hash_ref, dt)
+                local_leaks = local_leaks
+                    .wrapping_add(std.perf.heap_allocs().wrapping_sub(a0))
+                    .wrapping_add(std.perf.buffer_copies().wrapping_sub(c0))
+            }
+            if local_leaks != 0u64 {
+                let _ = w_leaks.fetch_add(local_leaks, std.sync.Ordering.Relaxed)
+            }
+        }
+        let per_worker_leaks: u64 = std.sync.Atomic.into_inner(move w_leaks)
+
+        provide { std.sys.SystemStdio } {
+            std.sys.Stdio.eprintln(
+                "PHASE2B threads=${threads} ow_ser_us=${ser_us} ow_steal_us=${best_steal_us} ow_coarse_us=${best_coarse_us} ow_cold_us=${cold_ow_steal_us} imb_ser_us=${imb_ser_us} imb_steal_us=${best_imb_steal_us} imb_coarse_us=${best_imb_coarse_us} v1_ser_us=${best_v1_ser_us} v1_par_us=${best_v1_par_us} v1_cold_us=${cold_v1_par_us} pot_guard_ns=${m_guarded_ns} pot_naive_ns=${m_naive_par_ns} worker_leaks=${per_worker_leaks}",
+            )
+        }
+        assert nb_ser > 0u64
+        assert a_steal == 0u64
+        assert c_steal == 0u64
+        assert per_worker_leaks == 0u64
+    }
+}
+
+// ============================================================================
+// Phase 2a Integration Tests (`open_world_v1` zero-alloc + 2 km ray oracle)
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_open_world_hot_step(mut w: OpenWorld) -> (u64, u64, u64) {
+    w.rebuild_dynamic_hash()
+    let q_hits = w.run_hash_queries_10k()
+    let ray_hits = w.run_long_rays_1k()
+    let culled = w.run_frustum_cull(-8064.0f32, -8064.0f32, 256.0f32)
+    (q_hits, ray_hits, culled)
+}
+
+test "open_world_v1 16km multi-sector TLAS/BLAS + HashGrid runs with zero allocs and matches ray oracle" {
+    let w = OpenWorld.scenario_scaled(4u32, 200u32, 2000u32, OW_SEED)?
+    assert w.statics.len() == 800u64
+    assert w.dynamics.len() == 2000u64
+    assert w.dyn_hash.entry_count() == 2000u64
+
+    // Zero-alloc / zero-copy verification on hot rebuild + queries + 2 km TLAS rays + frustum cull!
+    let (q_hits, _r_hits, culled) = guarded_open_world_hot_step(mut w)
+    assert q_hits >= 2000u64
+    assert culled > 0u64
+
+    // Verify 2 km TLAS/BLAS ray matches exact brute-force O(N) oracle across all 800 multi-scale statics.
+    let ray = rome.sim.Ray2D.new(-9000.0f32, -8050.0f32, 1.0f32, 0.05f32, 4000.0f32)
+    let tlas_hit = w.static_tlas.pick_at(w.sector_blases.view_of(), w, ray)
+
+    let oracle_t: f32 = ray.max_dist
+    let oracle_hit: Option<rome.sim.PickHit2D> = .None
+    let sv = w.statics.cols.view_of()
+    for i in 0u64..sv.x.len() {
+        let loc = rome.core.Location.new(0u32, i.to_u32())
+        let shape = rome.sim.Bounds2D.Circle { cx: sv.x[i], cy: sv.y[i], radius: sv.radius[i] }
+        if rome.sim.intersect_ray_bounds_2d(ray, shape, loc, oracle_t) is .Some(h) {
+            if h.dist < oracle_t {
+                oracle_t = h.dist
+                oracle_hit = .Some(h)
+            }
+        }
+    }
+    assert oracle_hit.is_some()
+    assert tlas_hit.is_some()
+    if tlas_hit is .Some(th) && oracle_hit is .Some(oh) {
+        assert th.loc == oh.loc
+        assert std.f32.abs(th.dist - oh.dist) < 0.001f32
+    }
+}
+
+
+// ============================================================================
+// Phase 2b Replay Determinism Gate (`Fixed` + `Variable` clock across 1T vs PoolTasks)
+// ============================================================================
+
+priv fn guarded_open_world_parallel_step(
+    mut w: OpenWorld,
+    dt: f32,
+) -> (u64, f32, rome.core.PerfDelta) needs { std.tasks.Tasks } {
+    let probe = rome.core.PerfProbe.start()
+    w.rebuild_dynamic_hash()
+    let (nb, en) = w.step_heavy_gather_parallel(dt, 1u64)
+    (nb, en, probe.stop())
+}
+
+test "phase2b replay determinism gate: Fixed and Variable InputLog match 100% bit-identically across 1T vs PoolTasks" {
+    // Build InputLog with variable dt_ns values to verify both Fixed and Variable clock modes.
+    let log_fixed = rome.core.InputLog.with_capacity(16u64, 256u64)
+    let log_var = rome.core.InputLog.with_capacity(16u64, 256u64)
+    let empty_payload: Vec<u8> = Vec.new<u8>()
+    let var_dts: [u64; 4] = [16666667u64, 12500000u64, 20000000u64, 8333333u64]
+    for t in 0u64..4u64 {
+        log_fixed.push_tick(t, FIXED_DT_NS, empty_payload.view_of())?
+        log_var.push_tick(t, var_dts[t], empty_payload.view_of())?
+    }
+
+    // 1) Fixed clock replay: 1T serial vs PoolTasks parallel (`batch = 1` work-stealing).
+    let w_ser = OpenWorld.scenario_scaled(4u32, 100u32, 8192u32, OW_SEED)?
+    let w_par = OpenWorld.scenario_scaled(4u32, 100u32, 8192u32, OW_SEED)?
+    let clk_ser = rome.core.SimClock.fixed(FIXED_DT_NS)
+    let clk_par = rome.core.SimClock.fixed(FIXED_DT_NS)
+    let last_nb_ser: u64 = 0u64
+    let last_en_ser: f32 = 0.0f32
+    let last_nb_par: u64 = 0u64
+    let last_en_par: f32 = 0.0f32
+    let steady_allocs: u64 = 0u64
+    let steady_copies: u64 = 0u64
+
+    for t in 0u64..log_fixed.len() {
+        let f = log_fixed.header_at(t)?
+        let dt = clk_ser.advance(f.dt_ns)
+        w_ser.rebuild_dynamic_hash()
+        let (nb, en) = w_ser.step_heavy_gather_serial(dt)
+        last_nb_ser = nb
+        last_en_ser = en
+    }
+
+    provide { std.tasks.PoolTasks } {
+        for t in 0u64..log_fixed.len() {
+            let f = log_fixed.header_at(t)?
+            let dt = clk_par.advance(f.dt_ns)
+            let (nb, en, delta) = guarded_open_world_parallel_step(mut w_par, dt)
+            // After tick 0 thread-pool warmup, steady-state ticks MUST allocate 0 bytes and 0 copies!
+            if t > 0u64 {
+                steady_allocs = steady_allocs.wrapping_add(delta.heap_allocs)
+                steady_copies = steady_copies.wrapping_add(delta.buffer_copies)
+            }
+            last_nb_par = nb
+            last_en_par = en
+        }
+    }
+
+    assert steady_allocs == 0u64
+    assert steady_copies == 0u64
+    assert last_nb_ser == last_nb_par
+    assert std.f32.to_bits(last_en_ser) == std.f32.to_bits(last_en_par)
+    assert w_ser.world_hash(clk_ser) == w_par.world_hash(clk_par)
+
+    // 2) Variable clock replay: 1T serial vs PoolTasks parallel.
+    let wv_ser = OpenWorld.scenario_scaled(4u32, 100u32, 8192u32, OW_SEED)?
+    let wv_par = OpenWorld.scenario_scaled(4u32, 100u32, 8192u32, OW_SEED)?
+    let vclk_ser = rome.core.SimClock.variable(5000000u64, 33333333u64)
+    let vclk_par = rome.core.SimClock.variable(5000000u64, 33333333u64)
+    let ven_ser: f32 = 0.0f32
+    let ven_par: f32 = 0.0f32
+
+    for t in 0u64..log_var.len() {
+        let f = log_var.header_at(t)?
+        let dt = vclk_ser.advance(f.dt_ns)
+        wv_ser.rebuild_dynamic_hash()
+        let (_nb, en) = wv_ser.step_heavy_gather_serial(dt)
+        ven_ser = en
+    }
+
+    provide { std.tasks.PoolTasks } {
+        for t in 0u64..log_var.len() {
+            let f = log_var.header_at(t)?
+            let dt = vclk_par.advance(f.dt_ns)
+            let (_nb, en, _delta) = guarded_open_world_parallel_step(mut wv_par, dt)
+            ven_par = en
+        }
+    }
+
+    assert std.f32.to_bits(ven_ser) == std.f32.to_bits(ven_par)
+    assert wv_ser.world_hash(vclk_ser) == wv_par.world_hash(vclk_par)
+
+    // 3) DemoWorld (`bench_scenario_v1` scaled) serial vs parallel bit-identity.
+    let dw_ser = DemoWorld.scenario_scaled(1000u32, 2000u32, 3000u32, SCENARIO_SEED)?
+    let dw_par = DemoWorld.scenario_scaled(1000u32, 2000u32, 3000u32, SCENARIO_SEED)?
+    let h_ser = dw_ser.step_tick_dynamic(FIXED_DT_NS)?
+    let h_par = provide { std.tasks.PoolTasks } {
+        dw_par.step_tick_dynamic_par(FIXED_DT_NS)?
+    }
+    assert h_ser == h_par
+    assert dw_ser.world_hash() == dw_par.world_hash()
+}

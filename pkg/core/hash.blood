@@ -1,0 +1,197 @@
+namespace rome.core
+
+/// On-demand raw-bit 64-bit deterministic world hasher (never run per-tick in hot loops).
+/// Uses `@overflow(wrap)` so hashing never pays overflow-trap branches.
+/// Hashes raw IEEE-754 float bits via `std.f32.to_bits` without `-0.0`/`NaN` canonicalization.
+@derive(Copy, Eq, Show)
+pub struct WorldHasher {
+    priv state: u64,
+}
+
+priv const HASH_SEED_MIX: u64 = 0xCBF29CE484222325u64
+priv const HASH_PRIME: u64 = 0x100000001B3u64
+
+@inline
+@overflow(wrap)
+priv fn mix_u64(state: u64, v: u64) -> u64 {
+    let x: u64 = state ^ (v + 0x9E3779B97F4A7C15u64 + (state << 6u64) + (state >> 2u64))
+    (x ^ (x >> 30u64)) * 0xBF58476D1CE4E5B9u64
+}
+
+@overflow(wrap)
+pub fn WorldHasher.new(seed: u64) -> WorldHasher {
+    WorldHasher { state: mix_u64(HASH_SEED_MIX, seed) }
+}
+
+@inline
+@overflow(wrap)
+pub fn WorldHasher.write_u64(mut h: WorldHasher, v: u64) {
+    h.state = mix_u64(h.state, v)
+}
+
+@inline
+pub fn WorldHasher.write_u32(mut h: WorldHasher, v: u32) {
+    h.write_u64(v.to_u64())
+}
+
+@inline
+pub fn WorldHasher.write_i32(mut h: WorldHasher, v: i32) {
+    h.write_u64(v.to_u32().to_u64())
+}
+
+@inline
+pub fn WorldHasher.write_u8(mut h: WorldHasher, v: u8) {
+    h.write_u64(v.to_u64())
+}
+
+@inline
+pub fn WorldHasher.write_bool(mut h: WorldHasher, v: bool) {
+    h.write_u64(if v { 1u64 } else { 0u64 })
+}
+
+/// Hashes raw IEEE-754 bits directly (`-0.0` and `+0.0` intentionally produce different hashes).
+@inline
+pub fn WorldHasher.write_f32_raw(mut h: WorldHasher, v: f32) {
+    h.write_u32(std.f32.to_bits(v))
+}
+
+pub fn WorldHasher.write_f32_slice_raw(mut h: WorldHasher, xs: [f32]) {
+    let n: u64 = xs.len()
+    h.write_u64(n)
+    for i in 0u64..n {
+        h.write_u32(std.f32.to_bits(xs[i]))
+    }
+}
+
+pub fn WorldHasher.write_u32_slice(mut h: WorldHasher, xs: [u32]) {
+    let n: u64 = xs.len()
+    h.write_u64(n)
+    for i in 0u64..n {
+        h.write_u32(xs[i])
+    }
+}
+
+pub fn WorldHasher.write_i32_slice(mut h: WorldHasher, xs: [i32]) {
+    let n: u64 = xs.len()
+    h.write_u64(n)
+    for i in 0u64..n {
+        h.write_i32(xs[i])
+    }
+}
+
+pub fn WorldHasher.write_u64_slice(mut h: WorldHasher, xs: [u64]) {
+    let n: u64 = xs.len()
+    h.write_u64(n)
+    for i in 0u64..n {
+        h.write_u64(xs[i])
+    }
+}
+
+@overflow(wrap)
+pub fn WorldHasher.write_bytes(mut h: WorldHasher, bs: [u8]) {
+    let n: u64 = bs.len()
+    h.write_u64(n)
+    let s: u64 = h.state
+    for i in 0u64..n {
+        s = (s ^ bs[i].to_u64()) * HASH_PRIME
+    }
+    h.state = s
+}
+
+/// Folds `rome.core.SimClock` state (`tick`, `dt_ns`, `sim_time_ns`, and `mode`) into the hash.
+pub fn WorldHasher.write_clock(mut h: WorldHasher, clock: SimClock) {
+    h.write_u64(clock.tick)
+    h.write_u64(clock.dt_ns)
+    h.write_u64(clock.sim_time_ns)
+    match clock.mode {
+        ClockMode.Fixed { dt_ns } => {
+            h.write_u64(1u64)
+            h.write_u64(dt_ns)
+        }
+        ClockMode.Variable { min_dt_ns, max_dt_ns } => {
+            h.write_u64(2u64)
+            h.write_u64(min_dt_ns)
+            h.write_u64(max_dt_ns)
+        }
+    }
+}
+
+/// Folds full `Entities` slot-array state into the hash, including retired slots (`gen == 0`)
+/// and free-list metadata.
+pub fn WorldHasher.write_entities(mut h: WorldHasher, entities: Entities) {
+    h.write_u64(entities.live_count())
+    h.write_u64(entities.retired_count())
+    h.write_u32(entities.free_head())
+    let slots: [SlotEntry] = entities.slots_view()
+    let n: u64 = slots.len()
+    h.write_u64(n)
+    for i in 0u64..n {
+        let s: SlotEntry = slots[i]
+        h.write_u32(s.gen)
+        h.write_u32(s.table)
+        h.write_u32(s.row)
+    }
+}
+
+/// Folds table identity, live row count, and `row_to_entity` mapping into the hash.
+/// The caller then hashes each hot column slice of `t.cols` in deterministic column order.
+pub fn WorldHasher.write_table_header<C: Columns>(mut h: WorldHasher, t: Table<C>) {
+    h.write_u32(t.table_id())
+    h.write_u64(t.len())
+    let ents: [Entity] = t.row_to_entity_view()
+    let n: u64 = ents.len()
+    for i in 0u64..n {
+        h.write_u64(ents[i].to_u64())
+    }
+}
+
+/// Folds chunked-table identity, live row count, chunk count, and every chunk's `row_to_entity`
+/// into the hash in deterministic chunk-index order.
+pub fn WorldHasher.write_chunked_table_header<C: Columns>(mut h: WorldHasher, t: ChunkedTable<C>) {
+    h.write_u32(t.table_id())
+    h.write_u64(t.len())
+    let chunks: [TableChunk<C>] = t.chunks_view()
+    let cn: u64 = chunks.len()
+    h.write_u64(cn)
+    for ci in 0u64..cn {
+        let ents: [Entity] = chunks[ci].row_to_entity_view()
+        let n: u64 = ents.len()
+        h.write_u64(n)
+        for i in 0u64..n {
+            h.write_u64(ents[i].to_u64())
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn WorldHasher.finish(h: WorldHasher) -> u64 {
+    let z: u64 = h.state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Test-build hot-column invariant helper: returns the first row containing a NaN, or `.None`.
+pub fn find_nan_f32(xs: [f32]) -> Option<u64> {
+    let n: u64 = xs.len()
+    for i in 0u64..n {
+        let bits: u32 = std.f32.to_bits(xs[i])
+        if (bits & 0x7FFFFFFFu32) > 0x7F800000u32 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Test-build hot-column invariant helper: returns the first row containing NaN or Inf, or `.None`.
+pub fn find_non_finite_f32(xs: [f32]) -> Option<u64> {
+    let n: u64 = xs.len()
+    for i in 0u64..n {
+        let bits: u32 = std.f32.to_bits(xs[i])
+        if (bits & 0x7F800000u32) == 0x7F800000u32 {
+            return .Some(i)
+        }
+    }
+    .None
+}

@@ -1,0 +1,112 @@
+namespace rome.core.parallel
+
+@derive(Copy, Eq, std.SoA)
+priv struct ParTestRow {
+    x: f32,
+    y: f32,
+}
+
+impl rome.core.Columns for ParTestRow.SoA {
+    fn col_len(c: Self) -> u64 { ParTestRow.SoA.len(c) }
+    fn col_swap_remove_row(mut c: Self, row: u64) fails { std.NotFound } {
+        let _r: ParTestRow = ParTestRow.SoA.swap_remove(mut c, row)?
+    }
+    fn col_swap_remove_from(mut dst: Self, dst_row: u64, mut src: Self) fails { std.NotFound } {
+        let moved: ParTestRow = match ParTestRow.SoA.pop(mut src) {
+            .Some(v) => v,
+            .None => fail std.NotFound {},
+        }
+        ParTestRow.SoA.set(mut dst, dst_row, move moved)?
+    }
+    fn col_truncate(mut c: Self, len: u64) { ParTestRow.SoA.truncate(mut c, len) }
+    fn col_clear(mut c: Self) { ParTestRow.SoA.clear(mut c) }
+}
+
+priv fn step_par_test_chunk(mut ch: rome.core.TableChunk<ParTestRow.SoA>) -> u64 {
+    let a0 = std.perf.heap_allocs()
+    let c0 = std.perf.buffer_copies()
+    let v = ch.cols.view_of_mut()
+    let n = v.x.len()
+    let sum_f: f32 = 0.0f32
+    for i in 0u64..n {
+        let nx = std.f32.fma(1.25f32, 0.016666667f32, v.x[i])
+        v.x[i] = nx
+        sum_f = sum_f + nx
+    }
+    ch.scratch_u64 = n
+    ch.scratch_f32 = sum_f
+    ch.mark_all_dirty()
+    std.perf.heap_allocs().wrapping_sub(a0).wrapping_add(std.perf.buffer_copies().wrapping_sub(c0))
+}
+
+priv fn run_par_test_step(
+    mut t: rome.core.ChunkedTable<ParTestRow.SoA>,
+    min_work: u64,
+    preferred_batch: u64,
+) -> (u64, f32, u64) needs { std.tasks.Tasks } {
+    let total_work: u64 = t.len().wrapping_mul(16u64)
+    let chunks = t.chunks_mut()
+    let worker_leaks: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    for_chunks_mut(mut chunks, total_work, min_work, preferred_batch) { _bi, mut sub =>
+        let leaks: u64 = 0u64
+        for li in 0u64..sub.len() {
+            leaks = leaks.wrapping_add(step_par_test_chunk(mut sub[li]))
+        }
+        if leaks != 0u64 {
+            let _ = worker_leaks.fetch_add(leaks, std.sync.Ordering.Relaxed)
+        }
+    }
+    let cnt = t.reduce_scratch_u64()
+    let sum_f = t.reduce_scratch_f32_ordered()
+    let total_leaks = std.sync.Atomic.into_inner(move worker_leaks)
+    (cnt, sum_f, total_leaks)
+}
+
+test "parallel choose_batch enforces no-6-potatoes threshold and PoolTasks matches serial bit-identically" {
+    provide { std.tasks.PoolTasks } {
+        assert choose_batch(1u64, 1000000u64, DEFAULT_MIN_WORK, 1u64) == 0u64
+        assert choose_batch(8u64, 25000u64, DEFAULT_MIN_WORK, 1u64) == 0u64
+        let b_auto = choose_batch(32u64, 500000u64, DEFAULT_MIN_WORK, 0u64)
+        if std.tasks.Tasks.width() > 1u64 {
+            assert b_auto >= 1u64
+        } else {
+            assert b_auto == 0u64
+        }
+    }
+
+    let n: u32 = 8192u32
+    let e_ser = rome.core.Entities.with_capacity(n)
+    let t_ser = rome.core.ChunkedTable.with_event_capacity(0u32, n, 128u32) { c => ParTestRow.SoA.with_capacity(c) }
+    let e_par = rome.core.Entities.with_capacity(n)
+    let t_par = rome.core.ChunkedTable.with_event_capacity(0u32, n, 128u32) { c => ParTestRow.SoA.with_capacity(c) }
+    for i in 0u32..n {
+        let x: f32 = (i.to_f32() * 0.37f32) - 500.0f32
+        let y: f32 = i.to_f32() * 0.13f32
+        let _ = t_ser.spawn_with(mut e_ser) { mut cols => cols.push(ParTestRow { x, y }) }?
+        let _ = t_par.spawn_with(mut e_par) { mut cols => cols.push(ParTestRow { x, y }) }?
+    }
+
+    let (cnt_s, sum_s, leaks_s) = provide { std.tasks.PoolTasks } {
+        run_par_test_step(mut t_ser, std.u64.MAX, 1u64)
+    }
+    let (cnt_p, sum_p, leaks_p) = provide { std.tasks.PoolTasks } {
+        // Warmup thread pool once, then reset x and audit per-worker 0 allocs / 0 copies!
+        let _w = run_par_test_step(mut t_par, 1u64, 1u64)
+        let chs = t_par.chunks_mut()
+        let base_i: u32 = 0u32
+        for ci in 0u64..chs.len() {
+            let v = chs[ci].cols.view_of_mut()
+            for k in 0u64..v.x.len() {
+                v.x[k] = (base_i.to_f32() * 0.37f32) - 500.0f32
+                base_i = base_i + 1u32
+            }
+        }
+        run_par_test_step(mut t_par, 1u64, 1u64)
+    }
+
+    assert leaks_s == 0u64
+    assert leaks_p == 0u64
+    assert cnt_s == n.to_u64()
+    assert cnt_p == n.to_u64()
+    assert std.f32.to_bits(sum_s) == std.f32.to_bits(sum_p)
+}

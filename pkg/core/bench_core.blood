@@ -1,0 +1,560 @@
+namespace rome.core
+
+// Benchmark-only private SoA schema (never exported from rome.core).
+@derive(Copy, std.SoA)
+priv struct BenchRow {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+}
+
+impl Columns for BenchRow.SoA {
+    fn col_len(c: Self) -> u64 {
+        BenchRow.SoA.len(c)
+    }
+
+    fn col_swap_remove_row(mut c: Self, row: u64) fails { std.NotFound } {
+        let _removed: BenchRow = BenchRow.SoA.swap_remove(mut c, row)?
+    }
+
+    fn col_swap_remove_from(mut dst: Self, dst_row: u64, mut src: Self) fails { std.NotFound } {
+        let moved: BenchRow = match BenchRow.SoA.pop(mut src) {
+            .Some(v) => v,
+            .None => fail std.NotFound {},
+        }
+        BenchRow.SoA.set(mut dst, dst_row, move moved)?
+    }
+
+    fn col_truncate(mut c: Self, len: u64) {
+        BenchRow.SoA.truncate(mut c, len)
+    }
+
+    fn col_clear(mut c: Self) {
+        BenchRow.SoA.clear(mut c)
+    }
+}
+
+priv fn make_bench_cols(n: u64) -> BenchRow.SoA {
+    let cols = BenchRow.SoA.with_capacity(n)
+    for i in 0u64..n {
+        let fi = (i & 1023u64).to_f32()
+        cols.push(BenchRow {
+            x: fi * 0.25f32,
+            y: fi * -0.5f32,
+            vx: 1.5f32,
+            vy: -0.75f32,
+        })
+    }
+    cols
+}
+
+@inline(never)
+priv fn bench_step_scalar(mut cols: BenchRow.SoA, dt: f32) {
+    let v = cols.view_of_mut()
+    let n = v.x.len()
+    if v.y.len() < n || v.vx.len() < n || v.vy.len() < n {
+        return
+    }
+    for i in 0u64..n {
+        v.x[i] = v.x[i] + v.vx[i] * dt
+        v.y[i] = v.y[i] + v.vy[i] * dt
+    }
+}
+
+@inline(never)
+priv fn bench_step_f32x4_fma(mut cols: BenchRow.SoA, dt: f32) {
+    let v = cols.view_of_mut()
+    let n = v.x.len()
+    if v.y.len() < n || v.vx.len() < n || v.vy.len() < n {
+        return
+    }
+    let vdt = std.simd.f32x4.splat(dt)
+    let i = 0u64
+    while i + 4u64 <= n {
+        let px = std.simd.f32x4.load_slice(v.x, i)
+        let py = std.simd.f32x4.load_slice(v.y, i)
+        let vx = std.simd.f32x4.load_slice(v.vx, i)
+        let vy = std.simd.f32x4.load_slice(v.vy, i)
+        let nx = std.simd.f32x4.fma(vx, vdt, px)
+        let ny = std.simd.f32x4.fma(vy, vdt, py)
+        std.simd.f32x4.store_slice(nx, mut v.x, i)
+        std.simd.f32x4.store_slice(ny, mut v.y, i)
+        i = i + 4u64
+    }
+    while i < n {
+        v.x[i] = std.f32.fma(v.vx[i], dt, v.x[i])
+        v.y[i] = std.f32.fma(v.vy[i], dt, v.y[i])
+        i = i + 1u64
+    }
+}
+
+@inline(never)
+priv fn bench_step_f32x8_fma_tail(mut cols: BenchRow.SoA, dt: f32) {
+    let v = cols.view_of_mut()
+    let n = v.x.len()
+    if v.y.len() < n || v.vx.len() < n || v.vy.len() < n {
+        return
+    }
+    let vdt = std.simd.f32x8.splat(dt)
+    let i = 0u64
+    while i + 8u64 <= n {
+        let px = std.simd.f32x8.load_slice(v.x, i)
+        let py = std.simd.f32x8.load_slice(v.y, i)
+        let vx = std.simd.f32x8.load_slice(v.vx, i)
+        let vy = std.simd.f32x8.load_slice(v.vy, i)
+        let nx = std.simd.f32x8.fma(vx, vdt, px)
+        let ny = std.simd.f32x8.fma(vy, vdt, py)
+        std.simd.f32x8.store_slice(nx, mut v.x, i)
+        std.simd.f32x8.store_slice(ny, mut v.y, i)
+        i = i + 8u64
+    }
+    while i < n {
+        v.x[i] = std.f32.fma(v.vx[i], dt, v.x[i])
+        v.y[i] = std.f32.fma(v.vy[i], dt, v.y[i])
+        i = i + 1u64
+    }
+}
+
+@inline(never)
+priv fn bench_step_f32x8_fma_padded(mut cols: BenchRow.SoA, dt: f32) {
+    let v = cols.view_of_mut()
+    let n = v.x.len()
+    if v.y.len() < n || v.vx.len() < n || v.vy.len() < n {
+        return
+    }
+    let vdt = std.simd.f32x8.splat(dt)
+    let i = 0u64
+    while i + 8u64 <= n {
+        let px = std.simd.f32x8.load_slice(v.x, i)
+        let py = std.simd.f32x8.load_slice(v.y, i)
+        let vx = std.simd.f32x8.load_slice(v.vx, i)
+        let vy = std.simd.f32x8.load_slice(v.vy, i)
+        let nx = std.simd.f32x8.fma(vx, vdt, px)
+        let ny = std.simd.f32x8.fma(vy, vdt, py)
+        std.simd.f32x8.store_slice(nx, mut v.x, i)
+        std.simd.f32x8.store_slice(ny, mut v.y, i)
+        i = i + 8u64
+    }
+}
+
+priv fn sample_bits(cols: BenchRow.SoA) -> u64 {
+    let v = cols.view_of()
+    let last = v.x.len() - 1u64
+    let bits = std.f32.to_bits(v.x[0u64]).to_u64() ^ std.f32.to_bits(v.y[last]).to_u64()
+    let _ = std.u64.black_box(bits)
+    // Return length (batch-count-invariant) so adaptive `b.step()` iterations never cause
+    // false CHECKSUM_MISMATCH during `blood bench --compare`, while `black_box` prevents DCE.
+    v.x.len()
+}
+
+// ============================================================================
+// Phase 0a benchmarks (10k / 100k SIMD and tail vs padded)
+// ============================================================================
+
+pub fn bench_step_10k_scalar(mut b: std.perf.Bencher) -> u64 {
+    let n = 10000u64
+    let cols = make_bench_cols(n)
+    let dt = 1.0f32 / 60.0f32
+    b.set_bytes_per_iter(n * 24u64)
+    while b.step() {
+        bench_step_scalar(mut cols, dt)
+    }
+    sample_bits(cols)
+}
+
+pub fn bench_step_10k_f32x4_fma(mut b: std.perf.Bencher) -> u64 {
+    let n = 10000u64
+    let cols = make_bench_cols(n)
+    let dt = 1.0f32 / 60.0f32
+    b.set_bytes_per_iter(n * 24u64)
+    while b.step() {
+        bench_step_f32x4_fma(mut cols, dt)
+    }
+    sample_bits(cols)
+}
+
+pub fn bench_step_10k_f32x8_fma(mut b: std.perf.Bencher) -> u64 {
+    let n = 10000u64
+    let cols = make_bench_cols(n)
+    let dt = 1.0f32 / 60.0f32
+    b.set_bytes_per_iter(n * 24u64)
+    while b.step() {
+        bench_step_f32x8_fma_tail(mut cols, dt)
+    }
+    sample_bits(cols)
+}
+
+pub fn bench_step_100k_scalar(mut b: std.perf.Bencher) -> u64 {
+    let n = 100000u64
+    let cols = make_bench_cols(n)
+    let dt = 1.0f32 / 60.0f32
+    b.set_bytes_per_iter(n * 24u64)
+    while b.step() {
+        bench_step_scalar(mut cols, dt)
+    }
+    sample_bits(cols)
+}
+
+pub fn bench_step_100k_f32x4_fma(mut b: std.perf.Bencher) -> u64 {
+    let n = 100000u64
+    let cols = make_bench_cols(n)
+    let dt = 1.0f32 / 60.0f32
+    b.set_bytes_per_iter(n * 24u64)
+    while b.step() {
+        bench_step_f32x4_fma(mut cols, dt)
+    }
+    sample_bits(cols)
+}
+
+pub fn bench_step_100k_f32x8_fma(mut b: std.perf.Bencher) -> u64 {
+    let n = 100000u64
+    let cols = make_bench_cols(n)
+    let dt = 1.0f32 / 60.0f32
+    b.set_bytes_per_iter(n * 24u64)
+    while b.step() {
+        bench_step_f32x8_fma_tail(mut cols, dt)
+    }
+    sample_bits(cols)
+}
+
+pub fn bench_tail_10k_scalar_tail(mut b: std.perf.Bencher) -> u64 {
+    let n = 10005u64
+    let cols = make_bench_cols(n)
+    let dt = 1.0f32 / 60.0f32
+    b.set_bytes_per_iter(n * 24u64)
+    while b.step() {
+        bench_step_f32x8_fma_tail(mut cols, dt)
+    }
+    sample_bits(cols)
+}
+
+pub fn bench_tail_10k_padded_rows(mut b: std.perf.Bencher) -> u64 {
+    let cols = make_bench_cols(10008u64)
+    let dt = 1.0f32 / 60.0f32
+    b.set_bytes_per_iter(10005u64 * 24u64)
+    while b.step() {
+        bench_step_f32x8_fma_padded(mut cols, dt)
+    }
+    sample_bits(cols)
+}
+
+pub fn bench_tail_100k_scalar_tail(mut b: std.perf.Bencher) -> u64 {
+    let n = 100005u64
+    let cols = make_bench_cols(n)
+    let dt = 1.0f32 / 60.0f32
+    b.set_bytes_per_iter(n * 24u64)
+    while b.step() {
+        bench_step_f32x8_fma_tail(mut cols, dt)
+    }
+    sample_bits(cols)
+}
+
+pub fn bench_tail_100k_padded_rows(mut b: std.perf.Bencher) -> u64 {
+    let cols = make_bench_cols(100008u64)
+    let dt = 1.0f32 / 60.0f32
+    b.set_bytes_per_iter(100005u64 * 24u64)
+    while b.step() {
+        bench_step_f32x8_fma_padded(mut cols, dt)
+    }
+    sample_bits(cols)
+}
+
+pub fn bench_tail_small_13_scalar_tail(mut b: std.perf.Bencher) -> u64 {
+    let n = 13u64
+    let cols = make_bench_cols(n)
+    let dt = 1.0f32 / 60.0f32
+    b.set_bytes_per_iter(n * 24u64)
+    while b.step() {
+        bench_step_f32x8_fma_tail(mut cols, dt)
+    }
+    sample_bits(cols)
+}
+
+pub fn bench_tail_small_13_padded_rows(mut b: std.perf.Bencher) -> u64 {
+    let cols = make_bench_cols(16u64)
+    let dt = 1.0f32 / 60.0f32
+    b.set_bytes_per_iter(13u64 * 24u64)
+    while b.step() {
+        bench_step_f32x8_fma_padded(mut cols, dt)
+    }
+    sample_bits(cols)
+}
+
+// ============================================================================
+// Phase 0b benchmarks: Entities (SlotEntry 1-hop) vs std.SlotMap (2-hop),
+// DirtyBits sparse scan, and on-demand WorldHasher on 100k entities
+// ============================================================================
+
+@inline(never)
+@overflow(wrap)
+priv fn lookup_direct_100k(ents: Entities, handles: [Entity]) -> u64 {
+    let n: u64 = handles.len()
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        if ents.get(handles[i]) is .Some(loc) {
+            acc = acc + loc.row.to_u64()
+        }
+    }
+    acc
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn lookup_slotmap_100k(m: std.SlotMap<Location>, keys: [std.SlotMap.Key<Location>]) -> u64 {
+    let n: u64 = keys.len()
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        if m.get_view(keys[i]) is .Some(loc) {
+            acc = acc + loc.row.to_u64()
+        }
+    }
+    acc
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn hash_100k_world(ents: Entities, t: Table<BenchRow.SoA>, clock: SimClock) -> u64 {
+    let h = WorldHasher.new(0x5EEDu64)
+    h.write_clock(clock)
+    h.write_entities(ents)
+    h.write_table_header(t)
+    let v = t.cols.view_of()
+    h.write_f32_slice_raw(v.x)
+    h.write_f32_slice_raw(v.y)
+    h.write_f32_slice_raw(v.vx)
+    h.write_f32_slice_raw(v.vy)
+    h.finish()
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn scan_dirty_bits(db: DirtyBits) -> u64 {
+    let acc: u64 = 0u64
+    db.for_each_set { row => acc = acc + row }
+    acc
+}
+
+pub fn bench_entities_100k_lookup_direct(mut b: std.perf.Bencher) -> u64 {
+    let n: u32 = 100000u32
+    let ents = Entities.with_capacity(n)
+    let handles: Vec<Entity> = Vec.with_capacity<Entity>(n.to_u64())
+    for i in 0u32..n {
+        let e = try {
+            ents.alloc(Location.new(0u32, i))?
+        } catch {
+            SpawnRejected { .. } => Entity.invalid(),
+        }
+        handles.push(e)
+    }
+    // Pseudo-random permutation (coprime stride 7919) so lookups defeat sequential prefetch.
+    let order: Vec<Entity> = Vec.with_capacity<Entity>(n.to_u64())
+    let cur: u64 = 0u64
+    for _i in 0u64..n.to_u64() {
+        order.push(handles[cur])
+        cur = (cur + 7919u64) % n.to_u64()
+    }
+    let view = order.view_of()
+    let last: u64 = 0u64
+    while b.step() {
+        last = std.u64.black_box(lookup_direct_100k(ents, view))
+    }
+    last
+}
+
+pub fn bench_entities_100k_lookup_slotmap(mut b: std.perf.Bencher) -> u64 {
+    let n: u32 = 100000u32
+    let m: std.SlotMap<Location> = std.SlotMap.with_capacity<Location>(n.to_u64())
+    let keys: Vec<std.SlotMap.Key<Location>> = Vec.with_capacity<std.SlotMap.Key<Location>>(n.to_u64())
+    for i in 0u32..n {
+        let k = m.insert(Location.new(0u32, i))
+        keys.push(k)
+    }
+    // Same coprime stride 7919 permutation for an apples-to-apples comparison.
+    let order: Vec<std.SlotMap.Key<Location>> = Vec.with_capacity<std.SlotMap.Key<Location>>(n.to_u64())
+    let cur: u64 = 0u64
+    for _i in 0u64..n.to_u64() {
+        order.push(keys[cur])
+        cur = (cur + 7919u64) % n.to_u64()
+    }
+    let view = order.view_of()
+    let last: u64 = 0u64
+    while b.step() {
+        last = std.u64.black_box(lookup_slotmap_100k(m, view))
+    }
+    last
+}
+
+pub fn bench_world_hash_100k(mut b: std.perf.Bencher) -> u64 {
+    let n: u32 = 100000u32
+    let ents = Entities.with_capacity(n)
+    let t: Table<BenchRow.SoA> = Table.with_capacity(
+        0u32,
+        n,
+        move BenchRow.SoA.with_capacity(n.to_u64()),
+    )
+    for i in 0u32..n {
+        let fi = (i & 1023u32).to_f32()
+        let _ = try {
+            t.spawn_with(mut ents) { mut cols =>
+                cols.push(BenchRow { x: fi * 0.25f32, y: fi * -0.5f32, vx: 1.5f32, vy: -0.75f32 })
+            }?
+        } catch {
+            TableError.SpawnRejected { .. } => (Entity.invalid(), 0u32),
+            TableError.InvalidTable { .. } => (Entity.invalid(), 0u32),
+            TableError.RowOutOfBounds { .. } => (Entity.invalid(), 0u32),
+            TableError.RowCountMismatch { .. } => (Entity.invalid(), 0u32),
+        }
+    }
+    let clock = SimClock.fixed(16666667u64)
+    // 100k * (12B SlotEntry + 8B row_to_entity + 16B SoA) = 3.6 MB hashed.
+    b.set_bytes_per_iter(n.to_u64() * 36u64)
+    let last: u64 = 0u64
+    while b.step() {
+        last = std.u64.black_box(hash_100k_world(ents, t, clock))
+    }
+    last
+}
+
+pub fn bench_dirty_bits_100k_sparse_500(mut b: std.perf.Bencher) -> u64 {
+    let db = DirtyBits.with_capacity(100000u64)
+    for i in 0u64..500u64 {
+        db.set(i * 199u64)
+    }
+    let last: u64 = 0u64
+    while b.step() {
+        last = std.u64.black_box(scan_dirty_bits(db))
+    }
+    last
+}
+
+// ============================================================================
+// ChunkedTable (L1-cache 1024-row fused kernel) vs Flat 4-pass benchmark
+// ============================================================================
+
+@inline(never)
+priv fn bench_flat_4pass_step(mut cols: BenchRow.SoA, dt: f32, drag: f32) {
+    // Pass 1: gravity on vy
+    let v1 = cols.view_of_mut()
+    let n = v1.x.len()
+    if v1.y.len() < n || v1.vx.len() < n || v1.vy.len() < n { return }
+    let vg = std.simd.f32x8.splat(-9.81f32 * dt)
+    let i = 0u64
+    while i + 8u64 <= n {
+        let vy = std.simd.f32x8.load_slice(v1.vy, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(vy, vg), mut v1.vy, i)
+        i = i + 8u64
+    }
+    // Pass 2: drag on vx, vy
+    let vd = std.simd.f32x8.splat(drag)
+    i = 0u64
+    while i + 8u64 <= n {
+        let vx = std.simd.f32x8.load_slice(v1.vx, i)
+        let vy = std.simd.f32x8.load_slice(v1.vy, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(vx, vd), mut v1.vx, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(vy, vd), mut v1.vy, i)
+        i = i + 8u64
+    }
+    // Pass 3: integrate x, y
+    let vdt = std.simd.f32x8.splat(dt)
+    i = 0u64
+    while i + 8u64 <= n {
+        let px = std.simd.f32x8.load_slice(v1.x, i)
+        let py = std.simd.f32x8.load_slice(v1.y, i)
+        let vx = std.simd.f32x8.load_slice(v1.vx, i)
+        let vy = std.simd.f32x8.load_slice(v1.vy, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(vx, vdt, px), mut v1.x, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(vy, vdt, py), mut v1.y, i)
+        i = i + 8u64
+    }
+    // Pass 4: clamp bounds (inline vminps + vmaxps, zero calls)
+    let vlo = std.simd.f32x8.splat(0.0f32)
+    let vhi = std.simd.f32x8.splat(1024.0f32)
+    i = 0u64
+    while i + 8u64 <= n {
+        let px = std.simd.f32x8.load_slice(v1.x, i)
+        let py = std.simd.f32x8.load_slice(v1.y, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.min(std.simd.f32x8.max(px, vlo), vhi), mut v1.x, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.min(std.simd.f32x8.max(py, vlo), vhi), mut v1.y, i)
+        i = i + 8u64
+    }
+}
+
+@inline(never)
+priv fn bench_chunk_fused_step(mut ch: TableChunk<BenchRow.SoA>, dt: f32, drag: f32) {
+    let v = ch.cols.view_of_mut()
+    let n = v.x.len()
+    if v.y.len() < n || v.vx.len() < n || v.vy.len() < n { return }
+    let vdt = std.simd.f32x8.splat(dt)
+    let vg = std.simd.f32x8.splat(-9.81f32 * dt)
+    let vd = std.simd.f32x8.splat(drag)
+    let vlo = std.simd.f32x8.splat(0.0f32)
+    let vhi = std.simd.f32x8.splat(1024.0f32)
+    let i = 0u64
+    while i + 8u64 <= n {
+        let px = std.simd.f32x8.load_slice(v.x, i)
+        let py = std.simd.f32x8.load_slice(v.y, i)
+        let vx = std.simd.f32x8.mul(std.simd.f32x8.load_slice(v.vx, i), vd)
+        let vy = std.simd.f32x8.mul(std.simd.f32x8.add(std.simd.f32x8.load_slice(v.vy, i), vg), vd)
+        let nx = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.fma(vx, vdt, px), vlo), vhi)
+        let ny = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.fma(vy, vdt, py), vlo), vhi)
+        std.simd.f32x8.store_slice(vx, mut v.vx, i)
+        std.simd.f32x8.store_slice(vy, mut v.vy, i)
+        std.simd.f32x8.store_slice(nx, mut v.x, i)
+        std.simd.f32x8.store_slice(ny, mut v.y, i)
+        i = i + 8u64
+    }
+    while i < n {
+        let vx = v.vx[i] * drag
+        let vy = (v.vy[i] + (-9.81f32 * dt)) * drag
+        v.vx[i] = vx
+        v.vy[i] = vy
+        v.x[i] = std.num.clamp(std.f32.fma(vx, dt, v.x[i]), 0.0f32, 1024.0f32)
+        v.y[i] = std.num.clamp(std.f32.fma(vy, dt, v.y[i]), 0.0f32, 1024.0f32)
+        i = i + 1u64
+    }
+    ch.mark_all_dirty()
+}
+
+pub fn bench_flat_100k_4pass_1t(mut b: std.perf.Bencher) -> u64 {
+    let n = 100000u64
+    let cols = make_bench_cols(n)
+    let dt = 1.0f32 / 60.0f32
+    b.set_bytes_per_iter(n * 32u64)
+    while b.step() {
+        bench_flat_4pass_step(mut cols, dt, 0.995f32)
+    }
+    sample_bits(cols)
+}
+
+pub fn bench_chunked_100k_fused_1t(mut b: std.perf.Bencher) -> u64 {
+    let n: u32 = 100000u32
+    let ents = Entities.with_capacity(n)
+    let t: ChunkedTable<BenchRow.SoA> = ChunkedTable.with_capacity(0u32, n) { c =>
+        BenchRow.SoA.with_capacity(c)
+    }
+    for i in 0u32..n {
+        let fi = (i & 1023u32).to_f32()
+        let _ = try {
+            t.spawn_with(mut ents) { mut cols =>
+                cols.push(BenchRow { x: fi * 0.25f32, y: fi * -0.5f32, vx: 1.5f32, vy: -0.75f32 })
+            }?
+        } catch {
+            TableError.SpawnRejected { .. } => (Entity.invalid(), 0u32),
+            TableError.InvalidTable { .. } => (Entity.invalid(), 0u32),
+            TableError.RowOutOfBounds { .. } => (Entity.invalid(), 0u32),
+            TableError.RowCountMismatch { .. } => (Entity.invalid(), 0u32),
+        }
+    }
+    let dt = 1.0f32 / 60.0f32
+    b.set_bytes_per_iter(n.to_u64() * 32u64)
+    while b.step() {
+        let chs = t.chunks_mut()
+        let cn = chs.len()
+        for ci in 0u64..cn {
+            bench_chunk_fused_step(mut chs[ci], dt, 0.995f32)
+        }
+    }
+    let _ = std.u64.black_box(std.f32.to_bits(t.chunks_view()[0u64].cols.view_of().x[0u64]).to_u64())
+    t.len()
+}

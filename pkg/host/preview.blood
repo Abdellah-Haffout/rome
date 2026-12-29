@@ -1,0 +1,40 @@
+namespace rome.host.preview
+
+/// Minimal interactive Step 4.1 window runner (`Vulkan + GLFW`).
+/// Stays open rendering live cleared Vulkan frames until the user closes the window or presses ESC.
+pub fn main() -> u8 {
+    let ok: bool = provide { rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            try {
+                let config = rome.host.WindowConfig {
+                    width: 1280u32,
+                    height: 720u32,
+                    title: "Rome v0.1 — Vulkan (RX 9060 XT) [ESC to close]",
+                    present_mode: .Fifo,
+                }
+                let surf = rome.host.Gfx.open(config)?
+                let frame: u64 = 0u64
+                loop {
+                    let ps = rome.host.Gfx.poll(surf)
+                    if !ps.open {
+                        break
+                    }
+                    // Gentle breathing midnight-slate clear color to confirm live Vulkan present loop.
+                    let phase: f32 = ((frame % 240u64).to_f32() / 240.0f32) * 6.2831853f32
+                    let pulse: f32 = 0.5f32 + 0.5f32 * std.f32.sin(phase)
+                    let r: f32 = 0.05f32 + pulse * 0.04f32
+                    let g: f32 = 0.08f32 + pulse * 0.06f32
+                    let b: f32 = 0.14f32 + pulse * 0.10f32
+                    let _rc = rome.host.Gfx.clear_present(surf, rome.host.ClearColor.rgba(r, g, b, 1.0f32))?
+                    frame = frame.wrapping_add(1u64)
+                }
+                rome.host.Gfx.close(surf)
+                true
+            } catch {
+                rome.host.Error.InitFailed {} => false,
+                rome.host.Error.PresentFailed { .. } => false,
+            }
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}

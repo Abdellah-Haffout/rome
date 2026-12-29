@@ -1,0 +1,82 @@
+namespace rome.core
+
+/// Error returned when a per-frame scratch allocation exceeds `FrameArena`'s pre-allocated budget.
+@derive(Copy, Eq, Show)
+pub enum FrameArenaError {
+    OutOfMemory { needed: u64, cap: u64 },
+}
+
+/// Pre-allocated per-tick scratch byte arena reset in O(1) at the end of every tick (`0 allocs`).
+/// Tracks `high_water` bytes for hardware budget reporting.
+pub struct FrameArena {
+    priv bytes: Vec<u8>,
+    priv cursor: u64,
+    priv cap: u64,
+    priv high_water: u64,
+}
+
+pub fn FrameArena.with_capacity(byte_cap: u64) -> FrameArena {
+    FrameArena {
+        bytes: Vec.filled<u8>(byte_cap, 0u8),
+        cursor: 0u64,
+        cap: byte_cap,
+        high_water: 0u64,
+    }
+}
+
+pub fn FrameArena.used(a: FrameArena) -> u64 {
+    a.cursor
+}
+
+pub fn FrameArena.cap(a: FrameArena) -> u64 {
+    a.cap
+}
+
+pub fn FrameArena.remaining(a: FrameArena) -> u64 {
+    if a.cap >= a.cursor {
+        a.cap - a.cursor
+    } else {
+        0u64
+    }
+}
+
+pub fn FrameArena.high_water(a: FrameArena) -> u64 {
+    a.high_water
+}
+
+@inline
+priv fn align_up(offset: u64, align: u64) -> u64 {
+    if align <= 1u64 {
+        return offset
+    }
+    let rem: u64 = offset % align
+    if rem == 0u64 {
+        offset
+    } else {
+        offset + (align - rem)
+    }
+}
+
+/// Reserves `size` aligned scratch bytes from the arena with zero heap allocations.
+pub fn FrameArena.alloc_bytes(
+    mut a: FrameArena,
+    size: u64,
+    align: u64,
+) -> [u8] fails { FrameArenaError } {
+    let start: u64 = align_up(a.cursor, align)
+    if size > a.cap || start > a.cap - size {
+        fail FrameArenaError.OutOfMemory { needed: start + size, cap: a.cap }
+    }
+    let end: u64 = start + size
+    a.cursor = end
+    if end > a.high_water {
+        a.high_water = end
+    }
+    a.bytes.slice_mut(start, end)
+}
+
+/// Resets cursor to 0 at end of tick in O(1) while keeping capacity and `high_water` stats.
+@inline
+pub fn FrameArena.reset(mut a: FrameArena) {
+    a.cursor = 0u64
+}

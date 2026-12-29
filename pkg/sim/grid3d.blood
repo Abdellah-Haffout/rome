@@ -1,0 +1,624 @@
+namespace rome.sim.grid3d
+
+/// Game-defined 3D spatial grid bounds and cell dimensions (no hardcoded world size in `rome.sim`).
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub origin_z: f32,
+    pub cell_size: f32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub max_entity_radius: f32,
+}
+
+/// Compact 20-byte cached CSR entry storing `(x, y, z)` alongside `loc` for zero-indirection
+/// 3D radius queries.
+@derive(Copy, Eq, Show)
+pub struct Entry3D {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub loc: rome.core.Location,
+}
+
+/// Focused role-split spatial view contract implemented by 3D game worlds for ray picking.
+pub trait Spatial3DView {
+    fn bounds_3d(w: Self, loc: rome.core.Location) -> rome.sim.Bounds3D;
+}
+
+/// Pre-allocated Flat CSR 3D Spatial Grid (`0 allocs` inside `tick`, deterministic order without cell sorting).
+pub struct Grid3D {
+    pub config: Config,
+    priv inv_cell_size: f32,
+    priv num_cells: u64,
+    priv xy_stride: u64,
+    priv entry_cap: u64,
+    priv entry_count: u64,
+    priv count_cursor: u64,
+    priv scatter_cursor: u64,
+    priv cell_offsets: Vec<u32>,
+    priv write_cursors: Vec<u32>,
+    priv entries: Vec<Entry3D>,
+    priv scratch_cells: Vec<u32>,
+}
+
+pub fn Grid3D.with_capacity(config: Config, entry_cap: u32) -> Grid3D {
+    let w: u64 = if config.width == 0u32 { 1u64 } else { config.width.to_u64() }
+    let h: u64 = if config.height == 0u32 { 1u64 } else { config.height.to_u64() }
+    let d: u64 = if config.depth == 0u32 { 1u64 } else { config.depth.to_u64() }
+    let cs: f32 = if config.cell_size <= 0.000001f32 { 1.0f32 } else { config.cell_size }
+    let xy: u64 = w.wrapping_mul(h)
+    let num_cells: u64 = xy.wrapping_mul(d)
+    let cap_u64: u64 = entry_cap.to_u64()
+    let empty_entry = Entry3D {
+        x: 0.0f32,
+        y: 0.0f32,
+        z: 0.0f32,
+        loc: rome.core.Location.new(0u32, 0u32),
+    }
+    Grid3D {
+        config: Config {
+            origin_x: config.origin_x,
+            origin_y: config.origin_y,
+            origin_z: config.origin_z,
+            cell_size: cs,
+            width: w.to_u32(),
+            height: h.to_u32(),
+            depth: d.to_u32(),
+            max_entity_radius: if config.max_entity_radius < 0.0f32 { 0.0f32 } else { config.max_entity_radius },
+        },
+        inv_cell_size: 1.0f32 / cs,
+        num_cells,
+        xy_stride: xy,
+        entry_cap: cap_u64,
+        entry_count: 0u64,
+        count_cursor: 0u64,
+        scatter_cursor: 0u64,
+        cell_offsets: Vec.filled<u32>(num_cells + 1u64, 0u32),
+        write_cursors: Vec.filled<u32>(num_cells, 0u32),
+        entries: Vec.filled<Entry3D>(cap_u64, empty_entry),
+        scratch_cells: Vec.filled<u32>(cap_u64, 0u32),
+    }
+}
+
+pub fn Grid3D.num_cells(g: Grid3D) -> u64 {
+    g.num_cells
+}
+
+pub fn Grid3D.entry_count(g: Grid3D) -> u64 {
+    g.entry_count
+}
+
+@inline
+priv fn clamp_coord_3d(v: f32, origin: f32, inv_cs: f32, limit: u64) -> u64 {
+    let rel: f32 = (v - origin) * inv_cs
+    if rel <= 0.0f32 {
+        0u64
+    } else {
+        let c: u64 = rel.to_u32_sat().to_u64()
+        if c >= limit {
+            limit.wrapping_sub(1u64)
+        } else {
+            c
+        }
+    }
+}
+
+pub fn Grid3D.begin_build(mut g: Grid3D) {
+    let n: u64 = g.cell_offsets.len()
+    let offs: [u32] = g.cell_offsets.slice_mut(0u64, n)
+    for i in 0u64..n {
+        offs[i] = 0u32
+    }
+    g.entry_count = 0u64
+    g.count_cursor = 0u64
+    g.scatter_cursor = 0u64
+}
+
+pub fn Grid3D.count_points(mut g: Grid3D, xs: [f32], ys: [f32], zs: [f32]) {
+    let n_in: u64 = xs.len()
+    if ys.len() < n_in || zs.len() < n_in || n_in == 0u64 {
+        return
+    }
+    let avail: u64 = if g.entry_cap > g.count_cursor {
+        g.entry_cap - g.count_cursor
+    } else {
+        0u64
+    }
+    let count: u64 = if n_in < avail { n_in } else { avail }
+    if count == 0u64 {
+        return
+    }
+
+    let ox: f32 = g.config.origin_x
+    let oy: f32 = g.config.origin_y
+    let oz: f32 = g.config.origin_z
+    let inv_cs: f32 = g.inv_cell_size
+    let w: u64 = g.config.width.to_u64()
+    let h: u64 = g.config.height.to_u64()
+    let d: u64 = g.config.depth.to_u64()
+    let xy: u64 = g.xy_stride
+    let num_cells: u64 = g.num_cells
+    let base: u64 = g.count_cursor
+    let sc_end: u64 = base.wrapping_add(count)
+
+    let offs_len: u64 = g.cell_offsets.len()
+    let sc_len: u64 = g.scratch_cells.len()
+    if offs_len < num_cells.wrapping_add(1u64) || sc_end > sc_len || sc_end < base {
+        return
+    }
+
+    let offs: [u32] = g.cell_offsets.slice_mut(0u64, offs_len)
+    let sc: [u32] = g.scratch_cells.slice_mut(base, sc_end)
+    let x_view: [f32] = xs[0u64..count]
+    let y_view: [f32] = ys[0u64..count]
+    let z_view: [f32] = zs[0u64..count]
+
+    for i in 0u64..count {
+        let cx: u64 = clamp_coord_3d(x_view[i], ox, inv_cs, w)
+        let cy: u64 = clamp_coord_3d(y_view[i], oy, inv_cs, h)
+        let cz: u64 = clamp_coord_3d(z_view[i], oz, inv_cs, d)
+        let cell: u64 = cz.wrapping_mul(xy).wrapping_add(cy.wrapping_mul(w)).wrapping_add(cx)
+        if cell < num_cells {
+            sc[i] = cell.to_u32()
+            let next_idx: u64 = cell.wrapping_add(1u64)
+            if next_idx < offs_len {
+                offs[next_idx] = offs[next_idx].wrapping_add(1u32)
+            }
+        }
+    }
+    g.count_cursor = sc_end
+}
+
+pub fn Grid3D.finish_counts(mut g: Grid3D) {
+    let num_cells: u64 = g.num_cells
+    let offs_len: u64 = g.cell_offsets.len()
+    let cur_len: u64 = g.write_cursors.len()
+    if offs_len < num_cells.wrapping_add(1u64) || cur_len < num_cells {
+        return
+    }
+    let offs: [u32] = g.cell_offsets.slice_mut(0u64, offs_len)
+    let curs: [u32] = g.write_cursors.slice_mut(0u64, cur_len)
+    let running: u32 = 0u32
+    offs[0u64] = 0u32
+    for c in 0u64..num_cells {
+        curs[c] = running
+        let next_idx: u64 = c.wrapping_add(1u64)
+        if next_idx < offs_len {
+            running = running.wrapping_add(offs[next_idx])
+            offs[next_idx] = running
+        }
+    }
+    g.entry_count = g.count_cursor
+    g.scatter_cursor = 0u64
+}
+
+pub fn Grid3D.scatter_points(
+    mut g: Grid3D,
+    table_id: u32,
+    base_row: u32,
+    xs: [f32],
+    ys: [f32],
+    zs: [f32],
+) {
+    let n_in: u64 = xs.len()
+    if ys.len() < n_in || zs.len() < n_in || n_in == 0u64 {
+        return
+    }
+    let avail: u64 = if g.entry_count > g.scatter_cursor {
+        g.entry_count - g.scatter_cursor
+    } else {
+        0u64
+    }
+    let count: u64 = if n_in < avail { n_in } else { avail }
+    if count == 0u64 {
+        return
+    }
+
+    let base: u64 = g.scatter_cursor
+    let sc_end: u64 = base.wrapping_add(count)
+    let sc_all: [u32] = g.scratch_cells.view_of()
+    if sc_end > sc_all.len() || sc_end < base {
+        return
+    }
+    let sc: [u32] = sc_all[base..sc_end]
+    let x_view: [f32] = xs[0u64..count]
+    let y_view: [f32] = ys[0u64..count]
+    let z_view: [f32] = zs[0u64..count]
+
+    let cur_len: u64 = g.write_cursors.len()
+    let curs: [u32] = g.write_cursors.slice_mut(0u64, cur_len)
+    let ent_len: u64 = g.entries.len()
+    let ents: [Entry3D] = g.entries.slice_mut(0u64, ent_len)
+
+    for i in 0u64..count {
+        let cell: u64 = sc[i].to_u64()
+        if cell < cur_len {
+            let pos: u64 = curs[cell].to_u64()
+            if pos < ent_len {
+                ents[pos] = Entry3D {
+                    x: x_view[i],
+                    y: y_view[i],
+                    z: z_view[i],
+                    loc: rome.core.Location.new(table_id, base_row.wrapping_add(i.to_u32())),
+                }
+                curs[cell] = curs[cell].wrapping_add(1u32)
+            }
+        }
+    }
+    g.scatter_cursor = sc_end
+}
+
+@inline
+pub fn Grid3D.cell_entries(g: Grid3D, cell_idx: u64) -> [Entry3D] {
+    if cell_idx >= g.num_cells {
+        return g.entries.view_of()[0u64..0u64]
+    }
+    let start: u64 = g.cell_offsets[cell_idx].to_u64()
+    let end: u64 = g.cell_offsets[cell_idx.wrapping_add(1u64)].to_u64()
+    g.entries.view_of()[start..end]
+}
+
+pub fn Grid3D.for_each_in_aabb(
+    g: Grid3D,
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+    f: |rome.core.Location| -> (),
+) {
+    if g.entry_count == 0u64 {
+        return
+    }
+    let w: u64 = g.config.width.to_u64()
+    let h: u64 = g.config.height.to_u64()
+    let d: u64 = g.config.depth.to_u64()
+    let xy: u64 = g.xy_stride
+    let ox: f32 = g.config.origin_x
+    let oy: f32 = g.config.origin_y
+    let oz: f32 = g.config.origin_z
+    let inv_cs: f32 = g.inv_cell_size
+
+    let x0: u64 = clamp_coord_3d(min_x, ox, inv_cs, w)
+    let x1: u64 = clamp_coord_3d(max_x, ox, inv_cs, w)
+    let y0: u64 = clamp_coord_3d(min_y, oy, inv_cs, h)
+    let y1: u64 = clamp_coord_3d(max_y, oy, inv_cs, h)
+    let z0: u64 = clamp_coord_3d(min_z, oz, inv_cs, d)
+    let z1: u64 = clamp_coord_3d(max_z, oz, inv_cs, d)
+
+    let offs: [u32] = g.cell_offsets.view_of()
+    let ents: [Entry3D] = g.entries.view_of()
+    let offs_len: u64 = offs.len()
+    let ent_len: u64 = ents.len()
+
+    let x_end: u64 = x1.wrapping_add(1u64)
+    let y_end: u64 = y1.wrapping_add(1u64)
+    let z_end: u64 = z1.wrapping_add(1u64)
+    for cz in z0..z_end {
+        let z_base: u64 = cz.wrapping_mul(xy)
+        for cy in y0..y_end {
+            let y_base: u64 = z_base.wrapping_add(cy.wrapping_mul(w))
+            for cx in x0..x_end {
+                let cell: u64 = y_base.wrapping_add(cx)
+                let next_idx: u64 = cell.wrapping_add(1u64)
+                if next_idx < offs_len && cell < next_idx {
+                    let start: u64 = offs[cell].to_u64()
+                    let end: u64 = offs[next_idx].to_u64()
+                    let clamped_end: u64 = if end <= ent_len { end } else { ent_len }
+                    if start < clamped_end {
+                        let slice: [Entry3D] = ents[start..clamped_end]
+                        for k in 0u64..slice.len() {
+                            f(slice[k].loc)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn Grid3D.for_each_in_radius(
+    g: Grid3D,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius: f32,
+    f: |rome.core.Location| -> (),
+) {
+    if g.entry_count == 0u64 || radius < 0.0f32 {
+        return
+    }
+    let w: u64 = g.config.width.to_u64()
+    let h: u64 = g.config.height.to_u64()
+    let d: u64 = g.config.depth.to_u64()
+    let xy: u64 = g.xy_stride
+    let ox: f32 = g.config.origin_x
+    let oy: f32 = g.config.origin_y
+    let oz: f32 = g.config.origin_z
+    let inv_cs: f32 = g.inv_cell_size
+
+    let x0: u64 = clamp_coord_3d(cx - radius, ox, inv_cs, w)
+    let x1: u64 = clamp_coord_3d(cx + radius, ox, inv_cs, w)
+    let y0: u64 = clamp_coord_3d(cy - radius, oy, inv_cs, h)
+    let y1: u64 = clamp_coord_3d(cy + radius, oy, inv_cs, h)
+    let z0: u64 = clamp_coord_3d(cz - radius, oz, inv_cs, d)
+    let z1: u64 = clamp_coord_3d(cz + radius, oz, inv_cs, d)
+    let r2: f32 = radius * radius
+
+    let offs: [u32] = g.cell_offsets.view_of()
+    let ents: [Entry3D] = g.entries.view_of()
+    let offs_len: u64 = offs.len()
+    let ent_len: u64 = ents.len()
+
+    let x_end: u64 = x1.wrapping_add(1u64)
+    let y_end: u64 = y1.wrapping_add(1u64)
+    let z_end: u64 = z1.wrapping_add(1u64)
+    for cell_z in z0..z_end {
+        let z_base: u64 = cell_z.wrapping_mul(xy)
+        for cell_y in y0..y_end {
+            let y_base: u64 = z_base.wrapping_add(cell_y.wrapping_mul(w))
+            for cell_x in x0..x_end {
+                let cell: u64 = y_base.wrapping_add(cell_x)
+                let next_idx: u64 = cell.wrapping_add(1u64)
+                if next_idx < offs_len && cell < next_idx {
+                    let start: u64 = offs[cell].to_u64()
+                    let end: u64 = offs[next_idx].to_u64()
+                    let clamped_end: u64 = if end <= ent_len { end } else { ent_len }
+                    if start < clamped_end {
+                        let slice: [Entry3D] = ents[start..clamped_end]
+                        for k in 0u64..slice.len() {
+                            let e: Entry3D = slice[k]
+                            let dx: f32 = e.x - cx
+                            let dy: f32 = e.y - cy
+                            let dz: f32 = e.z - cz
+                            if dx * dx + dy * dy + dz * dz <= r2 {
+                                f(e.loc)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@inline
+pub fn Grid3D.count_in_radius(
+    g: Grid3D,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius: f32,
+) -> u64 {
+    if g.entry_count == 0u64 || radius < 0.0f32 {
+        return 0u64
+    }
+    let w: u64 = g.config.width.to_u64()
+    let h: u64 = g.config.height.to_u64()
+    let d: u64 = g.config.depth.to_u64()
+    let xy: u64 = g.xy_stride
+    let ox: f32 = g.config.origin_x
+    let oy: f32 = g.config.origin_y
+    let oz: f32 = g.config.origin_z
+    let inv_cs: f32 = g.inv_cell_size
+
+    let x0: u64 = clamp_coord_3d(cx - radius, ox, inv_cs, w)
+    let x1: u64 = clamp_coord_3d(cx + radius, ox, inv_cs, w)
+    let y0: u64 = clamp_coord_3d(cy - radius, oy, inv_cs, h)
+    let y1: u64 = clamp_coord_3d(cy + radius, oy, inv_cs, h)
+    let z0: u64 = clamp_coord_3d(cz - radius, oz, inv_cs, d)
+    let z1: u64 = clamp_coord_3d(cz + radius, oz, inv_cs, d)
+    let r2: f32 = radius * radius
+
+    let offs: [u32] = g.cell_offsets.view_of()
+    let ents: [Entry3D] = g.entries.view_of()
+    let offs_len: u64 = offs.len()
+    let ent_len: u64 = ents.len()
+    let hits: u64 = 0u64
+
+    let x_end: u64 = x1.wrapping_add(1u64)
+    let y_end: u64 = y1.wrapping_add(1u64)
+    let z_end: u64 = z1.wrapping_add(1u64)
+    for cell_z in z0..z_end {
+        let z_base: u64 = cell_z.wrapping_mul(xy)
+        for cell_y in y0..y_end {
+            let y_base: u64 = z_base.wrapping_add(cell_y.wrapping_mul(w))
+            for cell_x in x0..x_end {
+                let cell: u64 = y_base.wrapping_add(cell_x)
+                let next_idx: u64 = cell.wrapping_add(1u64)
+                if next_idx < offs_len && cell < next_idx {
+                    let start: u64 = offs[cell].to_u64()
+                    let end: u64 = offs[next_idx].to_u64()
+                    let clamped_end: u64 = if end <= ent_len { end } else { ent_len }
+                    if start < clamped_end {
+                        let slice: [Entry3D] = ents[start..clamped_end]
+                        for k in 0u64..slice.len() {
+                            let e: Entry3D = slice[k]
+                            let dx: f32 = e.x - cx
+                            let dy: f32 = e.y - cy
+                            let dz: f32 = e.z - cz
+                            if dx * dx + dy * dy + dz * dz <= r2 {
+                                hits = hits.wrapping_add(1u64)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hits
+}
+
+priv fn test_cell_pick_3d<W: Spatial3DView>(
+    g: Grid3D,
+    w: W,
+    ray: rome.sim.Ray3D,
+    cell: u64,
+    best_in: Option<rome.sim.PickHit3D>,
+    best_t_in: f32,
+) -> (Option<rome.sim.PickHit3D>, f32) {
+    let best: Option<rome.sim.PickHit3D> = best_in
+    let best_t: f32 = best_t_in
+    let entries: [Entry3D] = g.cell_entries(cell)
+    let n: u64 = entries.len()
+    for k in 0u64..n {
+        let loc: rome.core.Location = entries[k].loc
+        let bounds: rome.sim.Bounds3D = Spatial3DView.bounds_3d(w, loc)
+        if rome.sim.intersect_ray_bounds_3d(ray, bounds, loc, best_t) is .Some(hit) {
+            if hit.dist < best_t {
+                best_t = hit.dist
+                best = .Some(hit)
+            }
+        }
+    }
+    (best, best_t)
+}
+
+/// 3D DDA ray-march pick (`O(local)` cells along the ray, zero allocations).
+pub fn Grid3D.pick_at<W: Spatial3DView>(
+    g: Grid3D,
+    w: W,
+    ray: rome.sim.Ray3D,
+) -> Option<rome.sim.PickHit3D> {
+    if g.entry_count == 0u64 || ray.max_dist <= 0.0f32 {
+        return .None
+    }
+    let cs: f32 = g.config.cell_size
+    let gw: i64 = g.config.width.to_u64().to_i64()
+    let gh: i64 = g.config.height.to_u64().to_i64()
+    let gd: i64 = g.config.depth.to_u64().to_i64()
+    let ox: f32 = g.config.origin_x
+    let oy: f32 = g.config.origin_y
+    let oz: f32 = g.config.origin_z
+    let pad: f32 = g.config.max_entity_radius
+
+    let min_x: f32 = ox - pad
+    let min_y: f32 = oy - pad
+    let min_z: f32 = oz - pad
+    let max_x: f32 = ox + g.config.width.to_f32() * cs + pad
+    let max_y: f32 = oy + g.config.height.to_f32() * cs + pad
+    let max_z: f32 = oz + g.config.depth.to_f32() * cs + pad
+
+    let t_enter: f32 = 0.0f32
+    let t_exit: f32 = ray.max_dist
+
+    if std.f32.abs(ray.dx) < 0.000001f32 {
+        if ray.ox < min_x || ray.ox > max_x { return .None }
+    } else {
+        let inv: f32 = 1.0f32 / ray.dx
+        let t1: f32 = (min_x - ray.ox) * inv
+        let t2: f32 = (max_x - ray.ox) * inv
+        let lo: f32 = std.f32.min(t1, t2)
+        let hi: f32 = std.f32.max(t1, t2)
+        if lo > t_enter { t_enter = lo }
+        if hi < t_exit { t_exit = hi }
+        if t_enter > t_exit { return .None }
+    }
+    if std.f32.abs(ray.dy) < 0.000001f32 {
+        if ray.oy < min_y || ray.oy > max_y { return .None }
+    } else {
+        let inv: f32 = 1.0f32 / ray.dy
+        let t1: f32 = (min_y - ray.oy) * inv
+        let t2: f32 = (max_y - ray.oy) * inv
+        let lo: f32 = std.f32.min(t1, t2)
+        let hi: f32 = std.f32.max(t1, t2)
+        if lo > t_enter { t_enter = lo }
+        if hi < t_exit { t_exit = hi }
+        if t_enter > t_exit { return .None }
+    }
+    if std.f32.abs(ray.dz) < 0.000001f32 {
+        if ray.oz < min_z || ray.oz > max_z { return .None }
+    } else {
+        let inv: f32 = 1.0f32 / ray.dz
+        let t1: f32 = (min_z - ray.oz) * inv
+        let t2: f32 = (max_z - ray.oz) * inv
+        let lo: f32 = std.f32.min(t1, t2)
+        let hi: f32 = std.f32.max(t1, t2)
+        if lo > t_enter { t_enter = lo }
+        if hi < t_exit { t_exit = hi }
+        if t_enter > t_exit { return .None }
+    }
+
+    let start_x: f32 = std.f32.fma(ray.dx, t_enter, ray.ox)
+    let start_y: f32 = std.f32.fma(ray.dy, t_enter, ray.oy)
+    let start_z: f32 = std.f32.fma(ray.dz, t_enter, ray.oz)
+    let cx: i64 = clamp_coord_3d(start_x, ox, g.inv_cell_size, g.config.width.to_u64()).to_i64()
+    let cy: i64 = clamp_coord_3d(start_y, oy, g.inv_cell_size, g.config.height.to_u64()).to_i64()
+    let cz: i64 = clamp_coord_3d(start_z, oz, g.inv_cell_size, g.config.depth.to_u64()).to_i64()
+
+    let step_x: i64 = if ray.dx > 0.000001f32 { 1i64 } else if ray.dx < -0.000001f32 { -1i64 } else { 0i64 }
+    let step_y: i64 = if ray.dy > 0.000001f32 { 1i64 } else if ray.dy < -0.000001f32 { -1i64 } else { 0i64 }
+    let step_z: i64 = if ray.dz > 0.000001f32 { 1i64 } else if ray.dz < -0.000001f32 { -1i64 } else { 0i64 }
+
+    let t_delta_x: f32 = if step_x != 0i64 { cs / std.f32.abs(ray.dx) } else { std.f32.INFINITY }
+    let t_delta_y: f32 = if step_y != 0i64 { cs / std.f32.abs(ray.dy) } else { std.f32.INFINITY }
+    let t_delta_z: f32 = if step_z != 0i64 { cs / std.f32.abs(ray.dz) } else { std.f32.INFINITY }
+
+    let next_bx: f32 = ox + (if step_x > 0i64 { (cx + 1i64).to_f32() } else { cx.to_f32() }) * cs
+    let next_by: f32 = oy + (if step_y > 0i64 { (cy + 1i64).to_f32() } else { cy.to_f32() }) * cs
+    let next_bz: f32 = oz + (if step_z > 0i64 { (cz + 1i64).to_f32() } else { cz.to_f32() }) * cs
+
+    let t_max_x: f32 = if step_x != 0i64 { (next_bx - ray.ox) / ray.dx } else { std.f32.INFINITY }
+    let t_max_y: f32 = if step_y != 0i64 { (next_by - ray.oy) / ray.dy } else { std.f32.INFINITY }
+    let t_max_z: f32 = if step_z != 0i64 { (next_bz - ray.oz) / ray.dz } else { std.f32.INFINITY }
+
+    let best: Option<rome.sim.PickHit3D> = .None
+    let best_t: f32 = ray.max_dist
+    let check_ring: bool = pad > 0.0f32
+    let w_u64: u64 = g.config.width.to_u64()
+    let xy: u64 = g.xy_stride
+    let max_steps: i64 = gw + gh + gd + 6i64
+    let step_i: i64 = 0i64
+
+    while step_i < max_steps && cx >= 0i64 && cx < gw && cy >= 0i64 && cy < gh && cz >= 0i64 && cz < gd {
+        if check_ring {
+            let z_lo: i64 = if cz > 0i64 { cz - 1i64 } else { 0i64 }
+            let z_hi: i64 = if cz + 1i64 < gd { cz + 1i64 } else { gd - 1i64 }
+            let y_lo: i64 = if cy > 0i64 { cy - 1i64 } else { 0i64 }
+            let y_hi: i64 = if cy + 1i64 < gh { cy + 1i64 } else { gh - 1i64 }
+            let x_lo: i64 = if cx > 0i64 { cx - 1i64 } else { 0i64 }
+            let x_hi: i64 = if cx + 1i64 < gw { cx + 1i64 } else { gw - 1i64 }
+            for nz in z_lo..=z_hi {
+                let z_off: u64 = nz.to_u64().wrapping_mul(xy)
+                for ny in y_lo..=y_hi {
+                    let y_off: u64 = z_off.wrapping_add(ny.to_u64().wrapping_mul(w_u64))
+                    for nx in x_lo..=x_hi {
+                        let (b2, bt2) = test_cell_pick_3d(g, w, ray, y_off.wrapping_add(nx.to_u64()), best, best_t)
+                        best = b2
+                        best_t = bt2
+                    }
+                }
+            }
+        } else {
+            let cell: u64 = cz.to_u64().wrapping_mul(xy).wrapping_add(cy.to_u64().wrapping_mul(w_u64)).wrapping_add(cx.to_u64())
+            let (b2, bt2) = test_cell_pick_3d(g, w, ray, cell, best, best_t)
+            best = b2
+            best_t = bt2
+        }
+
+        let t_next: f32 = std.f32.min(t_max_x, std.f32.min(t_max_y, t_max_z))
+        if best.is_some() && best_t + pad <= t_next {
+            break
+        }
+        if t_next > t_exit {
+            break
+        }
+
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            cx = cx + step_x
+            t_max_x = t_max_x + t_delta_x
+        } else if t_max_y <= t_max_z {
+            cy = cy + step_y
+            t_max_y = t_max_y + t_delta_y
+        } else {
+            cz = cz + step_z
+            t_max_z = t_max_z + t_delta_z
+        }
+        step_i = step_i + 1i64
+    }
+    best
+}

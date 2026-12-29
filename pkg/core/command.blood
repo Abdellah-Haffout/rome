@@ -1,0 +1,200 @@
+namespace rome.core
+
+/// Schema-free deferred core commands applied deterministically at the end of a tick.
+/// Game-specific typed `Spawn` commands live in each game's own typed queue (zero byte packing).
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Despawn { entity: Entity },
+    SetClock { mode: ClockMode },
+    ResizeEntityCap { new_cap: u32 },
+}
+
+/// One deferred command stamped with deterministic ordering keys `(system_order, issue_order)`.
+@derive(Copy, Eq, Show)
+pub struct QueuedCommand {
+    pub system_order: u32,
+    pub issue_order: u32,
+    pub cmd: Command,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandQueueError {
+    QueueFull { cap: u64 },
+}
+
+@inline
+priv fn cmd_precedes(a: QueuedCommand, b: QueuedCommand) -> bool {
+    if a.system_order != b.system_order {
+        a.system_order < b.system_order
+    } else {
+        a.issue_order < b.issue_order
+    }
+}
+
+/// Zero-allocation in-place binary heapsort by `(system_order, issue_order)`.
+/// Guarantees O(n log n) worst-case time and 0 heap allocations inside `tick`.
+priv fn sift_down(mut xs: [QueuedCommand], start: u64, end: u64) {
+    let root: u64 = start
+    while true {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end {
+            break
+        }
+        let swap_idx: u64 = root
+        if cmd_precedes(xs[swap_idx], xs[left]) {
+            swap_idx = left
+        }
+        let right: u64 = left + 1u64
+        if right < end && cmd_precedes(xs[swap_idx], xs[right]) {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp: QueuedCommand = xs[root]
+        xs[root] = xs[swap_idx]
+        xs[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn heapsort_commands(mut xs: [QueuedCommand]) {
+    let n: u64 = xs.len()
+    if n <= 1u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start = start - 1u64
+        sift_down(mut xs, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end = end - 1u64
+        let tmp: QueuedCommand = xs[0u64]
+        xs[0u64] = xs[end]
+        xs[end] = tmp
+        sift_down(mut xs, 0u64, end)
+    }
+}
+
+/// Pre-allocated deferred core command queue applied at tick end in `(system_order, issue_order)`.
+pub struct CommandQueue {
+    priv items: Vec<QueuedCommand>,
+    priv cap: u64,
+    priv next_issue: u32,
+    priv is_sorted: bool,
+}
+
+pub fn CommandQueue.with_capacity(cap: u64) -> CommandQueue {
+    CommandQueue {
+        items: Vec.with_capacity<QueuedCommand>(cap),
+        cap,
+        next_issue: 0u32,
+        is_sorted: true,
+    }
+}
+
+pub fn CommandQueue.len(q: CommandQueue) -> u64 {
+    q.items.len()
+}
+
+pub fn CommandQueue.is_empty(q: CommandQueue) -> bool {
+    q.items.len() == 0u64
+}
+
+pub fn CommandQueue.cap(q: CommandQueue) -> u64 {
+    q.cap
+}
+
+pub fn CommandQueue.items_view(q: CommandQueue) -> [QueuedCommand] {
+    q.items.view_of()
+}
+
+pub fn CommandQueue.push(
+    mut q: CommandQueue,
+    system_order: u32,
+    cmd: Command,
+) fails { CommandQueueError } {
+    let len: u64 = q.items.len()
+    if len >= q.cap {
+        fail CommandQueueError.QueueFull { cap: q.cap }
+    }
+    let item: QueuedCommand = QueuedCommand {
+        system_order,
+        issue_order: q.next_issue,
+        cmd,
+    }
+    if len > 0u64 && cmd_precedes(item, q.items[len - 1u64]) {
+        q.is_sorted = false
+    }
+    q.items.push(item)
+    q.next_issue = q.next_issue.wrapping_add(1u32)
+}
+
+pub fn CommandQueue.push_despawn(
+    mut q: CommandQueue,
+    system_order: u32,
+    entity: Entity,
+) fails { CommandQueueError } {
+    q.push(system_order, Command.Despawn { entity })?
+}
+
+pub fn CommandQueue.push_set_clock(
+    mut q: CommandQueue,
+    system_order: u32,
+    mode: ClockMode,
+) fails { CommandQueueError } {
+    q.push(system_order, Command.SetClock { mode })?
+}
+
+pub fn CommandQueue.push_resize_entity_cap(
+    mut q: CommandQueue,
+    system_order: u32,
+    new_cap: u32,
+) fails { CommandQueueError } {
+    q.push(system_order, Command.ResizeEntityCap { new_cap })?
+}
+
+/// Ensures deterministic `(system_order, issue_order)` order with zero heap allocations.
+pub fn CommandQueue.sort_deterministic(mut q: CommandQueue) {
+    if !q.is_sorted {
+        let n: u64 = q.items.len()
+        let sl: [QueuedCommand] = q.items.slice_mut(0u64, n)
+        heapsort_commands(mut sl)
+        q.is_sorted = true
+    }
+}
+
+/// Applies all `SetClock` and `ResizeEntityCap` commands in deterministic order.
+pub fn CommandQueue.apply_meta(mut q: CommandQueue, mut clock: SimClock, mut entities: Entities) {
+    q.sort_deterministic()
+    let items: [QueuedCommand] = q.items.view_of()
+    let n: u64 = items.len()
+    for i in 0u64..n {
+        match items[i].cmd {
+            Command.SetClock { mode } => clock.set_mode(mode),
+            Command.ResizeEntityCap { new_cap } => entities.resize_cap(new_cap),
+            Command.Despawn { .. } => {}
+        }
+    }
+}
+
+/// Visits every `Despawn` command in deterministic `(system_order, issue_order)` order.
+pub fn CommandQueue.for_each_despawn(mut q: CommandQueue, f: |Entity| -> ()) {
+    q.sort_deterministic()
+    let items: [QueuedCommand] = q.items.view_of()
+    let n: u64 = items.len()
+    for i in 0u64..n {
+        if items[i].cmd is Command.Despawn { entity } {
+            f(entity)
+        }
+    }
+}
+
+/// Resets the queue at end of tick while retaining full pre-allocated capacity (`0 allocs`).
+pub fn CommandQueue.clear(mut q: CommandQueue) {
+    q.items.clear()
+    q.next_issue = 0u32
+    q.is_sorted = true
+}

@@ -1,0 +1,159 @@
+namespace demo.dev
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_idle_tick(mut s: AgentSession) -> u64 {
+    s.step_idle_tick(DEFAULT_DT_NS)
+}
+
+test "phase3 zero idle cost: normal tick executes 0 picking and allocates 0 bytes / 0 copies" {
+    let s = AgentSession.new_scaled(4u32, 100u32, 2048u32)?
+    let _ = s.step_idle_tick(DEFAULT_DT_NS)
+    let nb = guarded_idle_tick(mut s)
+    assert nb > 0u64
+    assert s.feedback.is_empty()
+}
+
+test "phase3 pure read-only stdio agent workflow: inspect, 2km BVH click, empty click, step with InputLog, diff, verify, snapshot/restore" {
+    let s = AgentSession.new_scaled(4u32, 200u32, 2048u32)?
+
+    let reqs: str = ""
+    // 1. Inspect world + read-only compiler-generated ComponentSchema tables
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"inspect\",\"params\":{}}\n")
+    // 2. Click a 2km long-range BVH static landmark in Sector 0 downtown (-8064, -8064)
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"pick_click\",\"params\":{\"origin_x\":-9000.0,\"origin_y\":-8050.0,\"dir_x\":1.0,\"dir_y\":0.05,\"max_dist\":4000.0,\"screen_x\":640,\"screen_y\":360,\"note\":\"check landmark collision\"}}\n")
+    // 3. Click empty world space (verifies Option<Entity>.None + world point feedback, zero screenshots!)
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"pick_click\",\"params\":{\"origin_x\":20000.0,\"origin_y\":20000.0,\"dir_x\":1.0,\"dir_y\":0.0,\"max_dist\":500.0,\"screen_x\":100,\"screen_y\":100,\"note\":\"spawn point here\"}}\n")
+    // 4 & 5. Drain both PickFeedbackEvents via `feedback_next`
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"feedback_next\",\"params\":{}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"feedback_next\",\"params\":{}}\n")
+    // 6. Verify clean baseline at tick 0 against snapshot 0 (Level 1 + Level 2 MUST pass 100%!)
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"verify\",\"params\":{\"window_ticks\":3,\"compare_snapshot_id\":0,\"pos_tol\":0.001}}\n")
+    // 7. Step 3 ticks with recorded InputLog, then inspect O(changed) `all_dirty`-filtered diff!
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"step\",\"params\":{\"steps\":3,\"dt_ns\":16666667}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"diff\",\"params\":{}}\n")
+    // 9. Take binary snapshot #1 at tick 3
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"snapshot\",\"params\":{}}\n")
+    // 10. Verify tick 3 against tick 0 baseline using recorded InputLog: Level 1 bit-identical, Level 2 honestly detects drift!
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"verify\",\"params\":{\"window_ticks\":3,\"compare_snapshot_id\":0,\"pos_tol\":0.001}}\n")
+    // 11. Restore snapshot 0 (back to tick 0 bit-identically!), then restore snapshot 1 (back to tick 3!)
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"restore\",\"params\":{\"snapshot_id\":0}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"restore\",\"params\":{\"snapshot_id\":1}}\n")
+    // 13. Confirm removed editor RPC (`patch`) is cleanly rejected as method not found (-32601)!
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"patch\",\"params\":{}}\n")
+
+    let out_text: str = ""
+    let handled: u64 = 0u64
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.feed_text(reqs)
+        handled = rome.agent.serve_stdio_ndjson() { req =>
+            s.handle_rpc(req)
+        }?
+        out_text = std.sys.Stdio.Capture.stdout_text()?
+    }
+
+    assert handled == 13u64
+    let lines = out_text.lines()
+    assert lines.len() == 13u64
+
+    // 1) Inspect exposed compiler-generated `OpenStaticRow` & `OpenDynamicRow` schemas!
+    assert lines[0u64].contains("demo.game.OpenStaticRow")
+    assert lines[0u64].contains("demo.game.OpenDynamicRow")
+
+    // 4) First PickFeedbackEvent hit a 2km BVH static landmark (and contains NO screenshot_path!).
+    assert lines[3u64].contains("\"human_note\":\"check landmark collision\"")
+    assert lines[3u64].contains("\"table_id\":0")
+    assert !lines[3u64].contains("screenshot_path")
+
+    // 5) Second PickFeedbackEvent was an empty world-space click (`hit_entity: null`).
+    assert lines[4u64].contains("\"human_note\":\"spawn point here\"")
+    assert lines[4u64].contains("\"hit_entity\":null")
+
+    // 6) Verify at clean baseline passes BOTH Level 1 & Level 2!
+    assert lines[5u64].contains("\"ok\":true")
+    assert lines[5u64].contains("\"bit_identical\":true")
+    assert lines[5u64].contains("\"invariants_ok\":true")
+    assert lines[5u64].contains("\"budget_ok\":true")
+
+    // 7 & 8) Step recorded 3 ticks into `InputLog` and `diff` filtered `all_dirty` dynamics cleanly!
+    assert lines[6u64].contains("\"recorded_input_ticks\":3")
+    assert lines[7u64].contains("\"all_dirty_filtered\":true")
+
+    // 10) Verify at tick 3 replayed recorded InputLog (`used_recorded_input_log: true`) and detected drift vs tick 0!
+    assert lines[9u64].contains("\"used_recorded_input_log\":true")
+    assert lines[9u64].contains("\"bit_identical\":true")
+    assert lines[9u64].contains("\"drift_within_tolerance\":false")
+
+    // 11 & 12) Restore brought tick back to 0 then back to 3 matching snapshot 1's exact world_hash!
+    assert lines[10u64].contains("\"tick\":0")
+    assert lines[11u64].contains("\"tick\":3")
+    assert s.world.world_hash(s.clock) == s.snapshots[1u64].world_hash
+
+    // 13) Editor `patch` RPC is gone (`-32601` method not found)!
+    assert lines[12u64].contains("-32601")
+}
+
+test "phase3 164k open_world_v1 binary snapshot and restore preserves exact world_hash" {
+    let s = AgentSession.new_scaled(
+        demo.game.OW_STATIC_SECTORS,
+        demo.game.OW_STATICS_PER_SECTOR,
+        demo.game.OW_TOTAL_DYNAMICS,
+    )?
+    let h0 = s.world.world_hash(s.clock)
+    assert s.snapshots[0u64].world_hash == h0
+    assert s.world.entities.live_count() == 164000u64
+
+    let _ = s.step_idle_tick(DEFAULT_DT_NS)
+    assert s.world.world_hash(s.clock) != h0
+
+    unpack_open_world_snapshot(
+        s.snapshots[0u64], mut s.world, mut s.clock,
+        mut s.scratch_slots, mut s.scratch_ents, mut s.scratch_x, mut s.scratch_y,
+        mut s.scratch_vx, mut s.scratch_vy, mut s.scratch_r, mut s.scratch_u32,
+    )?
+    assert s.clock.tick == 0u64
+    assert s.world.world_hash(s.clock) == h0
+}
+
+test "phase3 snapshot ring caps memory at MAX_SNAPSHOTS and restore rejects corrupted world_hash" {
+    let s = AgentSession.new_scaled(2u32, 32u32, 128u32)?
+    let base_hash = s.snapshots[0u64].world_hash
+
+    // Take 20 snapshots across advancing ticks: total count must stay capped at MAX_SNAPSHOTS
+    // while slot 0 remains the untouched tick-0 baseline.
+    let reqs: str = ""
+    for i in 0u64..20u64 {
+        let step_id = i * 2u64 + 1u64
+        let snap_id = i * 2u64 + 2u64
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":${step_id},\"method\":\"step\",\"params\":{\"steps\":1}}\n")
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":${snap_id},\"method\":\"snapshot\",\"params\":{}}\n")
+    }
+    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.feed_text(reqs)
+        let handled = rome.agent.serve_stdio_ndjson() { req =>
+            s.handle_rpc(req)
+        }?
+        assert handled == 40u64
+    }
+    assert s.snapshots.len() == MAX_SNAPSHOTS
+    assert s.snapshots[0u64].tick == 0u64
+    assert s.snapshots[0u64].world_hash == base_hash
+
+    // Corrupting the header's stored world_hash (bytes 16..24) must fail restore with Malformed!
+    let bad = s.snapshots[0u64].clone()
+    bad.bytes[16u64] = bad.bytes[16u64] ^ 0xFFu8
+    let rejected: bool = try {
+        unpack_open_world_snapshot(
+            bad, mut s.world, mut s.clock,
+            mut s.scratch_slots, mut s.scratch_ents, mut s.scratch_x, mut s.scratch_y,
+            mut s.scratch_vx, mut s.scratch_vy, mut s.scratch_r, mut s.scratch_u32,
+        )?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        rome.core.TableError.InvalidTable { .. } => false,
+        rome.core.TableError.RowOutOfBounds { .. } => false,
+        rome.core.TableError.SpawnRejected { .. } => false,
+        rome.core.TableError.RowCountMismatch { .. } => false,
+    }
+    assert rejected
+}

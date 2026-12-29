@@ -1,0 +1,89 @@
+namespace rome.core
+
+/// Pre-allocated double-buffered flat array (`prev` read-only snapshot, `curr` writable state).
+/// Enables two capabilities with a single O(1) zero-copy pointer swap between ticks:
+/// 1. Lock-free deterministic parallel neighbor reads (`prev_view()` shared across all workers
+///    while workers write into disjoint `TableChunk`s or `curr_mut()`).
+/// 2. Free render interpolation (`lerp(prev, curr, alpha)`) in `pkg/host` without extra copies.
+pub struct DoubleBuffer<T: std.Copy> {
+    priv a: Vec<T>,
+    priv b: Vec<T>,
+    priv curr_is_a: bool,
+    priv cap: u64,
+}
+
+pub fn DoubleBuffer.filled<T: std.Copy>(cap: u64, value: T) -> DoubleBuffer<T> {
+    DoubleBuffer {
+        a: Vec.filled<T>(cap, move value.clone()),
+        b: Vec.filled<T>(cap, move value.clone()),
+        curr_is_a: true,
+        cap,
+    }
+}
+
+pub fn DoubleBuffer.len<T: std.Copy>(d: DoubleBuffer<T>) -> u64 {
+    if d.curr_is_a {
+        d.a.len()
+    } else {
+        d.b.len()
+    }
+}
+
+pub fn DoubleBuffer.cap<T: std.Copy>(d: DoubleBuffer<T>) -> u64 {
+    d.cap
+}
+
+/// Read-only view of the previous tick's frozen state (`Shareable` across parallel workers).
+@inline
+pub fn DoubleBuffer.prev_view<T: std.Copy>(d: DoubleBuffer<T>) -> [T] {
+    if d.curr_is_a {
+        d.b.view_of()
+    } else {
+        d.a.view_of()
+    }
+}
+
+@inline
+pub fn DoubleBuffer.curr_view<T: std.Copy>(d: DoubleBuffer<T>) -> [T] {
+    if d.curr_is_a {
+        d.a.view_of()
+    } else {
+        d.b.view_of()
+    }
+}
+
+@inline
+pub fn DoubleBuffer.curr_mut<T: std.Copy>(mut d: DoubleBuffer<T>) -> [T] {
+    if d.curr_is_a {
+        let n: u64 = d.a.len()
+        d.a.slice_mut(0u64, n)
+    } else {
+        let n: u64 = d.b.len()
+        d.b.slice_mut(0u64, n)
+    }
+}
+
+/// Swaps `prev` and `curr` in O(1) with zero heap allocations and zero buffer copies.
+@inline
+pub fn DoubleBuffer.swap<T: std.Copy>(mut d: DoubleBuffer<T>) {
+    d.curr_is_a = !d.curr_is_a
+}
+
+/// Resizes logical length within pre-allocated `cap` (zero allocations when `new_len <= cap`).
+pub fn DoubleBuffer.set_len_within_cap<T: std.Copy>(mut d: DoubleBuffer<T>, new_len: u64, fill: T) {
+    let clamped: u64 = if new_len > d.cap { d.cap } else { new_len }
+    if clamped < d.a.len() {
+        d.a.truncate(clamped)
+    } else {
+        while d.a.len() < clamped {
+            d.a.push(move fill.clone())
+        }
+    }
+    if clamped < d.b.len() {
+        d.b.truncate(clamped)
+    } else {
+        while d.b.len() < clamped {
+            d.b.push(move fill.clone())
+        }
+    }
+}
