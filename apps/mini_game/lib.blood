@@ -1,31 +1,16 @@
 namespace rome.mini
 
 // ============================================================================
-// Step 3 Live Vulkan Renderer & Playable Host Loop (`apps/mini_game`)
-// Uses existing `rome.host.Instance2D` + `render_instances` (ZERO extra C11 render code!)
+// Pure Shipping Playable Host (`apps/mini_game` — ZERO `tools/*` Linked!)
+// Shares 100% of simulation & visual culling with `rome.mini.core`.
 // ============================================================================
 
 priv const MINI_CAM_MIN_H: f32 = 18.0f32
 priv const MINI_CAM_MAX_H: f32 = 76.0f32
 priv const MAX_SUBSTEPS: u32 = 4u32
 
-// Crisp high-contrast palette over deep slate background.
-priv const COL_BEACON: u32 = 0xAA_90_68_42u32
-priv const COL_MONOLITH: u32 = 0xE6_8A_6C_54u32
-priv const COL_SPIRE: u32 = 0xEC_D6_A0_5Au32
-priv const COL_CHASER_FULL: u32 = 0xF5_48_5A_E8u32
-priv const COL_CHASER_MID: u32 = 0xF5_42_96_FFu32
-priv const COL_CHASER_LOW: u32 = 0xFF_60_DF_FFu32
-priv const COL_PROJ: u32 = 0xFF_FF_F6_8Cu32
-priv const COL_PLAYER_RING: u32 = 0xFF_D0_FF_4Eu32
-priv const COL_PLAYER_CORE: u32 = 0xFF_7A_E8_2Eu32
-priv const COL_PLAYER_HURT: u32 = 0xFF_60_60_FFu32
-priv const COL_RETICLE: u32 = 0xD8_FF_F0_A0u32
-priv const COL_HP_FULL: u32 = 0xEE_8E_EC_42u32
-priv const COL_HP_EMPTY: u32 = 0x88_48_44_44u32
-
 pub struct MiniApp {
-    pub world: MiniWorld,
+    pub world: rome.mini.core.MiniWorld,
     pub input_log: rome.core.InputLog,
     pub instances: Vec<rome.host.Instance2D>,
     pub cam_half_h: f32,
@@ -37,8 +22,7 @@ pub struct MiniApp {
 
 pub fn MiniApp.new(seed: u64) -> MiniApp fails { rome.core.TableError } {
     MiniApp {
-        world: MiniWorld.new(seed)?,
-        // Pre-allocate 10 minutes of 60 Hz InputLog (36,000 ticks * 28 B = ~1 MiB).
+        world: rome.mini.core.MiniWorld.new(seed)?,
         input_log: rome.core.InputLog.with_capacity(36000u64, 1048576u64),
         instances: Vec.with_capacity<rome.host.Instance2D>(4096u64),
         cam_half_h: 32.0f32,
@@ -54,7 +38,7 @@ pub fn poll_to_player_input(
     ps: rome.host.PollState,
     half_w: f32,
     half_h: f32,
-) -> (PlayerInput, f32, f32) {
+) -> (rome.mini.core.PlayerInput, f32, f32) {
     let mx: i8 = 0i8
     let my: i8 = 0i8
     if (ps.key_bits & rome.host.KEY_D) != 0u32 { mx = mx + 1i8 }
@@ -67,17 +51,16 @@ pub fn poll_to_player_input(
     let fire: bool = (ps.mouse_buttons & rome.host.MOUSE_LEFT) != 0u32
         || (ps.key_bits & rome.host.KEY_SPACE) != 0u32
     (
-        PlayerInput { move_x: mx, move_y: my, fire, aim_x: aim_rel_x, aim_y: aim_rel_y },
+        rome.mini.core.PlayerInput { move_x: mx, move_y: my, fire, aim_x: aim_rel_x, aim_y: aim_rel_y },
         aim_rel_x,
         aim_rel_y,
     )
 }
 
-/// Gathers all smoothly interpolated game instances (`0 allocs / 0 copies`) relative to the
-/// interpolated player Floating Origin `(cam_sx, cam_sy, cam_lx, cam_ly)`!
+/// Gathers all smoothly interpolated game instances (`0 allocs / 0 copies`) via `rome.mini.core`.
 @inline(never)
 pub fn gather_mini_instances(
-    w: MiniWorld,
+    w: rome.mini.core.MiniWorld,
     alpha: f32,
     aspect: f32,
     half_h: f32,
@@ -86,111 +69,11 @@ pub fn gather_mini_instances(
     mut out: Vec<rome.host.Instance2D>,
 ) -> u64 {
     out.clear()
-
-    // Interpolate camera center smoothly with the player's own `(prev_lx, prev_ly) -> (lx, ly)`.
-    let cam_sx: i32 = w.player.sx
-    let cam_sy: i32 = w.player.sy
-    let cam_lx: f32 = std.f32.fma(w.player.lx - w.player.prev_lx, alpha, w.player.prev_lx)
-    let cam_ly: f32 = std.f32.fma(w.player.ly - w.player.prev_ly, alpha, w.player.prev_ly)
-
-    let cull_w: f32 = half_h * aspect + 10.0f32
-    let cull_h: f32 = half_h + 10.0f32
-
-    // 1) Obstacles & sector corner beacons (static inside their sectors).
-    let ov = w.obstacles.cols.view_of()
-    let n_obs: u64 = ov.sx.len()
-    if ov.sy.len() >= n_obs && ov.lx.len() >= n_obs && ov.ly.len() >= n_obs && ov.radius.len() >= n_obs && ov.kind.len() >= n_obs {
-        for i in 0u64..n_obs {
-            let (rx, ry) = interp_relative_to(
-                ov.sx[i], ov.sy[i], ov.lx[i], ov.ly[i], ov.lx[i], ov.ly[i],
-                cam_sx, cam_sy, cam_lx, cam_ly, alpha,
-            )
-            if std.f32.abs(rx) <= cull_w && std.f32.abs(ry) <= cull_h && out.len() < 4096u64 {
-                let col: u32 = if ov.kind[i] == 2u32 {
-                    COL_BEACON
-                } else if ov.kind[i] == 1u32 {
-                    COL_SPIRE
-                } else {
-                    COL_MONOLITH
-                }
-                out.push(rome.host.Instance2D { x: rx, y: ry, radius: ov.radius[i], rgba: col })
-            }
+    rome.mini.core.for_each_mini_visual(w, alpha, aspect, half_h, reticle_x, reticle_y) { x, y, radius, rgba =>
+        if out.len() < 4096u64 {
+            out.push(rome.host.Instance2D { x, y, radius, rgba })
         }
     }
-
-    // 2) Chasers (interpolated from SoA `prev_lx/prev_ly -> lx/ly`, safe across sector crossings & swap_remove!).
-    let cv = w.chasers.cols.view_of()
-    let n_ch: u64 = cv.sx.len()
-    if cv.sy.len() >= n_ch
-        && cv.lx.len() >= n_ch
-        && cv.ly.len() >= n_ch
-        && cv.prev_lx.len() >= n_ch
-        && cv.prev_ly.len() >= n_ch
-        && cv.radius.len() >= n_ch
-        && cv.hp.len() >= n_ch
-    {
-        for i in 0u64..n_ch {
-            let (rx, ry) = interp_relative_to(
-                cv.sx[i], cv.sy[i], cv.prev_lx[i], cv.prev_ly[i], cv.lx[i], cv.ly[i],
-                cam_sx, cam_sy, cam_lx, cam_ly, alpha,
-            )
-            if std.f32.abs(rx) <= cull_w && std.f32.abs(ry) <= cull_h && out.len() < 4096u64 {
-                let hp: i32 = cv.hp[i]
-                let col: u32 = if hp >= 3i32 {
-                    COL_CHASER_FULL
-                } else if hp == 2i32 {
-                    COL_CHASER_MID
-                } else {
-                    COL_CHASER_LOW
-                }
-                let r_vis: f32 = cv.radius[i] * (0.82f32 + hp.to_f32() * 0.07f32)
-                out.push(rome.host.Instance2D { x: rx, y: ry, radius: r_vis, rgba: col })
-            }
-        }
-    }
-
-    // 3) Projectiles (interpolated from SoA `prev_lx/prev_ly -> lx/ly`).
-    let pv = w.projectiles.cols.view_of()
-    let n_pr: u64 = pv.sx.len()
-    if pv.sy.len() >= n_pr
-        && pv.lx.len() >= n_pr
-        && pv.ly.len() >= n_pr
-        && pv.prev_lx.len() >= n_pr
-        && pv.prev_ly.len() >= n_pr
-        && pv.radius.len() >= n_pr
-    {
-        for i in 0u64..n_pr {
-            let (rx, ry) = interp_relative_to(
-                pv.sx[i], pv.sy[i], pv.prev_lx[i], pv.prev_ly[i], pv.lx[i], pv.ly[i],
-                cam_sx, cam_sy, cam_lx, cam_ly, alpha,
-            )
-            if std.f32.abs(rx) <= cull_w && std.f32.abs(ry) <= cull_h && out.len() < 4096u64 {
-                out.push(rome.host.Instance2D { x: rx, y: ry, radius: pv.radius[i], rgba: COL_PROJ })
-            }
-        }
-    }
-
-    // 4) Player avatar at Floating Origin `(0, 0)` + directional gun muzzle dot + HP pips + aim reticle!
-    if out.len() + 10u64 <= 4096u64 {
-        let p_outer: u32 = if w.player.hurt_cd > 0.35f32 { COL_PLAYER_HURT } else { COL_PLAYER_RING }
-        out.push(rome.host.Instance2D { x: 0.0f32, y: 0.0f32, radius: PLAYER_RADIUS, rgba: p_outer })
-        out.push(rome.host.Instance2D { x: 0.0f32, y: 0.0f32, radius: PLAYER_RADIUS * 0.62f32, rgba: COL_PLAYER_CORE })
-        out.push(rome.host.Instance2D {
-            x: w.player.aim_x * (PLAYER_RADIUS + 0.55f32),
-            y: w.player.aim_y * (PLAYER_RADIUS + 0.55f32),
-            radius: 0.42f32,
-            rgba: COL_PROJ,
-        })
-        // 5 compact diegetic HP pips floating gently above the player.
-        for hp_i in 0i32..PLAYER_MAX_HP {
-            let px: f32 = (hp_i - 2i32).to_f32() * 0.72f32
-            let col: u32 = if hp_i < w.player.hp { COL_HP_FULL } else { COL_HP_EMPTY }
-            out.push(rome.host.Instance2D { x: px, y: PLAYER_RADIUS + 1.4f32, radius: 0.26f32, rgba: col })
-        }
-        // HiDPI aim reticle dot.
-        out.push(rome.host.Instance2D { x: reticle_x, y: reticle_y, radius: 0.52f32, rgba: COL_RETICLE })
-    }
-
     out.len()
 }
 
@@ -204,7 +87,6 @@ pub fn MiniApp.step_and_render(
     let clamped_ns: u64 = if dt_frame_ns > 50000000u64 { 50000000u64 } else { dt_frame_ns }
     let dt_s: f32 = clamped_ns.to_f32() * 0.000000001f32
 
-    // Zoom with wheel / Q / E / + / -
     let h: f32 = app.cam_half_h
     if ps.scroll_y != 0.0f64 {
         let f: f32 = std.f32.min(std.f32.max(1.0f32 - ps.scroll_y.to_f32() * 0.12f32, 0.7f32), 1.4f32)
@@ -226,12 +108,12 @@ pub fn MiniApp.step_and_render(
     let t_sim0: u64 = std.perf.now_ns()
     let sim_ticks: u32 = 0u32
     let payload_buf: [u8; 12] = [0u8; 12]
-    pack_player_input(inp, mut payload_buf)
+    rome.mini.core.pack_player_input(inp, mut payload_buf)
 
     app.accum_ns = app.accum_ns.wrapping_add(clamped_ns)
-    while app.accum_ns >= FIXED_DT_NS && sim_ticks < MAX_SUBSTEPS {
+    while app.accum_ns >= rome.mini.core.FIXED_DT_NS && sim_ticks < MAX_SUBSTEPS {
         let _rec: bool = try {
-            app.input_log.push_tick(app.world.clock.tick, FIXED_DT_NS, payload_buf)?
+            app.input_log.push_tick(app.world.clock.tick, rome.mini.core.FIXED_DT_NS, payload_buf)?
             true
         } catch {
             rome.core.InputLogError.TickCapReached { .. } => false,
@@ -240,15 +122,15 @@ pub fn MiniApp.step_and_render(
             rome.core.InputLogError.CorruptHeader { .. } => false,
         }
         app.world.step_tick(inp)
-        app.accum_ns = app.accum_ns.wrapping_sub(FIXED_DT_NS)
+        app.accum_ns = app.accum_ns.wrapping_sub(rome.mini.core.FIXED_DT_NS)
         sim_ticks = sim_ticks.wrapping_add(1u32)
     }
-    if app.accum_ns >= FIXED_DT_NS {
-        app.accum_ns = app.accum_ns % FIXED_DT_NS
+    if app.accum_ns >= rome.mini.core.FIXED_DT_NS {
+        app.accum_ns = app.accum_ns % rome.mini.core.FIXED_DT_NS
     }
     let sim_us: u32 = ((std.perf.now_ns() - t_sim0) / 1000u64).to_u32()
 
-    let alpha: f32 = std.f32.min(std.f32.max(app.accum_ns.to_f32() / FIXED_DT_NS.to_f32(), 0.0f32), 1.0f32)
+    let alpha: f32 = std.f32.min(std.f32.max(app.accum_ns.to_f32() / rome.mini.core.FIXED_DT_NS.to_f32(), 0.0f32), 1.0f32)
     let t_g0: u64 = std.perf.now_ns()
     let vis_count: u64 = gather_mini_instances(
         app.world, alpha, aspect, app.cam_half_h, app.reticle_rel_x, app.reticle_rel_y, mut app.instances,

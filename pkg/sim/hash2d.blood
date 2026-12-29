@@ -509,6 +509,176 @@ pub fn HashGrid.count_in_radius(
     hits
 }
 
+@inline
+priv fn visit_hash_cell(
+    offs: [u32],
+    ents: [Entry],
+    offs_len: u64,
+    ent_len: u64,
+    mask: u64,
+    inv_cs: f32,
+    cell_x: i32,
+    cell_y: i32,
+    f: |rome.core.Location| -> (),
+) {
+    let bucket: u64 = hash_cell_2d(cell_x, cell_y, mask)
+    let next_idx: u64 = bucket.wrapping_add(1u64)
+    if next_idx < offs_len && bucket < next_idx {
+        let start: u64 = offs[bucket].to_u64()
+        let end: u64 = offs[next_idx].to_u64()
+        let clamped_end: u64 = if end <= ent_len { end } else { ent_len }
+        if start < clamped_end {
+            let slice: [Entry] = ents[start..clamped_end]
+            for k in 0u64..slice.len() {
+                let e: Entry = slice[k]
+                if floor_cell_2d(e.x, inv_cs) == cell_x && floor_cell_2d(e.y, inv_cs) == cell_y {
+                    f(e.loc)
+                }
+            }
+        }
+    }
+}
+
+/// Traverses cells intersected by 2D ray `(ox, oy) + t * (dx, dy)` for `t in [0, max_dist]`
+/// using Amanatides-Woo DDA (`0 allocs`, `O(max_dist / cell_size)` instead of `O((max_dist / cell_size)^2)`).
+/// When `0 < pad <= cell_size`, visits the 1-cell orthogonal band + start/end caps so circles up to
+/// radius `pad` near cell borders are never missed; falls back to `for_each_in_aabb` if `pad > cell_size`.
+pub fn HashGrid.for_each_along_ray_dda(
+    g: HashGrid,
+    ox: f32,
+    oy: f32,
+    dx: f32,
+    dy: f32,
+    max_dist: f32,
+    pad: f32,
+    f: |rome.core.Location| -> (),
+) {
+    if g.entry_count == 0u64 || max_dist < 0.0f32 {
+        return
+    }
+    let cs: f32 = g.config.cell_size
+    let end_x: f32 = std.f32.fma(dx, max_dist, ox)
+    let end_y: f32 = std.f32.fma(dy, max_dist, oy)
+    if pad > cs {
+        let min_x: f32 = if ox < end_x { ox } else { end_x }
+        let max_x: f32 = if ox > end_x { ox } else { end_x }
+        let min_y: f32 = if oy < end_y { oy } else { end_y }
+        let max_y: f32 = if oy > end_y { oy } else { end_y }
+        g.for_each_in_aabb(min_x - pad, min_y - pad, max_x + pad, max_y + pad, f)
+        return
+    }
+
+    let inv_cs: f32 = g.inv_cell_size
+    let mask: u64 = g.bucket_mask
+    let offs: [u32] = g.bucket_offsets.view_of()
+    let ents: [Entry] = g.entries.view_of()
+    let offs_len: u64 = offs.len()
+    let ent_len: u64 = ents.len()
+
+    let cx: i32 = floor_cell_2d(ox, inv_cs)
+    let cy: i32 = floor_cell_2d(oy, inv_cs)
+    let ex: i32 = floor_cell_2d(end_x, inv_cs)
+    let ey: i32 = floor_cell_2d(end_y, inv_cs)
+
+    let abs_dx: f32 = std.f32.abs(dx)
+    let abs_dy: f32 = std.f32.abs(dy)
+    let use_pad: bool = pad > 0.0f32
+    if abs_dx < 0.000001f32 && abs_dy < 0.000001f32 {
+        if use_pad {
+            for oy_i in 0u64..3u64 {
+                let qy: i32 = cy.wrapping_add(oy_i.to_i32() - 1i32)
+                for ox_i in 0u64..3u64 {
+                    let qx: i32 = cx.wrapping_add(ox_i.to_i32() - 1i32)
+                    visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, qx, qy, f)
+                }
+            }
+        } else {
+            visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cx, cy, f)
+        }
+        return
+    }
+
+    let horiz_dom: bool = abs_dx >= abs_dy
+    let step_x: i32 = if dx > 0.0f32 { 1i32 } else if dx < 0.0f32 { -1i32 } else { 0i32 }
+    let step_y: i32 = if dy > 0.0f32 { 1i32 } else if dy < 0.0f32 { -1i32 } else { 0i32 }
+
+    let t_max_x: f32 = if step_x > 0i32 {
+        ((cx.to_f32() + 1.0f32) * cs - ox) / dx
+    } else if step_x < 0i32 {
+        (cx.to_f32() * cs - ox) / dx
+    } else {
+        1.0e30f32
+    }
+    let t_delta_x: f32 = if step_x != 0i32 { cs / abs_dx } else { 1.0e30f32 }
+
+    let t_max_y: f32 = if step_y > 0i32 {
+        ((cy.to_f32() + 1.0f32) * cs - oy) / dy
+    } else if step_y < 0i32 {
+        (cy.to_f32() * cs - oy) / dy
+    } else {
+        1.0e30f32
+    }
+    let t_delta_y: f32 = if step_y != 0i32 { cs / abs_dy } else { 1.0e30f32 }
+
+    // Visit padded start cap behind ray origin so circles overlapping origin are never missed.
+    if use_pad {
+        if horiz_dom && step_x != 0i32 {
+            let cap_x: i32 = cx.wrapping_sub(step_x)
+            visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cap_x, cy.wrapping_sub(1i32), f)
+            visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cap_x, cy, f)
+            visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cap_x, cy.wrapping_add(1i32), f)
+        } else if !horiz_dom && step_y != 0i32 {
+            let cap_y: i32 = cy.wrapping_sub(step_y)
+            visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cx.wrapping_sub(1i32), cap_y, f)
+            visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cx, cap_y, f)
+            visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cx.wrapping_add(1i32), cap_y, f)
+        }
+    }
+
+    let dx_cells: i64 = ex.to_i64() - cx.to_i64()
+    let dy_cells: i64 = ey.to_i64() - cy.to_i64()
+    let span_x: u64 = if dx_cells < 0i64 { (0i64 - dx_cells).to_u64() } else { dx_cells.to_u64() }
+    let span_y: u64 = if dy_cells < 0i64 { (0i64 - dy_cells).to_u64() } else { dy_cells.to_u64() }
+    let raw_steps: u64 = span_x.wrapping_add(span_y).wrapping_add(2u64)
+    let max_steps: u64 = if raw_steps > 4096u64 { 4096u64 } else { raw_steps }
+
+    for _s in 0u64..max_steps {
+        visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cx, cy, f)
+        if use_pad {
+            if horiz_dom {
+                visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cx, cy.wrapping_sub(1i32), f)
+                visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cx, cy.wrapping_add(1i32), f)
+            } else {
+                visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cx.wrapping_sub(1i32), cy, f)
+                visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cx.wrapping_add(1i32), cy, f)
+            }
+        }
+        if cx == ex && cy == ey {
+            if use_pad {
+                if horiz_dom && step_x != 0i32 {
+                    let cap_x: i32 = cx.wrapping_add(step_x)
+                    visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cap_x, cy.wrapping_sub(1i32), f)
+                    visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cap_x, cy, f)
+                    visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cap_x, cy.wrapping_add(1i32), f)
+                } else if !horiz_dom && step_y != 0i32 {
+                    let cap_y: i32 = cy.wrapping_add(step_y)
+                    visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cx.wrapping_sub(1i32), cap_y, f)
+                    visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cx, cap_y, f)
+                    visit_hash_cell(offs, ents, offs_len, ent_len, mask, inv_cs, cx.wrapping_add(1i32), cap_y, f)
+                }
+            }
+            break
+        }
+        if t_max_x < t_max_y {
+            cx = cx.wrapping_add(step_x)
+            t_max_x = t_max_x + t_delta_x
+        } else {
+            cy = cy.wrapping_add(step_y)
+            t_max_y = t_max_y + t_delta_y
+        }
+    }
+}
+
 /// Cold diagnostic: returns `(occupied_buckets, max_bucket_len)` to audit hash distribution.
 pub fn HashGrid.bucket_stats(g: HashGrid) -> (u64, u64) {
     let offs: [u32] = g.bucket_offsets.view_of()

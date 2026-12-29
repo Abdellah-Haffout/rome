@@ -1,0 +1,810 @@
+namespace rome.mini.dev
+
+// ============================================================================
+// Autonomous Headless Dev Harness (`apps/mini_dev` — Removable Static Plugins!)
+// Mounts `tools/agent` (`VirtualInput`, `DebugOverlay`, `PixelStats`, pure-Blood
+// `PNG`, `@deriver ComponentSchema`) + `pkg/host` (`Offscreen Vulkan`) directly
+// over `rome.mini.core` (`ZERO` logic duplication, `ZERO` OS window needed!).
+// Shipping binary `apps/mini_game` has ZERO dependency on `tools/*` or `mini_dev`.
+// ============================================================================
+
+pub const DEFAULT_WIDTH: u32 = 640u32
+pub const DEFAULT_HEIGHT: u32 = 360u32
+priv const MINI_CAM_MIN_H: f32 = 18.0f32
+priv const MINI_CAM_MAX_H: f32 = 76.0f32
+
+// Zero-dep cross-package `@deriver ComponentSchema` proxies (`mini_core` never imports `tools/agent`!)
+@derive(Copy, rome.agent.ComponentSchema)
+pub struct MonolithProxy {
+    pub row: rome.mini.core.MonolithRow,
+}
+
+@derive(Copy, rome.agent.ComponentSchema)
+pub struct ChaserProxy {
+    pub row: rome.mini.core.ChaserRow,
+}
+
+@derive(Copy, rome.agent.ComponentSchema)
+pub struct BoltProxy {
+    pub row: rome.mini.core.BoltRow,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InspectResult {
+    pub seed: u64,
+    pub tick: u64,
+    pub world_hash: u64,
+    pub player_sx: i32,
+    pub player_sy: i32,
+    pub player_lx: f32,
+    pub player_ly: f32,
+    pub player_hp: i32,
+    pub kills: u64,
+    pub shots_fired: u64,
+    pub sector_crossings: u64,
+    pub obstacles: u64,
+    pub chasers: u64,
+    pub projectiles: u64,
+    pub input_ticks: u64,
+    pub overlay_enabled: bool,
+    pub cam_half_h: f32,
+    pub tables: Vec<rome.agent.TableSchema>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StepResult {
+    pub tick: u64,
+    pub steps_run: u64,
+    pub elapsed_us: u64,
+    pub world_hash: u64,
+    pub player_sx: i32,
+    pub player_sy: i32,
+    pub player_lx: f32,
+    pub player_ly: f32,
+    pub player_hp: i32,
+    pub kills: u64,
+    pub shots_fired: u64,
+    pub sector_crossings: u64,
+    pub input_ticks: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CaptureResult {
+    pub tick: u64,
+    pub world_hash: u64,
+    pub width: u32,
+    pub height: u32,
+    pub visible_instances: u64,
+    pub overlay_circles: u64,
+    pub render_us: u64,
+    pub encode_us: u64,
+    pub png_bytes: u64,
+    pub saved_path: str,
+    pub diff_pixels: u64,
+    pub stats: rome.agent.PixelStats,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct OverlayResult {
+    pub enabled: bool,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ZoomResult {
+    pub cam_half_h: f32,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PickResult {
+    pub hit: bool,
+    pub entity: Option<rome.agent.EntityView>,
+    pub table_id: Option<u32>,
+    pub row: Option<u32>,
+    pub rel_x: f32,
+    pub rel_y: f32,
+    pub dist: f32,
+    pub fields: Vec<rome.agent.NamedField>,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct BenchResult {
+    pub ticks: u64,
+    pub sim_us_total: u64,
+    pub gather_us_total: u64,
+    pub sim_us_per_tick: f32,
+    pub gather_us_per_tick: f32,
+    pub heap_allocs: u64,
+    pub buffer_copies: u64,
+    pub visible_instances: u64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReplayResult {
+    pub ok: bool,
+    pub bit_identical: bool,
+    pub replayed_ticks: u64,
+    pub live_hash: u64,
+    pub replay_hash: u64,
+    pub live_kills: u64,
+    pub replay_kills: u64,
+    pub live_crossings: u64,
+    pub replay_crossings: u64,
+}
+
+/// Composed Static Plugin Dev Session running headlessly over `rome.mini.core`.
+pub struct Session {
+    pub seed: u64,
+    pub world: rome.mini.core.MiniWorld,
+    pub input_log: rome.core.InputLog,
+    pub instances: Vec<rome.host.Instance2D>,
+    pub overlay: rome.agent.DebugOverlay,
+    pub rgba_buf: Vec<u8>,
+    pub prev_rgba_buf: Vec<u8>,
+    pub png_buf: Vec<u8>,
+    pub has_prev_frame: bool,
+    pub width: u32,
+    pub height: u32,
+    pub cam_half_h: f32,
+    pub reticle_x: f32,
+    pub reticle_y: f32,
+    pub has_last_pick: bool,
+    pub last_pick_x: f32,
+    pub last_pick_y: f32,
+}
+
+pub fn Session.new(seed: u64, width: u32, height: u32) -> Session fails { rome.core.TableError } {
+    let w: u32 = if width == 0u32 { DEFAULT_WIDTH } else { width }
+    let h: u32 = if height == 0u32 { DEFAULT_HEIGHT } else { height }
+    let byte_len: u64 = w.to_u64() * h.to_u64() * 4u64
+    Session {
+        seed,
+        world: rome.mini.core.MiniWorld.new(seed)?,
+        input_log: rome.core.InputLog.with_capacity(36000u64, 1048576u64),
+        instances: Vec.with_capacity<rome.host.Instance2D>(8192u64),
+        overlay: rome.agent.DebugOverlay.with_capacity(2048u64),
+        rgba_buf: Vec.filled<u8>(byte_len, 0u8),
+        prev_rgba_buf: Vec.filled<u8>(byte_len, 0u8),
+        png_buf: Vec.with_capacity<u8>(byte_len + 8192u64),
+        has_prev_frame: false,
+        width: w,
+        height: h,
+        cam_half_h: 32.0f32,
+        reticle_x: 8.0f32,
+        reticle_y: 0.0f32,
+        has_last_pick: false,
+        last_pick_x: 0.0f32,
+        last_pick_y: 0.0f32,
+    }
+}
+
+/// Converts a headless `VirtualInput` through the exact same math as the GLFW host loop.
+pub fn virtual_to_player_input(
+    vi: rome.agent.VirtualInput,
+    half_w: f32,
+    half_h: f32,
+) -> (rome.mini.core.PlayerInput, f32, f32) {
+    let mx: i8 = 0i8
+    let my: i8 = 0i8
+    if (vi.key_bits & rome.agent.VKEY_D) != 0u32 { mx = mx + 1i8 }
+    if (vi.key_bits & rome.agent.VKEY_A) != 0u32 { mx = mx - 1i8 }
+    if (vi.key_bits & rome.agent.VKEY_W) != 0u32 { my = my + 1i8 }
+    if (vi.key_bits & rome.agent.VKEY_S) != 0u32 { my = my - 1i8 }
+
+    let aim_x: f32 = vi.mouse_ndc_x * half_w
+    let aim_y: f32 = vi.mouse_ndc_y * half_h
+    let fire: bool = (vi.mouse_buttons & rome.agent.VMOUSE_LEFT) != 0u32
+        || (vi.key_bits & rome.agent.VKEY_SPACE) != 0u32
+    (
+        rome.mini.core.PlayerInput { move_x: mx, move_y: my, fire, aim_x, aim_y },
+        aim_x,
+        aim_y,
+    )
+}
+
+/// Static Input Plugin hook: drives `steps` fixed ticks from `VirtualInput` and logs every tick to `InputLog`.
+pub fn Session.step_virtual_input(
+    mut s: Session,
+    vi: rome.agent.VirtualInput,
+    steps: u64,
+) -> StepResult {
+    let aspect: f32 = s.width.to_f32() / s.height.to_f32()
+    let dt_s: f32 = rome.mini.core.FIXED_DT_S
+    let h: f32 = s.cam_half_h
+    if vi.scroll_y != 0.0f64 {
+        let f: f32 = std.f32.min(std.f32.max(1.0f32 - vi.scroll_y.to_f32() * 0.12f32, 0.7f32), 1.4f32)
+        h = h * f
+    }
+    if (vi.key_bits & (rome.agent.VKEY_Q | rome.agent.VKEY_MINUS)) != 0u32 {
+        h = h * (1.0f32 + 1.2f32 * dt_s * steps.to_f32())
+    }
+    if (vi.key_bits & (rome.agent.VKEY_E | rome.agent.VKEY_PLUS)) != 0u32 {
+        h = h * std.f32.max(1.0f32 - 1.2f32 * dt_s * steps.to_f32(), 0.5f32)
+    }
+    s.cam_half_h = std.f32.min(std.f32.max(h, MINI_CAM_MIN_H), MINI_CAM_MAX_H)
+
+    let half_w: f32 = s.cam_half_h * aspect
+    let (inp, rx, ry) = virtual_to_player_input(vi, half_w, s.cam_half_h)
+    s.reticle_x = rx
+    s.reticle_y = ry
+
+    let payload_buf: [u8; 12] = [0u8; 12]
+    rome.mini.core.pack_player_input(inp, mut payload_buf)
+
+    let t0 = std.perf.now_ns()
+    for _k in 0u64..steps {
+        let _rec: bool = try {
+            s.input_log.push_tick(s.world.clock.tick, rome.mini.core.FIXED_DT_NS, payload_buf)?
+            true
+        } catch {
+            rome.core.InputLogError.TickCapReached { .. } => false,
+            rome.core.InputLogError.BufferFull { .. } => false,
+            rome.core.InputLogError.TickOutOfRange { .. } => false,
+            rome.core.InputLogError.CorruptHeader { .. } => false,
+        }
+        s.world.step_tick(inp)
+    }
+    let elapsed_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+    StepResult {
+        tick: s.world.clock.tick,
+        steps_run: steps,
+        elapsed_us,
+        world_hash: s.world.world_hash(),
+        player_sx: s.world.player.sx,
+        player_sy: s.world.player.sy,
+        player_lx: s.world.player.lx,
+        player_ly: s.world.player.ly,
+        player_hp: s.world.player.hp,
+        kills: s.world.kills,
+        shots_fired: s.world.shots_fired,
+        sector_crossings: s.world.sector_crossings,
+        input_ticks: s.input_log.len(),
+    }
+}
+
+/// Static Overlay Plugin hook: builds dev-only visual debug markers (player radar ring,
+/// chaser collision rings, aim crosshair, last pick marker) — 100% absent in shipping builds!
+priv fn Session.rebuild_overlay_markers(mut s: Session, aspect: f32) -> u64 {
+    s.overlay.clear()
+    if !s.overlay.enabled {
+        return 0u64
+    }
+    let half_h: f32 = s.cam_half_h
+    let cull_w: f32 = half_h * aspect + 6.0f32
+    let cull_h: f32 = half_h + 6.0f32
+
+    // 1) Player 16 m tactical radar ring (soft gold).
+    s.overlay.push_ring(0.0f32, 0.0f32, 16.0f32, 24u32, 0.24f32, 0xCC_40_E0_FFu32)
+
+    // 2) Chaser collision halo rings (bright cyan).
+    let origin = rome.sim.sector.Coord2D.new(s.world.player.sx, s.world.player.sy)
+    let cv = s.world.chasers.cols.view_of()
+    for i in 0u64..cv.sx.len() {
+        let (rx, ry) = rome.sim.sector.Pos2D.relative_to(
+            rome.sim.sector.Pos2D.new(cv.sx[i], cv.sy[i], cv.lx[i], cv.ly[i]),
+            origin,
+            rome.mini.core.SECTOR_SIZE,
+        )
+        let dx: f32 = rx - s.world.player.lx
+        let dy: f32 = ry - s.world.player.ly
+        if std.f32.abs(dx) <= cull_w && std.f32.abs(dy) <= cull_h {
+            s.overlay.push_ring(dx, dy, cv.radius[i] + 0.55f32, 8u32, 0.18f32, 0xDD_FF_FF_40u32)
+        }
+    }
+
+    // 3) Virtual reticle crosshair ring + last pick highlight (magenta).
+    s.overlay.push_ring(s.reticle_x, s.reticle_y, 1.35f32, 8u32, 0.18f32, 0xEE_FF_60_FFu32)
+    if s.has_last_pick {
+        s.overlay.push_ring(s.last_pick_x, s.last_pick_y, 2.2f32, 12u32, 0.25f32, 0xFF_FF_30_FFu32)
+    }
+    s.overlay.circles.len()
+}
+
+/// Disjoint read/write helper so Blood's `[access]` checker proves `w` and `out` never alias.
+priv fn gather_mini_into(
+    w: rome.mini.core.MiniWorld,
+    alpha: f32,
+    aspect: f32,
+    half_h: f32,
+    reticle_x: f32,
+    reticle_y: f32,
+    mut out: Vec<rome.host.Instance2D>,
+) -> u64 {
+    out.clear()
+    rome.mini.core.for_each_mini_visual(w, alpha, aspect, half_h, reticle_x, reticle_y) { x, y, radius, rgba =>
+        if out.len() < 4096u64 {
+            out.push(rome.host.Instance2D { x, y, radius, rgba })
+        }
+    }
+    out.len()
+}
+
+/// Static Visual Plugin hook: gathers shared game visuals + removable `DebugOverlay`,
+/// renders via `Headless Offscreen Vulkan`, computes `PixelStats`, and writes `.png` on demand!
+pub fn Session.capture_frame(
+    mut s: Session,
+    surf: rome.host.SurfaceHandle,
+    alpha: f32,
+    out_path: str,
+) -> CaptureResult needs { rome.host.Gfx, std.sys.Fs } fails { rome.host.Error, std.sys.IoError } {
+    let aspect: f32 = s.width.to_f32() / s.height.to_f32()
+    let half_h: f32 = s.cam_half_h
+    let half_w: f32 = half_h * aspect
+
+    // 1) Shared pure game visuals (exact same emission as shipping `apps/mini_game`!).
+    let game_vis: u64 = gather_mini_into(
+        s.world, alpha, aspect, half_h, s.reticle_x, s.reticle_y, mut s.instances,
+    )
+
+    // 2) Removable DebugOverlay static plugin appended on top (0 bytes in shipping builds).
+    let ov_count: u64 = s.rebuild_overlay_markers(aspect)
+    let ov_view = s.overlay.circles.view_of()
+    for i in 0u64..ov_view.len() {
+        if s.instances.len() < 8192u64 {
+            let c = ov_view[i]
+            s.instances.push(rome.host.Instance2D { x: c.x, y: c.y, radius: c.radius, rgba: c.rgba })
+        }
+    }
+
+    // 3) Offscreen Vulkan GPU draw + RGBA8 readback (`ZERO` GLFW, `ZERO` OS window!).
+    let min_world_r: f32 = (half_h * 2.0f32 / s.height.to_f32()) * 1.2f32
+    let byte_len: u64 = s.width.to_u64() * s.height.to_u64() * 4u64
+    let t_r0 = std.perf.now_ns()
+    let _rc = rome.host.Gfx.render_offscreen_rgba(
+        surf,
+        rome.host.ClearColor.rgba(0.032f32, 0.045f32, 0.068f32, 1.0f32),
+        1.0f32 / half_w,
+        1.0f32 / half_h,
+        min_world_r,
+        s.instances.view_of(),
+        mut s.rgba_buf.slice_mut(0u64, byte_len),
+    )?
+    let render_us: u64 = (std.perf.now_ns() - t_r0) / 1000u64
+
+    // 4) Fast deterministic PixelStats + frame-to-frame pixel diff.
+    let raw = s.rgba_buf.view_of()
+    let bg_r: u8 = if byte_len >= 4u64 { raw[0u64] } else { 0u8 }
+    let bg_g: u8 = if byte_len >= 4u64 { raw[1u64] } else { 0u8 }
+    let bg_b: u8 = if byte_len >= 4u64 { raw[2u64] } else { 0u8 }
+    let stats = rome.agent.analyze_rgba(raw, s.width, s.height, bg_r, bg_g, bg_b, 10u8)
+
+    let diff_px: u64 = if s.has_prev_frame {
+        rome.agent.count_diff_pixels_rgba(s.prev_rgba_buf.view_of(), raw, 4u8)
+    } else {
+        0u64
+    }
+    let prev_sl = s.prev_rgba_buf.slice_mut(0u64, byte_len)
+    for bi in 0u64..byte_len {
+        prev_sl[bi] = raw[bi]
+    }
+    s.has_prev_frame = true
+
+    // 5) Optional pure-Blood PNG save on demand.
+    let encode_us: u64 = 0u64
+    let png_len: u64 = 0u64
+    let saved: str = ""
+    if !out_path.is_empty() {
+        let t_e0 = std.perf.now_ns()
+        if rome.agent.encode_rgba_png(raw, s.width, s.height, mut s.png_buf) {
+            encode_us = (std.perf.now_ns() - t_e0) / 1000u64
+            png_len = s.png_buf.len()
+            std.sys.Fs.write_atomic(out_path, s.png_buf.view_of())?
+            saved = out_path.clone()
+        }
+    }
+
+    CaptureResult {
+        tick: s.world.clock.tick,
+        world_hash: s.world.world_hash(),
+        width: s.width,
+        height: s.height,
+        visible_instances: game_vis,
+        overlay_circles: ov_count,
+        render_us,
+        encode_us,
+        png_bytes: png_len,
+        saved_path: saved,
+        diff_pixels: diff_px,
+        stats,
+    }
+}
+
+/// Static Pick Plugin hook: picks the closest chaser or obstacle near screen NDC `(ndc_x, ndc_y)`.
+pub fn Session.pick_point_ndc(
+    mut s: Session,
+    ndc_x: f32,
+    ndc_y: f32,
+    pick_radius: f32,
+) -> PickResult {
+    let aspect: f32 = s.width.to_f32() / s.height.to_f32()
+    let rel_x: f32 = ndc_x * (s.cam_half_h * aspect)
+    let rel_y: f32 = ndc_y * s.cam_half_h
+    s.has_last_pick = true
+    s.last_pick_x = rel_x
+    s.last_pick_y = rel_y
+
+    let qx: f32 = s.world.player.lx + rel_x
+    let qy: f32 = s.world.player.ly + rel_y
+    let rad: f32 = if pick_radius <= 0.1f32 { 3.0f32 } else { pick_radius }
+    let origin = rome.sim.sector.Coord2D.new(s.world.player.sx, s.world.player.sy)
+
+    let best_dist: f32 = rad + 6.0f32
+    let best_tbl: u32 = 0xFFFFFFFFu32
+    let best_row: u32 = 0u32
+
+    let cv = s.world.chasers.cols.view_of()
+    s.world.chaser_hash.for_each_in_radius(qx, qy, rad + rome.mini.core.CHASER_RADIUS) { loc =>
+        let r = loc.row.to_u64()
+        if r < cv.sx.len() {
+            let (cx, cy) = rome.sim.sector.Pos2D.relative_to(
+                rome.sim.sector.Pos2D.new(cv.sx[r], cv.sy[r], cv.lx[r], cv.ly[r]),
+                origin,
+                rome.mini.core.SECTOR_SIZE,
+            )
+            let dx = cx - qx
+            let dy = cy - qy
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d <= cv.radius[r] + rad && d < best_dist {
+                best_dist = d
+                best_tbl = rome.mini.core.TABLE_CHASERS
+                best_row = loc.row
+            }
+        }
+    }
+
+    let ov = s.world.obstacles.cols.view_of()
+    s.world.obstacle_hash.for_each_in_radius(qx, qy, rad + 5.0f32) { loc =>
+        let r = loc.row.to_u64()
+        if r < ov.sx.len() {
+            let (ox, oy) = rome.sim.sector.Pos2D.relative_to(
+                rome.sim.sector.Pos2D.new(ov.sx[r], ov.sy[r], ov.lx[r], ov.ly[r]),
+                origin,
+                rome.mini.core.SECTOR_SIZE,
+            )
+            let dx = ox - qx
+            let dy = oy - qy
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d <= ov.radius[r] + rad && d < best_dist {
+                best_dist = d
+                best_tbl = rome.mini.core.TABLE_OBSTACLES
+                best_row = loc.row
+            }
+        }
+    }
+
+    let fields: Vec<rome.agent.NamedField> = Vec.new<rome.agent.NamedField>()
+    if best_tbl == rome.mini.core.TABLE_CHASERS {
+        let r = best_row.to_u64()
+        let row_val = rome.mini.core.ChaserRow {
+            sx: cv.sx[r], sy: cv.sy[r], lx: cv.lx[r], ly: cv.ly[r],
+            prev_lx: cv.prev_lx[r], prev_ly: cv.prev_ly[r],
+            vx: cv.vx[r], vy: cv.vy[r], radius: cv.radius[r], hp: cv.hp[r],
+        }
+        ChaserProxy.inspect_fields(ChaserProxy { row: row_val }, mut fields)
+        let ev: Option<rome.agent.EntityView> = if s.world.chasers.entity_at(r) is .Some(e) {
+            .Some(rome.agent.EntityView.from_entity(e))
+        } else {
+            .None
+        }
+        return PickResult {
+            hit: true, entity: ev, table_id: .Some(best_tbl), row: .Some(best_row),
+            rel_x, rel_y, dist: best_dist, fields,
+        }
+    }
+    if best_tbl == rome.mini.core.TABLE_OBSTACLES {
+        let r = best_row.to_u64()
+        let row_val = rome.mini.core.MonolithRow {
+            sx: ov.sx[r], sy: ov.sy[r], lx: ov.lx[r], ly: ov.ly[r],
+            radius: ov.radius[r], kind: ov.kind[r],
+        }
+        MonolithProxy.inspect_fields(MonolithProxy { row: row_val }, mut fields)
+        let ev: Option<rome.agent.EntityView> = if s.world.obstacles.entity_at(r) is .Some(e) {
+            .Some(rome.agent.EntityView.from_entity(e))
+        } else {
+            .None
+        }
+        return PickResult {
+            hit: true, entity: ev, table_id: .Some(best_tbl), row: .Some(best_row),
+            rel_x, rel_y, dist: best_dist, fields,
+        }
+    }
+    PickResult {
+        hit: false, entity: .None, table_id: .None, row: .None,
+        rel_x, rel_y, dist: rad, fields,
+    }
+}
+
+/// Static Bench Plugin hook: benchmarks `ticks` steps + visual gather with alloc/copy audit.
+pub fn Session.run_bench(mut s: Session, ticks: u64, vi: rome.agent.VirtualInput) -> BenchResult {
+    let n: u64 = if ticks == 0u64 { 100u64 } else if ticks > 5000u64 { 5000u64 } else { ticks }
+    let aspect: f32 = s.width.to_f32() / s.height.to_f32()
+    let half_w: f32 = s.cam_half_h * aspect
+    let (inp, rx, ry) = virtual_to_player_input(vi, half_w, s.cam_half_h)
+    let payload_buf: [u8; 12] = [0u8; 12]
+    rome.mini.core.pack_player_input(inp, mut payload_buf)
+
+    let sim_ns: u64 = 0u64
+    let gather_ns: u64 = 0u64
+    let allocs: u64 = 0u64
+    let copies: u64 = 0u64
+    let last_vis: u64 = 0u64
+
+    for _k in 0u64..n {
+        let _rec: bool = try {
+            s.input_log.push_tick(s.world.clock.tick, rome.mini.core.FIXED_DT_NS, payload_buf)?
+            true
+        } catch {
+            rome.core.InputLogError.TickCapReached { .. } => false,
+            rome.core.InputLogError.BufferFull { .. } => false,
+            rome.core.InputLogError.TickOutOfRange { .. } => false,
+            rome.core.InputLogError.CorruptHeader { .. } => false,
+        }
+        let p_sim = rome.core.PerfProbe.start()
+        s.world.step_tick(inp)
+        let d_sim = p_sim.stop()
+        sim_ns = sim_ns.wrapping_add(d_sim.elapsed_ns)
+        allocs = allocs.wrapping_add(d_sim.heap_allocs)
+        copies = copies.wrapping_add(d_sim.buffer_copies)
+
+        let p_g = rome.core.PerfProbe.start()
+        last_vis = gather_mini_into(s.world, 1.0f32, aspect, s.cam_half_h, rx, ry, mut s.instances)
+        let d_g = p_g.stop()
+        gather_ns = gather_ns.wrapping_add(d_g.elapsed_ns)
+        allocs = allocs.wrapping_add(d_g.heap_allocs)
+        copies = copies.wrapping_add(d_g.buffer_copies)
+    }
+    let sim_us = sim_ns / 1000u64
+    let gather_us = gather_ns / 1000u64
+    BenchResult {
+        ticks: n,
+        sim_us_total: sim_us,
+        gather_us_total: gather_us,
+        sim_us_per_tick: sim_us.to_f32() / n.to_f32(),
+        gather_us_per_tick: gather_us.to_f32() / n.to_f32(),
+        heap_allocs: allocs,
+        buffer_copies: copies,
+        visible_instances: last_vis,
+    }
+}
+
+/// Replays ALL recorded virtual inputs from `s.input_log` on a fresh `MiniWorld` and proves
+/// `100%` bit-identical determinism against the live session!
+pub fn Session.verify_replay(
+    s: Session,
+) -> ReplayResult fails { rome.core.TableError, rome.core.InputLogError } {
+    let w_rep = rome.mini.core.MiniWorld.new(s.seed)?
+    let n: u64 = s.input_log.len()
+    for t in 0u64..n {
+        let payload = s.input_log.payload_at(t)?
+        let inp = rome.mini.core.unpack_player_input(payload)
+        w_rep.step_tick(inp)
+    }
+    let h_live = s.world.world_hash()
+    let h_rep = w_rep.world_hash()
+    let bit_id = h_live == h_rep
+    ReplayResult {
+        ok: bit_id && w_rep.kills == s.world.kills && w_rep.sector_crossings == s.world.sector_crossings,
+        bit_identical: bit_id,
+        replayed_ticks: n,
+        live_hash: h_live,
+        replay_hash: h_rep,
+        live_kills: s.world.kills,
+        replay_kills: w_rep.kills,
+        live_crossings: s.world.sector_crossings,
+        replay_crossings: w_rep.sector_crossings,
+    }
+}
+
+priv fn parse_virtual_input(cur: std.json.Cursor) -> rome.agent.VirtualInput fails { std.json.Bad } {
+    let kb: u32 = cur.i64_or("key_bits", 0i64)?.to_u32()
+    if cur.get_field("keys")? is .Some(kc) {
+        kb = kb | rome.agent.parse_key_bits(kc.as_str()?)
+    }
+    let mb: u32 = cur.i64_or("mouse_buttons", 0i64)?.to_u32()
+    if cur.bool_or("fire", false)? {
+        mb = mb | rome.agent.VMOUSE_LEFT
+    }
+    let ndc_x: f32 = cur.f64_or("mouse_ndc_x", 0.35f64)?.to_f32()
+    let ndc_y: f32 = cur.f64_or("mouse_ndc_y", 0.0f64)?.to_f32()
+    let scroll: f64 = cur.f64_or("scroll_y", 0.0f64)?
+    rome.agent.VirtualInput {
+        key_bits: kb,
+        mouse_ndc_x: ndc_x,
+        mouse_ndc_y: ndc_y,
+        mouse_buttons: mb,
+        scroll_y: scroll,
+    }
+}
+
+/// Synchronous NDJSON JSON-RPC 2.0 dispatcher for autonomous headless agent sessions.
+pub fn Session.handle_rpc(
+    mut s: Session,
+    surf: rome.host.SurfaceHandle,
+    req: rome.agent.RpcRequest,
+) -> str needs { rome.host.Gfx, std.sys.Fs } {
+    let p_bytes: [u8] = req.params_json
+    let cur = std.json.Cursor.new(p_bytes)
+
+    if req.method == "inspect" {
+        let mf: Vec<rome.agent.FieldSchema> = Vec.new<rome.agent.FieldSchema>()
+        MonolithProxy.field_schemas(mut mf)
+        let cf: Vec<rome.agent.FieldSchema> = Vec.new<rome.agent.FieldSchema>()
+        ChaserProxy.field_schemas(mut cf)
+        let bf: Vec<rome.agent.FieldSchema> = Vec.new<rome.agent.FieldSchema>()
+        BoltProxy.field_schemas(mut bf)
+        let tables: Vec<rome.agent.TableSchema> = [
+            rome.agent.TableSchema {
+                table_id: rome.mini.core.TABLE_OBSTACLES,
+                table_name: "obstacles",
+                row_type: MonolithProxy.type_name(),
+                live_count: s.world.obstacles.len(),
+                fields: mf,
+            },
+            rome.agent.TableSchema {
+                table_id: rome.mini.core.TABLE_CHASERS,
+                table_name: "chasers",
+                row_type: ChaserProxy.type_name(),
+                live_count: s.world.chasers.len(),
+                fields: cf,
+            },
+            rome.agent.TableSchema {
+                table_id: rome.mini.core.TABLE_PROJECTILES,
+                table_name: "projectiles",
+                row_type: BoltProxy.type_name(),
+                live_count: s.world.projectiles.len(),
+                fields: bf,
+            },
+        ]
+        let res = InspectResult {
+            seed: s.seed,
+            tick: s.world.clock.tick,
+            world_hash: s.world.world_hash(),
+            player_sx: s.world.player.sx,
+            player_sy: s.world.player.sy,
+            player_lx: s.world.player.lx,
+            player_ly: s.world.player.ly,
+            player_hp: s.world.player.hp,
+            kills: s.world.kills,
+            shots_fired: s.world.shots_fired,
+            sector_crossings: s.world.sector_crossings,
+            obstacles: s.world.obstacles.len(),
+            chasers: s.world.chasers.len(),
+            projectiles: s.world.projectiles.len(),
+            input_ticks: s.input_log.len(),
+            overlay_enabled: s.overlay.enabled,
+            cam_half_h: s.cam_half_h,
+            tables,
+        }
+        return rome.agent.format_rpc_ok(req.id, std.json.encode(res))
+    }
+
+    if req.method == "step_input" {
+        return try {
+            let vi = parse_virtual_input(cur)?
+            let steps: u64 = cur.i64_or("steps", 1i64)?.to_u64()
+            let clamped: u64 = if steps == 0u64 { 1u64 } else if steps > 2000u64 { 2000u64 } else { steps }
+            let res = s.step_virtual_input(vi, clamped)
+            rome.agent.format_rpc_ok(req.id, std.json.encode(res))
+        } catch {
+            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid step_input params"),
+        }
+    }
+
+    if req.method == "capture_frame" {
+        return try {
+            let alpha: f32 = cur.f64_or("alpha", 1.0f64)?.to_f32()
+            let out_path: str = if cur.get_field("out_path")? is .Some(pc) { pc.as_str()? } else { "" }
+            let res = s.capture_frame(surf, alpha, out_path)?
+            rome.agent.format_rpc_ok(req.id, std.json.encode(res))
+        } catch {
+            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid capture_frame params"),
+            rome.host.Error.InitFailed {} => rome.agent.format_rpc_err(req.id, -32000i64, "offscreen gpu init failed"),
+            rome.host.Error.PresentFailed { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "offscreen gpu render failed"),
+            std.sys.IoError { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "failed to write png"),
+        }
+    }
+
+    if req.method == "overlay" {
+        return try {
+            let en = cur.bool_or("enabled", !s.overlay.enabled)?
+            s.overlay.enabled = en
+            rome.agent.format_rpc_ok(req.id, std.json.encode(OverlayResult { enabled: s.overlay.enabled }))
+        } catch {
+            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid overlay params"),
+        }
+    }
+
+    if req.method == "set_zoom" {
+        return try {
+            let h = cur.f64_or("half_height", 32.0f64)?.to_f32()
+            s.cam_half_h = std.f32.min(std.f32.max(h, MINI_CAM_MIN_H), MINI_CAM_MAX_H)
+            rome.agent.format_rpc_ok(req.id, std.json.encode(ZoomResult { cam_half_h: s.cam_half_h }))
+        } catch {
+            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid set_zoom params"),
+        }
+    }
+
+    if req.method == "pick_point" {
+        return try {
+            let nx = cur.f64_or("ndc_x", 0.0f64)?.to_f32()
+            let ny = cur.f64_or("ndc_y", 0.0f64)?.to_f32()
+            let rad = cur.f64_or("radius", 3.0f64)?.to_f32()
+            let res = s.pick_point_ndc(nx, ny, rad)
+            rome.agent.format_rpc_ok(req.id, std.json.encode(res))
+        } catch {
+            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid pick_point params"),
+        }
+    }
+
+    if req.method == "bench_ticks" {
+        return try {
+            let ticks = cur.i64_or("ticks", 200i64)?.to_u64()
+            let vi = parse_virtual_input(cur)?
+            let res = s.run_bench(ticks, vi)
+            rome.agent.format_rpc_ok(req.id, std.json.encode(res))
+        } catch {
+            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid bench_ticks params"),
+        }
+    }
+
+    if req.method == "verify_replay" {
+        return try {
+            let res = s.verify_replay()?
+            rome.agent.format_rpc_ok(req.id, std.json.encode(res))
+        } catch {
+            rome.core.TableError.InvalidTable { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay table error"),
+            rome.core.TableError.RowOutOfBounds { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay table error"),
+            rome.core.TableError.SpawnRejected { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay table error"),
+            rome.core.TableError.RowCountMismatch { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay table error"),
+            rome.core.InputLogError.TickCapReached { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay input log error"),
+            rome.core.InputLogError.BufferFull { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay input log error"),
+            rome.core.InputLogError.TickOutOfRange { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay input log error"),
+            rome.core.InputLogError.CorruptHeader { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay input log error"),
+        }
+    }
+
+    if req.method == "reset" {
+        return try {
+            let new_seed = cur.i64_or("seed", s.seed.to_i64())?.to_u64()
+            s.seed = new_seed
+            s.world = rome.mini.core.MiniWorld.new(new_seed)?
+            s.input_log.clear()
+            s.has_prev_frame = false
+            s.has_last_pick = false
+            rome.agent.format_rpc_ok(req.id, "{\"reset\":true,\"seed\":${new_seed}}")
+        } catch {
+            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid reset params"),
+            rome.core.TableError.InvalidTable { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "reset table error"),
+            rome.core.TableError.RowOutOfBounds { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "reset table error"),
+            rome.core.TableError.SpawnRejected { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "reset table error"),
+            rome.core.TableError.RowCountMismatch { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "reset table error"),
+        }
+    }
+
+    rome.agent.format_rpc_err(req.id, -32601i64, "method not found: ${req.method}")
+}
+
+/// Autonomous headless dev binary (`apps/mini_dev` — ZERO OS window, Offscreen Vulkan + stdio JSON-RPC).
+pub fn main() -> u8 {
+    let ok: bool = provide { std.sys.SystemStdio, std.sys.SystemFs, rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            try {
+                let session = Session.new(0x524F4D45u64, DEFAULT_WIDTH, DEFAULT_HEIGHT)?
+                let surf = rome.host.Gfx.open_offscreen(session.width, session.height)?
+                let _handled = rome.agent.serve_stdio_ndjson() { req =>
+                    session.handle_rpc(surf, req)
+                }?
+                rome.host.Gfx.close(surf)
+                true
+            } catch {
+                rome.host.Error.InitFailed {} => false,
+                rome.host.Error.PresentFailed { .. } => false,
+                std.sys.IoError { .. } => false,
+                rome.core.TableError.InvalidTable { .. } => false,
+                rome.core.TableError.RowOutOfBounds { .. } => false,
+                rome.core.TableError.SpawnRejected { .. } => false,
+                rome.core.TableError.RowCountMismatch { .. } => false,
+            }
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}

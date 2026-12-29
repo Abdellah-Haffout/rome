@@ -43,6 +43,11 @@ priv fn panic_fallback() -> AgentSession {
         n_sectors: 1u32,
         statics_per_sector: 1u32,
         n_dynamics: 1u32,
+        vis_instances: Vec.new<rome.host.Instance2D>(),
+        rgba_buf: Vec.new<u8>(),
+        png_buf: Vec.new<u8>(),
+        off_width: 64u32,
+        off_height: 64u32,
     }
 }
 

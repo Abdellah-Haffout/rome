@@ -519,3 +519,70 @@ test "hash2d reports dropped_count when points exceed entry_cap and resets on be
     assert g.dropped_count() == 0u64
 }
 
+test "hash2d DDA ray traversal matches brute-force circle raycast oracle across diagonal and boundary rays" {
+    let n: u64 = 256u64
+    let xs: Vec<f32> = Vec.with_capacity<f32>(n)
+    let ys: Vec<f32> = Vec.with_capacity<f32>(n)
+    let rs: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u32..256u32 {
+        let e = rome.core.Entity.new(i, 1u32)
+        xs.push(rome.core.rand_f32_range(0xDDA1u64, 0u64, e, 0u64, -200.0f32, 200.0f32))
+        ys.push(rome.core.rand_f32_range(0xDDA1u64, 0u64, e, 1u64, -200.0f32, 200.0f32))
+        rs.push(rome.core.rand_f32_range(0xDDA1u64, 0u64, e, 2u64, 0.5f32, 3.5f32))
+    }
+    let g = rome.sim.hash2d.HashGrid.with_capacity(
+        rome.sim.hash2d.Config { cell_size: 16.0f32, bucket_count: 512u32 },
+        256u32,
+    )
+    g.begin_build()
+    g.count_points(xs.view_of(), ys.view_of())
+    g.finish_counts()
+    g.scatter_points(0u32, 0u32, xs.view_of(), ys.view_of())
+
+    let xv = xs.view_of()
+    let yv = ys.view_of()
+    let rv = rs.view_of()
+
+    // Test 32 diverse rays (positive/negative diagonal, steep, shallow, axis-aligned).
+    for r_i in 0u32..32u32 {
+        let re = rome.core.Entity.new(r_i, 3u32)
+        let ox = rome.core.rand_f32_range(0xDDA2u64, 0u64, re, 0u64, -220.0f32, 220.0f32)
+        let oy = rome.core.rand_f32_range(0xDDA2u64, 0u64, re, 1u64, -220.0f32, 220.0f32)
+        let ang = rome.core.rand_f32_range(0xDDA2u64, 0u64, re, 2u64, 0.0f32, 6.2831853f32)
+        let ray = Ray2D.new(ox, oy, std.f32.cos(ang), std.f32.sin(ang), 450.0f32)
+
+        let oracle_t: f32 = ray.max_dist
+        let oracle_loc: Option<rome.core.Location> = .None
+        for i in 0u64..n {
+            let loc = rome.core.Location.new(0u32, i.to_u32())
+            let b = Bounds2D.Circle { cx: xv[i], cy: yv[i], radius: rv[i] }
+            if intersect_ray_bounds_2d(ray, b, loc, oracle_t) is .Some(h) {
+                if h.dist < oracle_t {
+                    oracle_t = h.dist
+                    oracle_loc = .Some(loc)
+                }
+            }
+        }
+
+        let dda_t: f32 = ray.max_dist
+        let dda_loc: Option<rome.core.Location> = .None
+        g.for_each_along_ray_dda(ray.ox, ray.oy, ray.dx, ray.dy, ray.max_dist, 4.0f32) { loc =>
+            let idx = loc.row.to_u64()
+            if idx < n {
+                let b = Bounds2D.Circle { cx: xv[idx], cy: yv[idx], radius: rv[idx] }
+                if intersect_ray_bounds_2d(ray, b, loc, dda_t) is .Some(h) {
+                    if h.dist < dda_t {
+                        dda_t = h.dist
+                        dda_loc = .Some(loc)
+                    }
+                }
+            }
+        }
+
+        assert dda_loc == oracle_loc
+        if dda_loc.is_some() {
+            assert std.f32.abs(dda_t - oracle_t) < 0.001f32
+        }
+    }
+}
+

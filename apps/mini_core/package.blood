@@ -1,0 +1,9 @@
+Package {
+    name: "rome.mini.core"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "rome.core", caps: [] }
+        Dep { name: "rome.sim", caps: [] }
+    ]
+}

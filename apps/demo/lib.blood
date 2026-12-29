@@ -10,17 +10,10 @@ pub const FIXED_DT_NS: u64 = 16666667u64
 pub const FIXED_DT_S: f32 = 0.016666667f32
 pub const MAX_SIM_SUBSTEPS: u32 = 4u32
 /// Max HashGrid AABB cell count before falling back to linear chunk scan (prevents Zoom-Out trap!).
-pub const HASH_AABB_MAX_CELLS: u64 = 2048u64
+pub const HASH_AABB_MAX_CELLS: u64 = 4096u64
 pub const CAM_MIN_HALF_H: f32 = 24.0f32
 pub const CAM_MAX_HALF_H: f32 = 9500.0f32
 pub const FRUSTUM_MARGIN: f32 = 48.0f32
-
-priv const COL_SKYSCRAPER: u32 = 0xDC_C4_80_4Au32
-priv const COL_BUILDING: u32 = 0xD7_BC_9A_74u32
-priv const COL_TREE: u32 = 0xD7_76_A8_3Au32
-priv const COL_PROP: u32 = 0xB9_98_8C_80u32
-priv const COL_ACTOR_FAST: u32 = 0xF5_4C_8A_FFu32
-priv const COL_ACTOR_NORM: u32 = 0xEB_5C_D0_FFu32
 
 pub struct DemoApp {
     pub world: demo.game.OpenWorld,
@@ -105,21 +98,8 @@ pub fn DemoApp.update_camera(mut app: DemoApp, ps: rome.host.PollState, dt_s: f3
     app.camera.half_height = std.f32.min(std.f32.max(h, CAM_MIN_HALF_H), CAM_MAX_HALF_H)
 }
 
-@inline
-priv fn static_color_for_radius(r: f32) -> u32 {
-    if r >= 30.0f32 {
-        COL_SKYSCRAPER
-    } else if r >= 10.0f32 {
-        COL_BUILDING
-    } else if r >= 2.0f32 {
-        COL_TREE
-    } else {
-        COL_PROP
-    }
-}
-
 /// Disjoint read/write kernel so Blood's `[access]` checker proves `world` (read-only) and
-/// `out` (`mut`) never alias with zero overhead.
+/// `out` (`mut`) never alias with zero overhead; delegates to shared `demo.game.for_each_open_world_visual`.
 @inline(never)
 pub fn gather_open_world_instances(
     world: demo.game.OpenWorld,
@@ -130,118 +110,20 @@ pub fn gather_open_world_instances(
     mut out: Vec<rome.host.Instance2D>,
 ) -> (u64, bool) {
     out.clear()
-
-    let cam_x: f64 = camera.x
-    let cam_y: f64 = camera.y
-    let half_h: f64 = camera.half_height.to_f64()
-    let half_w: f64 = half_h * aspect.to_f64()
-    let min_x: f32 = (cam_x - half_w).to_f32() - FRUSTUM_MARGIN
-    let max_x: f32 = (cam_x + half_w).to_f32() + FRUSTUM_MARGIN
-    let min_y: f32 = (cam_y - half_h).to_f32() - FRUSTUM_MARGIN
-    let max_y: f32 = (cam_y + half_h).to_f32() + FRUSTUM_MARGIN
-
-    // 1) Multi-scale statics via 2-level TLAS/BLAS frustum AABB cull (`~18 µs`).
-    let sv = world.statics.cols.view_of()
-    let s_len: u64 = sv.x.len()
-    if sv.y.len() >= s_len && sv.radius.len() >= s_len {
-        world.static_tlas.for_each_in_aabb(
-            world.sector_blases.view_of(),
-            min_x,
-            min_y,
-            max_x,
-            max_y,
-        ) { loc =>
-            let r: u64 = loc.row.to_u64()
-            if r < s_len && out.len() < rome.host.MAX_INSTANCES {
-                let rad: f32 = sv.radius[r]
-                let rx: f32 = (sv.x[r].to_f64() - cam_x).to_f32()
-                let ry: f32 = (sv.y[r].to_f64() - cam_y).to_f32()
-                out.push(rome.host.Instance2D {
-                    x: rx,
-                    y: ry,
-                    radius: rad,
-                    rgba: static_color_for_radius(rad),
-                })
-            }
+    let use_linear: bool = demo.game.for_each_open_world_visual(
+        world,
+        camera.x,
+        camera.y,
+        camera.half_height,
+        aspect,
+        paused,
+        alpha,
+        FIXED_DT_S,
+    ) { x, y, radius, rgba =>
+        if out.len() < rome.host.MAX_INSTANCES {
+            out.push(rome.host.Instance2D { x, y, radius, rgba })
         }
     }
-
-    // 2) Dynamics: choose HashGrid AABB when zoomed in (`nx * ny <= 2048`), else linear chunk scan!
-    let inv_cell: f32 = 1.0f32 / demo.game.OW_HASH_CELL_SIZE
-    let cx0: i64 = std.f32.floor(min_x * inv_cell).to_i64()
-    let cx1: i64 = std.f32.floor(max_x * inv_cell).to_i64()
-    let cy0: i64 = std.f32.floor(min_y * inv_cell).to_i64()
-    let cy1: i64 = std.f32.floor(max_y * inv_cell).to_i64()
-    let nx: u64 = if cx1 >= cx0 { (cx1 - cx0).to_u64().wrapping_add(1u64) } else { 1u64 }
-    let ny: u64 = if cy1 >= cy0 { (cy1 - cy0).to_u64().wrapping_add(1u64) } else { 1u64 }
-    let use_linear: bool =
-        nx > HASH_AABB_MAX_CELLS || ny > HASH_AABB_MAX_CELLS || nx.wrapping_mul(ny) > HASH_AABB_MAX_CELLS
-
-    let back_dt: f32 = if paused { 0.0f32 } else { (1.0f32 - alpha) * FIXED_DT_S }
-    let chunks = world.dynamics.chunks_view()
-    let n_chunks: u64 = chunks.len()
-
-    if !use_linear {
-        world.dyn_hash.for_each_in_aabb(min_x, min_y, max_x, max_y) { loc =>
-            if out.len() < rome.host.MAX_INSTANCES {
-                let r: u64 = loc.row.to_u64()
-                let ci: u64 = r >> rome.core.CHUNK_SHIFT
-                let lane: u64 = r & rome.core.CHUNK_MASK
-                if ci < n_chunks {
-                    let dv = chunks[ci].cols.view_of()
-                    if lane < dv.x.len()
-                        && lane < dv.y.len()
-                        && lane < dv.vx.len()
-                        && lane < dv.vy.len()
-                        && lane < dv.radius.len()
-                    {
-                        let vx: f32 = dv.vx[lane]
-                        let vy: f32 = dv.vy[lane]
-                        let wx: f32 = std.f32.fma(-vx, back_dt, dv.x[lane])
-                        let wy: f32 = std.f32.fma(-vy, back_dt, dv.y[lane])
-                        if wx >= min_x && wx <= max_x && wy >= min_y && wy <= max_y {
-                            let speed2: f32 = vx * vx + vy * vy
-                            let col: u32 = if speed2 >= 100.0f32 { COL_ACTOR_FAST } else { COL_ACTOR_NORM }
-                            out.push(rome.host.Instance2D {
-                                x: (wx.to_f64() - cam_x).to_f32(),
-                                y: (wy.to_f64() - cam_y).to_f32(),
-                                radius: dv.radius[lane],
-                                rgba: col,
-                            })
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        for ci in 0u64..n_chunks {
-            let dv = chunks[ci].cols.view_of()
-            let n: u64 = dv.x.len()
-            if dv.y.len() < n || dv.vx.len() < n || dv.vy.len() < n || dv.radius.len() < n {
-                continue
-            }
-            for li in 0u64..n {
-                if out.len() >= rome.host.MAX_INSTANCES {
-                    break
-                }
-                let vx: f32 = dv.vx[li]
-                let vy: f32 = dv.vy[li]
-                let wx: f32 = std.f32.fma(-vx, back_dt, dv.x[li])
-                let wy: f32 = std.f32.fma(-vy, back_dt, dv.y[li])
-                if wx >= min_x && wx <= max_x && wy >= min_y && wy <= max_y {
-                    let speed2: f32 = vx * vx + vy * vy
-                    let col: u32 = if speed2 >= 100.0f32 { COL_ACTOR_FAST } else { COL_ACTOR_NORM }
-                    out.push(rome.host.Instance2D {
-                        x: (wx.to_f64() - cam_x).to_f32(),
-                        y: (wy.to_f64() - cam_y).to_f32(),
-                        radius: dv.radius[li],
-                        rgba: col,
-                    })
-                }
-            }
-        }
-    }
-
     (out.len(), use_linear)
 }
 

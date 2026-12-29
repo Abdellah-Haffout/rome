@@ -16,6 +16,7 @@ _Static_assert(sizeof(RomeInstance2D) == 16u, "RomeInstance2D must be exactly 16
 static int g_glfw_refcount = 0;
 
 typedef struct RomeGfxContext {
+    int is_offscreen;
     int glfw_ref_held;
     GLFWwindow *window;
     VkInstance instance;
@@ -40,6 +41,19 @@ typedef struct RomeGfxContext {
     VkFramebuffer *framebuffers;
     // Indexed by acquired `image_index` (sized to `image_count`) per Vulkan sync spec.
     VkSemaphore *render_finished;
+
+    // Headless offscreen target (ZERO GLFW/Swapchain; shares `render_pass`, `pipeline`, `inst_buf`).
+    uint32_t off_width;
+    uint32_t off_height;
+    VkFormat off_format;
+    VkImage off_image;
+    VkDeviceMemory off_image_mem;
+    VkImageView off_image_view;
+    VkFramebuffer off_framebuffer;
+    VkBuffer readback_buf;
+    VkDeviceMemory readback_mem;
+    void *readback_mapped;
+    VkDeviceSize readback_size;
 
     // 2D instanced SDF pipeline (built once with dynamic viewport/scissor; zero vertex buffer).
     VkPipelineLayout pipeline_layout;
@@ -199,6 +213,30 @@ static int device_has_swapchain_ext(VkPhysicalDevice dev) {
     return found;
 }
 
+static int find_graphics_family_only(VkPhysicalDevice dev, uint32_t *out_gfx) {
+    uint32_t count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(dev, &count, NULL);
+    if (count == 0) return 0;
+
+    VkQueueFamilyProperties *props = (VkQueueFamilyProperties *)calloc(count, sizeof(*props));
+    if (!props) return 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(dev, &count, props);
+
+    int found = 0;
+    uint32_t gfx = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (props[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+            gfx = i;
+            found = 1;
+            break;
+        }
+    }
+    free(props);
+    if (!found) return 0;
+    *out_gfx = gfx;
+    return 1;
+}
+
 static int pick_physical_device(RomeGfxContext *ctx) {
     uint32_t count = 0;
     if (vkEnumeratePhysicalDevices(ctx->instance, &count, NULL) != VK_SUCCESS || count == 0) {
@@ -217,13 +255,18 @@ static int pick_physical_device(RomeGfxContext *ctx) {
 
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t gfx = 0, present = 0;
-        if (!device_has_swapchain_ext(devs[i])) continue;
-        if (!find_queue_families(devs[i], ctx->surface, &gfx, &present)) continue;
+        if (ctx->is_offscreen) {
+            if (!find_graphics_family_only(devs[i], &gfx)) continue;
+            present = gfx;
+        } else {
+            if (!device_has_swapchain_ext(devs[i])) continue;
+            if (!find_queue_families(devs[i], ctx->surface, &gfx, &present)) continue;
 
-        uint32_t fmt_count = 0, mode_count = 0;
-        vkGetPhysicalDeviceSurfaceFormatsKHR(devs[i], ctx->surface, &fmt_count, NULL);
-        vkGetPhysicalDeviceSurfacePresentModesKHR(devs[i], ctx->surface, &mode_count, NULL);
-        if (fmt_count == 0 || mode_count == 0) continue;
+            uint32_t fmt_count = 0, mode_count = 0;
+            vkGetPhysicalDeviceSurfaceFormatsKHR(devs[i], ctx->surface, &fmt_count, NULL);
+            vkGetPhysicalDeviceSurfacePresentModesKHR(devs[i], ctx->surface, &mode_count, NULL);
+            if (fmt_count == 0 || mode_count == 0) continue;
+        }
 
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(devs[i], &props);
@@ -744,6 +787,322 @@ static int recreate_swapchain(RomeGfxContext *ctx) {
     return create_swapchain_resources(ctx);
 }
 
+static void destroy_offscreen_resources(RomeGfxContext *ctx) {
+    if (!ctx || ctx->device == VK_NULL_HANDLE) return;
+    if (ctx->off_framebuffer != VK_NULL_HANDLE) {
+        vkDestroyFramebuffer(ctx->device, ctx->off_framebuffer, NULL);
+        ctx->off_framebuffer = VK_NULL_HANDLE;
+    }
+    if (ctx->off_image_view != VK_NULL_HANDLE) {
+        vkDestroyImageView(ctx->device, ctx->off_image_view, NULL);
+        ctx->off_image_view = VK_NULL_HANDLE;
+    }
+    if (ctx->off_image != VK_NULL_HANDLE) {
+        vkDestroyImage(ctx->device, ctx->off_image, NULL);
+        ctx->off_image = VK_NULL_HANDLE;
+    }
+    if (ctx->off_image_mem != VK_NULL_HANDLE) {
+        vkFreeMemory(ctx->device, ctx->off_image_mem, NULL);
+        ctx->off_image_mem = VK_NULL_HANDLE;
+    }
+    if (ctx->readback_mapped != NULL && ctx->readback_mem != VK_NULL_HANDLE) {
+        vkUnmapMemory(ctx->device, ctx->readback_mem);
+        ctx->readback_mapped = NULL;
+    }
+    if (ctx->readback_buf != VK_NULL_HANDLE) {
+        vkDestroyBuffer(ctx->device, ctx->readback_buf, NULL);
+        ctx->readback_buf = VK_NULL_HANDLE;
+    }
+    if (ctx->readback_mem != VK_NULL_HANDLE) {
+        vkFreeMemory(ctx->device, ctx->readback_mem, NULL);
+        ctx->readback_mem = VK_NULL_HANDLE;
+    }
+    ctx->readback_size = 0;
+}
+
+static VkFormat choose_offscreen_format(VkPhysicalDevice phys) {
+    VkFormatFeatureFlags need =
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(phys, VK_FORMAT_R8G8B8A8_SRGB, &fp);
+    if ((fp.optimalTilingFeatures & need) == need) {
+        return VK_FORMAT_R8G8B8A8_SRGB;
+    }
+    return VK_FORMAT_R8G8B8A8_UNORM;
+}
+
+static int create_offscreen_resources(RomeGfxContext *ctx, uint32_t width, uint32_t height) {
+    ctx->off_width = width > 0u ? width : 640u;
+    ctx->off_height = height > 0u ? height : 360u;
+    ctx->off_format = choose_offscreen_format(ctx->phys_device);
+    ctx->readback_size = (VkDeviceSize)ctx->off_width * (VkDeviceSize)ctx->off_height * 4u;
+
+    VkImageCreateInfo img_ci;
+    memset(&img_ci, 0, sizeof(img_ci));
+    img_ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    img_ci.imageType = VK_IMAGE_TYPE_2D;
+    img_ci.format = ctx->off_format;
+    img_ci.extent.width = ctx->off_width;
+    img_ci.extent.height = ctx->off_height;
+    img_ci.extent.depth = 1u;
+    img_ci.mipLevels = 1u;
+    img_ci.arrayLayers = 1u;
+    img_ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    img_ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    img_ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    img_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    img_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(ctx->device, &img_ci, NULL, &ctx->off_image) != VK_SUCCESS) {
+        return 0;
+    }
+
+    VkMemoryRequirements img_req;
+    vkGetImageMemoryRequirements(ctx->device, ctx->off_image, &img_req);
+    uint32_t img_mem_idx = 0;
+    if (!find_memory_type(ctx->phys_device, img_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &img_mem_idx)) {
+        return 0;
+    }
+    VkMemoryAllocateInfo img_ai;
+    memset(&img_ai, 0, sizeof(img_ai));
+    img_ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    img_ai.allocationSize = img_req.size;
+    img_ai.memoryTypeIndex = img_mem_idx;
+    if (vkAllocateMemory(ctx->device, &img_ai, NULL, &ctx->off_image_mem) != VK_SUCCESS) {
+        return 0;
+    }
+    if (vkBindImageMemory(ctx->device, ctx->off_image, ctx->off_image_mem, 0) != VK_SUCCESS) {
+        return 0;
+    }
+
+    VkImageViewCreateInfo iv_ci;
+    memset(&iv_ci, 0, sizeof(iv_ci));
+    iv_ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    iv_ci.image = ctx->off_image;
+    iv_ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    iv_ci.format = ctx->off_format;
+    iv_ci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    iv_ci.subresourceRange.baseMipLevel = 0u;
+    iv_ci.subresourceRange.levelCount = 1u;
+    iv_ci.subresourceRange.baseArrayLayer = 0u;
+    iv_ci.subresourceRange.layerCount = 1u;
+    if (vkCreateImageView(ctx->device, &iv_ci, NULL, &ctx->off_image_view) != VK_SUCCESS) {
+        return 0;
+    }
+
+    VkAttachmentDescription color_att;
+    memset(&color_att, 0, sizeof(color_att));
+    color_att.format = ctx->off_format;
+    color_att.samples = VK_SAMPLE_COUNT_1_BIT;
+    color_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color_att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    color_att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    color_att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    color_att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+    VkAttachmentReference color_ref;
+    color_ref.attachment = 0u;
+    color_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkSubpassDescription subpass;
+    memset(&subpass, 0, sizeof(subpass));
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1u;
+    subpass.pColorAttachments = &color_ref;
+
+    VkSubpassDependency deps[2];
+    memset(deps, 0, sizeof(deps));
+    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    deps[0].dstSubpass = 0u;
+    deps[0].srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+    deps[1].srcSubpass = 0u;
+    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[1].dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
+    VkRenderPassCreateInfo rp_ci;
+    memset(&rp_ci, 0, sizeof(rp_ci));
+    rp_ci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rp_ci.attachmentCount = 1u;
+    rp_ci.pAttachments = &color_att;
+    rp_ci.subpassCount = 1u;
+    rp_ci.pSubpasses = &subpass;
+    rp_ci.dependencyCount = 2u;
+    rp_ci.pDependencies = deps;
+    if (vkCreateRenderPass(ctx->device, &rp_ci, NULL, &ctx->render_pass) != VK_SUCCESS) {
+        return 0;
+    }
+
+    if (!create_inst2d_pipeline(ctx)) {
+        return 0;
+    }
+
+    VkFramebufferCreateInfo fb_ci;
+    memset(&fb_ci, 0, sizeof(fb_ci));
+    fb_ci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fb_ci.renderPass = ctx->render_pass;
+    fb_ci.attachmentCount = 1u;
+    fb_ci.pAttachments = &ctx->off_image_view;
+    fb_ci.width = ctx->off_width;
+    fb_ci.height = ctx->off_height;
+    fb_ci.layers = 1u;
+    if (vkCreateFramebuffer(ctx->device, &fb_ci, NULL, &ctx->off_framebuffer) != VK_SUCCESS) {
+        return 0;
+    }
+
+    VkBufferCreateInfo rb_ci;
+    memset(&rb_ci, 0, sizeof(rb_ci));
+    rb_ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    rb_ci.size = ctx->readback_size;
+    rb_ci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    rb_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(ctx->device, &rb_ci, NULL, &ctx->readback_buf) != VK_SUCCESS) {
+        return 0;
+    }
+
+    VkMemoryRequirements rb_req;
+    vkGetBufferMemoryRequirements(ctx->device, ctx->readback_buf, &rb_req);
+    uint32_t rb_mem_idx = 0;
+    VkMemoryPropertyFlags cached_flags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+        VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    VkMemoryPropertyFlags host_flags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!find_memory_type(ctx->phys_device, rb_req.memoryTypeBits, cached_flags, &rb_mem_idx)) {
+        if (!find_memory_type(ctx->phys_device, rb_req.memoryTypeBits, host_flags, &rb_mem_idx)) {
+            return 0;
+        }
+    }
+
+    VkMemoryAllocateInfo rb_ai;
+    memset(&rb_ai, 0, sizeof(rb_ai));
+    rb_ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    rb_ai.allocationSize = rb_req.size;
+    rb_ai.memoryTypeIndex = rb_mem_idx;
+    if (vkAllocateMemory(ctx->device, &rb_ai, NULL, &ctx->readback_mem) != VK_SUCCESS) {
+        return 0;
+    }
+    if (vkBindBufferMemory(ctx->device, ctx->readback_buf, ctx->readback_mem, 0) != VK_SUCCESS) {
+        return 0;
+    }
+    if (vkMapMemory(ctx->device, ctx->readback_mem, 0, ctx->readback_size, 0, &ctx->readback_mapped) != VK_SUCCESS) {
+        return 0;
+    }
+    return 1;
+}
+
+uint64_t rome_gfx_open_offscreen(uint32_t width, uint32_t height) {
+    RomeGfxContext *ctx = (RomeGfxContext *)calloc(1, sizeof(RomeGfxContext));
+    if (!ctx) return 0;
+    ctx->is_offscreen = 1;
+    ctx->glfw_ref_held = 0;
+
+    VkApplicationInfo app_info;
+    memset(&app_info, 0, sizeof(app_info));
+    app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app_info.pApplicationName = "Rome Offscreen";
+    app_info.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
+    app_info.pEngineName = "Rome";
+    app_info.engineVersion = VK_MAKE_VERSION(0, 1, 0);
+    app_info.apiVersion = VK_API_VERSION_1_2;
+
+    VkInstanceCreateInfo inst_ci;
+    memset(&inst_ci, 0, sizeof(inst_ci));
+    inst_ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    inst_ci.pApplicationInfo = &app_info;
+
+    const char *validation_layers[1] = { "VK_LAYER_KHRONOS_validation" };
+    const char *val_env = getenv("ROME_VK_VALIDATION");
+    if (val_env != NULL && strcmp(val_env, "1") == 0 && has_instance_layer(validation_layers[0])) {
+        inst_ci.enabledLayerCount = 1u;
+        inst_ci.ppEnabledLayerNames = validation_layers;
+    }
+
+    if (vkCreateInstance(&inst_ci, NULL, &ctx->instance) != VK_SUCCESS) {
+        rome_gfx_close((uint64_t)(uintptr_t)ctx);
+        return 0;
+    }
+
+    if (!pick_physical_device(ctx)) {
+        rome_gfx_close((uint64_t)(uintptr_t)ctx);
+        return 0;
+    }
+
+    float priority = 1.0f;
+    VkDeviceQueueCreateInfo q_ci;
+    memset(&q_ci, 0, sizeof(q_ci));
+    q_ci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    q_ci.queueFamilyIndex = ctx->graphics_family;
+    q_ci.queueCount = 1u;
+    q_ci.pQueuePriorities = &priority;
+
+    VkDeviceCreateInfo dev_ci;
+    memset(&dev_ci, 0, sizeof(dev_ci));
+    dev_ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dev_ci.queueCreateInfoCount = 1u;
+    dev_ci.pQueueCreateInfos = &q_ci;
+
+    if (vkCreateDevice(ctx->phys_device, &dev_ci, NULL, &ctx->device) != VK_SUCCESS) {
+        rome_gfx_close((uint64_t)(uintptr_t)ctx);
+        return 0;
+    }
+    vkGetDeviceQueue(ctx->device, ctx->graphics_family, 0, &ctx->graphics_queue);
+    ctx->present_queue = ctx->graphics_queue;
+
+    if (!create_offscreen_resources(ctx, width, height)) {
+        rome_gfx_close((uint64_t)(uintptr_t)ctx);
+        return 0;
+    }
+
+    if (!create_instance_buffers(ctx)) {
+        rome_gfx_close((uint64_t)(uintptr_t)ctx);
+        return 0;
+    }
+
+    VkCommandPoolCreateInfo pool_ci;
+    memset(&pool_ci, 0, sizeof(pool_ci));
+    pool_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pool_ci.queueFamilyIndex = ctx->graphics_family;
+    if (vkCreateCommandPool(ctx->device, &pool_ci, NULL, &ctx->command_pool) != VK_SUCCESS) {
+        rome_gfx_close((uint64_t)(uintptr_t)ctx);
+        return 0;
+    }
+
+    VkCommandBufferAllocateInfo cb_ai;
+    memset(&cb_ai, 0, sizeof(cb_ai));
+    cb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cb_ai.commandPool = ctx->command_pool;
+    cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cb_ai.commandBufferCount = ROME_MAX_FRAMES_IN_FLIGHT;
+    if (vkAllocateCommandBuffers(ctx->device, &cb_ai, ctx->command_buffers) != VK_SUCCESS) {
+        rome_gfx_close((uint64_t)(uintptr_t)ctx);
+        return 0;
+    }
+
+    VkFenceCreateInfo fence_ci;
+    memset(&fence_ci, 0, sizeof(fence_ci));
+    fence_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    fence_ci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    for (uint32_t i = 0; i < ROME_MAX_FRAMES_IN_FLIGHT; ++i) {
+        if (vkCreateFence(ctx->device, &fence_ci, NULL, &ctx->in_flight[i]) != VK_SUCCESS) {
+            rome_gfx_close((uint64_t)(uintptr_t)ctx);
+            return 0;
+        }
+    }
+    return (uint64_t)(uintptr_t)ctx;
+}
+
 uint64_t rome_gfx_open(
     uint32_t width,
     uint32_t height,
@@ -965,6 +1324,7 @@ void rome_gfx_close(uint64_t handle) {
         if (ctx->command_pool != VK_NULL_HANDLE) {
             vkDestroyCommandPool(ctx->device, ctx->command_pool, NULL);
         }
+        destroy_offscreen_resources(ctx);
         destroy_swapchain_resources(ctx, 1);
         vkDestroyDevice(ctx->device, NULL);
     }
@@ -1001,6 +1361,18 @@ int32_t rome_gfx_poll_events(
 ) {
     if (handle == 0) return 0;
     RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
+    if (ctx->is_offscreen || ctx->window == NULL) {
+        *out_fb_w = ctx->off_width;
+        *out_fb_h = ctx->off_height;
+        *out_mouse_x = 0.0;
+        *out_mouse_y = 0.0;
+        *out_mouse_ndc_x = 0.0f;
+        *out_mouse_ndc_y = 0.0f;
+        *out_scroll_y = 0.0;
+        *out_mouse_buttons = 0u;
+        *out_key_bits = 0u;
+        return 1;
+    }
     glfwPollEvents();
 
     int fbw = 0, fbh = 0;
@@ -1215,6 +1587,168 @@ int32_t rome_gfx_render_instances(
 
 int32_t rome_gfx_clear_present(uint64_t handle, float r, float g, float b, float a) {
     return rome_gfx_render_instances(handle, r, g, b, a, 1.0f, 1.0f, 0.0f, NULL, 0u);
+}
+
+int32_t rome_gfx_render_offscreen_rgba(
+    uint64_t handle,
+    float clear_r,
+    float clear_g,
+    float clear_b,
+    float clear_a,
+    float inv_half_w,
+    float inv_half_h,
+    float min_world_r,
+    const RomeInstance2D *instances,
+    uint64_t instance_count,
+    uint8_t *out_rgba,
+    size_t out_rgba_len
+) {
+    if (handle == 0) return -1;
+    RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
+    if (!ctx->is_offscreen || ctx->off_framebuffer == VK_NULL_HANDLE) return -1;
+
+    uint32_t fi = ctx->current_frame;
+    if (vkWaitForFences(ctx->device, 1, &ctx->in_flight[fi], VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        return -2;
+    }
+
+    uint32_t draw_count = 0u;
+    if (instances != NULL && instance_count > 0u && ctx->inst_mapped[fi] != NULL) {
+        draw_count = instance_count > (uint64_t)ROME_MAX_INSTANCES
+            ? ROME_MAX_INSTANCES
+            : (uint32_t)instance_count;
+        memcpy(ctx->inst_mapped[fi], instances, (size_t)draw_count * sizeof(RomeInstance2D));
+    }
+
+    VkCommandBuffer cb = ctx->command_buffers[fi];
+    if (vkResetCommandBuffer(cb, 0) != VK_SUCCESS) {
+        return -4;
+    }
+
+    VkCommandBufferBeginInfo begin_info;
+    memset(&begin_info, 0, sizeof(begin_info));
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    if (vkBeginCommandBuffer(cb, &begin_info) != VK_SUCCESS) {
+        return -4;
+    }
+
+    VkClearValue clear_val;
+    clear_val.color.float32[0] = clear_r;
+    clear_val.color.float32[1] = clear_g;
+    clear_val.color.float32[2] = clear_b;
+    clear_val.color.float32[3] = clear_a;
+
+    VkRenderPassBeginInfo rp_bi;
+    memset(&rp_bi, 0, sizeof(rp_bi));
+    rp_bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rp_bi.renderPass = ctx->render_pass;
+    rp_bi.framebuffer = ctx->off_framebuffer;
+    rp_bi.renderArea.offset.x = 0;
+    rp_bi.renderArea.offset.y = 0;
+    rp_bi.renderArea.extent.width = ctx->off_width;
+    rp_bi.renderArea.extent.height = ctx->off_height;
+    rp_bi.clearValueCount = 1u;
+    rp_bi.pClearValues = &clear_val;
+
+    vkCmdBeginRenderPass(cb, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
+    if (draw_count > 0u && ctx->pipeline != VK_NULL_HANDLE) {
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pipeline);
+
+        VkViewport vp;
+        vp.x = 0.0f;
+        vp.y = 0.0f;
+        vp.width = (float)ctx->off_width;
+        vp.height = (float)ctx->off_height;
+        vp.minDepth = 0.0f;
+        vp.maxDepth = 1.0f;
+        vkCmdSetViewport(cb, 0u, 1u, &vp);
+
+        VkRect2D sc;
+        sc.offset.x = 0;
+        sc.offset.y = 0;
+        sc.extent.width = ctx->off_width;
+        sc.extent.height = ctx->off_height;
+        vkCmdSetScissor(cb, 0u, 1u, &sc);
+
+        float pc[4] = { inv_half_w, inv_half_h, min_world_r, 0.0f };
+        vkCmdPushConstants(cb, ctx->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0u, sizeof(pc), pc);
+
+        VkDeviceSize vb_offset = 0;
+        vkCmdBindVertexBuffers(cb, 0u, 1u, &ctx->inst_buf[fi], &vb_offset);
+        vkCmdDraw(cb, 6u, draw_count, 0u, 0u);
+    }
+    vkCmdEndRenderPass(cb);
+
+    int want_readback = (out_rgba != NULL && (VkDeviceSize)out_rgba_len >= ctx->readback_size);
+    if (want_readback) {
+        VkBufferImageCopy region;
+        memset(&region, 0, sizeof(region));
+        region.bufferOffset = 0;
+        region.bufferRowLength = 0;
+        region.bufferImageHeight = 0;
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.mipLevel = 0u;
+        region.imageSubresource.baseArrayLayer = 0u;
+        region.imageSubresource.layerCount = 1u;
+        region.imageExtent.width = ctx->off_width;
+        region.imageExtent.height = ctx->off_height;
+        region.imageExtent.depth = 1u;
+        vkCmdCopyImageToBuffer(
+            cb,
+            ctx->off_image,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            ctx->readback_buf,
+            1u,
+            &region
+        );
+
+        VkBufferMemoryBarrier bmb;
+        memset(&bmb, 0, sizeof(bmb));
+        bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        bmb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bmb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bmb.buffer = ctx->readback_buf;
+        bmb.offset = 0;
+        bmb.size = ctx->readback_size;
+        vkCmdPipelineBarrier(
+            cb,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_HOST_BIT,
+            0u,
+            0u, NULL,
+            1u, &bmb,
+            0u, NULL
+        );
+    }
+
+    if (vkEndCommandBuffer(cb) != VK_SUCCESS) {
+        return -5;
+    }
+
+    VkSubmitInfo sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    sub.commandBufferCount = 1u;
+    sub.pCommandBuffers = &cb;
+
+    if (vkResetFences(ctx->device, 1, &ctx->in_flight[fi]) != VK_SUCCESS) {
+        return -6;
+    }
+    if (vkQueueSubmit(ctx->graphics_queue, 1, &sub, ctx->in_flight[fi]) != VK_SUCCESS) {
+        return -6;
+    }
+
+    if (want_readback) {
+        if (vkWaitForFences(ctx->device, 1, &ctx->in_flight[fi], VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            return -7;
+        }
+        memcpy(out_rgba, ctx->readback_mapped, (size_t)ctx->readback_size);
+    }
+
+    ctx->current_frame = (fi + 1u) % ROME_MAX_FRAMES_IN_FLIGHT;
+    return 0;
 }
 
 uint64_t rome_gfx_device_info(

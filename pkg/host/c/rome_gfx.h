@@ -55,7 +55,12 @@ uint64_t rome_gfx_open(
     uint32_t present_mode
 );
 
-// Cleanly destroys buffers, pipeline, swapchain, Vulkan device/instance, and GLFW window. Safe with `0`.
+// Opens a headless offscreen Vulkan target (ZERO GLFW, ZERO X11/Wayland display needed!).
+// Uses the exact same 2D instanced SDF pipeline and prefers `R8G8B8A8_SRGB` to match screen color.
+// Returns opaque non-zero handle on success, or `0` on failure.
+uint64_t rome_gfx_open_offscreen(uint32_t width, uint32_t height);
+
+// Cleanly destroys buffers, pipeline, swapchain/offscreen target, Vulkan device/instance, and GLFW window (if any). Safe with `0`.
 void rome_gfx_close(uint64_t handle);
 
 // Polls OS window/input events and drains accumulated vertical mouse scroll since last poll.
@@ -91,6 +96,25 @@ int32_t rome_gfx_render_instances(
     float min_world_r,
     const RomeInstance2D *instances,
     uint64_t instance_count
+);
+
+// Renders `instance_count` `RomeInstance2D` records into the headless offscreen `VkImage`.
+// If `out_rgba != NULL && out_rgba_len >= width * height * 4`, copies raw `RGBA8` pixels back to CPU.
+// If `out_rgba == NULL || out_rgba_len == 0`, skips GPU->CPU readback completely (`0` readback cost).
+// Returns `0` on success, `< 0` on error.
+int32_t rome_gfx_render_offscreen_rgba(
+    uint64_t handle,
+    float clear_r,
+    float clear_g,
+    float clear_b,
+    float clear_a,
+    float inv_half_w,
+    float inv_half_h,
+    float min_world_r,
+    const RomeInstance2D *instances,
+    uint64_t instance_count,
+    uint8_t *out_rgba,
+    size_t out_rgba_len
 );
 
 // Copies selected Vulkan physical device metadata into caller-owned buffers.

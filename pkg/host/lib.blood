@@ -145,6 +145,7 @@ pub struct SurfaceHandle {
 pub extern service GfxSys {
     fn has_display() -> i32 = "rome_gfx_has_display"
     fn open(width: u32, height: u32, title: [u8], present_mode: u32) -> u64 = "rome_gfx_open"
+    fn open_offscreen(width: u32, height: u32) -> u64 = "rome_gfx_open_offscreen"
     fn close(handle: u64) = "rome_gfx_close"
     fn poll_events(
         handle: u64,
@@ -171,6 +172,19 @@ pub extern service GfxSys {
         @ptr instances: [Instance2D],
         instance_count: u64,
     ) -> i32 = "rome_gfx_render_instances"
+    fn render_offscreen_rgba(
+        handle: u64,
+        clear_r: f32,
+        clear_g: f32,
+        clear_b: f32,
+        clear_a: f32,
+        inv_half_w: f32,
+        inv_half_h: f32,
+        min_world_r: f32,
+        @ptr instances: [Instance2D],
+        instance_count: u64,
+        mut out_rgba: [u8],
+    ) -> i32 = "rome_gfx_render_offscreen_rgba"
     fn device_info(
         handle: u64,
         mut out_vendor_id: u32,
@@ -188,6 +202,7 @@ pub extern service GfxSys {
 
 pub service Gfx {
     fn open(config: WindowConfig) -> SurfaceHandle fails { Error }
+    fn open_offscreen(width: u32, height: u32) -> SurfaceHandle fails { Error }
     fn close(handle: SurfaceHandle)
     fn poll(handle: SurfaceHandle) -> PollState
     fn clear_present(handle: SurfaceHandle, color: ClearColor) -> i32 fails { Error }
@@ -198,6 +213,15 @@ pub service Gfx {
         inv_half_h: f32,
         min_world_r: f32,
         instances: [Instance2D],
+    ) -> i32 fails { Error }
+    fn render_offscreen_rgba(
+        handle: SurfaceHandle,
+        clear: ClearColor,
+        inv_half_w: f32,
+        inv_half_h: f32,
+        min_world_r: f32,
+        instances: [Instance2D],
+        mut out_rgba: [u8],
     ) -> i32 fails { Error }
     fn gpu_info(handle: SurfaceHandle) -> GpuInfo
 }
@@ -216,6 +240,14 @@ pub layer NativeGfx: Gfx needs { GfxSys } {
             config.title,
             config.present_mode.to_u32(),
         )
+        if raw == 0u64 {
+            fail Error.InitFailed {}
+        }
+        SurfaceHandle { raw }
+    }
+
+    fn open_offscreen(width: u32, height: u32) -> SurfaceHandle fails { Error } {
+        let raw = GfxSys.open_offscreen(width, height)
         if raw == 0u64 {
             fail Error.InitFailed {}
         }
@@ -298,6 +330,34 @@ pub layer NativeGfx: Gfx needs { GfxSys } {
         rc
     }
 
+    fn render_offscreen_rgba(
+        handle: SurfaceHandle,
+        clear: ClearColor,
+        inv_half_w: f32,
+        inv_half_h: f32,
+        min_world_r: f32,
+        instances: [Instance2D],
+        mut out_rgba: [u8],
+    ) -> i32 fails { Error } {
+        let rc = GfxSys.render_offscreen_rgba(
+            handle.raw,
+            clear.r,
+            clear.g,
+            clear.b,
+            clear.a,
+            inv_half_w,
+            inv_half_h,
+            min_world_r,
+            instances,
+            instances.len(),
+            mut out_rgba,
+        )
+        if rc < 0i32 {
+            fail Error.PresentFailed { code: rc }
+        }
+        rc
+    }
+
     fn gpu_info(handle: SurfaceHandle) -> GpuInfo {
         let vendor: u32 = 0u32
         let device: u32 = 0u32
@@ -330,6 +390,10 @@ pub layer HeadlessGfx: Gfx {
         SurfaceHandle { raw: 1u64 }
     }
 
+    fn open_offscreen(_width: u32, _height: u32) -> SurfaceHandle fails { Error } {
+        SurfaceHandle { raw: 2u64 }
+    }
+
     fn close(_handle: SurfaceHandle) {}
 
     fn poll(handle: SurfaceHandle) -> PollState {
@@ -358,6 +422,18 @@ pub layer HeadlessGfx: Gfx {
         _inv_half_h: f32,
         _min_world_r: f32,
         _instances: [Instance2D],
+    ) -> i32 fails { Error } {
+        0i32
+    }
+
+    fn render_offscreen_rgba(
+        _handle: SurfaceHandle,
+        _clear: ClearColor,
+        _inv_half_w: f32,
+        _inv_half_h: f32,
+        _min_world_r: f32,
+        _instances: [Instance2D],
+        mut _out_rgba: [u8],
     ) -> i32 fails { Error } {
         0i32
     }

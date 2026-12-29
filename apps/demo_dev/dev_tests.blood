@@ -157,3 +157,31 @@ test "phase3 snapshot ring caps memory at MAX_SNAPSHOTS and restore rejects corr
     }
     assert rejected
 }
+
+test "phase4.4 demo_dev DDA ray pick, 2D pick_point, and Offscreen Vulkan capture_frame with zero GLFW" {
+    let reqs: str = ""
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"pick_point\",\"params\":{\"world_x\":-8064.0,\"world_y\":-8064.0,\"radius\":64.0,\"note\":\"downtown inspect\"}}\n")
+    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"capture_frame\",\"params\":{\"camera_x\":-8064.0,\"camera_y\":-8064.0,\"half_height\":200.0}}\n")
+
+    let out_text: str = ""
+    let handled: u64 = 0u64
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.tasks.PoolTasks, rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            let session = AgentSession.new_scaled(4u32, 200u32, 2048u32)?
+            let surf = rome.host.Gfx.open_offscreen(session.off_width, session.off_height)?
+            std.sys.Stdio.Capture.feed_text(reqs)
+            handled = rome.agent.serve_stdio_ndjson() { req =>
+                session.handle_rpc_gfx(surf, req)
+            }?
+            out_text = std.sys.Stdio.Capture.stdout_text()?
+            rome.host.Gfx.close(surf)
+        }
+    }
+    assert handled == 2u64
+    let lines = out_text.lines()
+    assert lines.len() == 2u64
+    assert lines[0u64].contains("\"queued\":true")
+    assert lines[1u64].contains("\"cull_used_linear\":false")
+    assert !lines[1u64].contains("\"visible_instances\":0")
+    assert !lines[1u64].contains("\"non_bg_pixels\":0")
+}

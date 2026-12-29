@@ -39,13 +39,13 @@ and `../rome-engine/SKILL.md` whenever in doubt):
 2. **Will it break or constrain later phases? (أثرها على المراحل اللاحقة)**
    - **3-Layer Boundary & Transparency:** `pkg/*` (`core`, `sim`, `host`) and shipping `apps/demo` MUST NEVER depend on `tools/*` (`tools/agent` or any 3rd-party plugin). At the same time, `pkg/*` MUST remain **flexible and transparent** (clean zero-idle-cost read-only views, raw input/frame/pick hooks, compile-time reflectable `pub struct`s) so ANY third-party tool can mount on top and be unplugged cleanly.
    - **Blood `0.0.26` verified realities:** no `dyn`, no `TypeId/Any`, no associated types, no generic trait methods, no capturing stored closures, no detached `@derive impl` syntax (use 1-field `@deriver` proxy structs in `tools/*` / `apps/*`), `@overflow(trap)` default, inclusive `a..=b` loop traps (use `a..b.wrapping_add(1u64)`), `f32x8` max float SIMD (`u64x4`/`u32x16` integer SIMD available), `Ffi.linux.c_sources` & `@ptr` slices, `pkg/gpu` has `Gpu.Sim` only (no Linux Vulkan backend yet).
-   - **Capability & FFI Isolation:** `caps: []` in `core`, `sim`, `agent`, `demo_game`; sole `allow_ffi: true` in `pkg/host`; `main`/dev window thread must never block on `stdio` (use background `Channel` in `apps/demo_dev`).
+   - **Capability & FFI Isolation:** `caps: []` in `core`, `sim`, `agent`, `demo_game`; sole `allow_ffi: true` in `pkg/host` (both `Windowed` GLFW+Swapchain and `Offscreen` pure Vulkan with zero GLFW/display dependency); `tools/*` stays pure Blood (`caps: []`, zero external PNG/C libs) and is dropped 100% on ship.
    - **Determinism & Parallelism Contract:** dynamic `rome.core.SimClock` + `InputLog`, `f32x8.fma` + `std.f32.fma` tail, conditional `rome.core.parallel` (`DEFAULT_MIN_WORK = 65536`, `batch = 1` work-stealing, `TableChunk.scratch_*` ordered fold), `Entities.restore_raw`, raw on-demand `world_hash`, two-level `verify`.
 
 3. **Does it stay strictly within Rome's line and philosophy? (خط المحرك وفلسفته)**
    - **#1 Pure Hardware (`pkg/*`):** zero heap allocs/copies in `tick`, no `str`/`Vec<str>`/`JSON`/`f64` in hot tables, no parallelizing trivial `< 50 µs` tasks, claims backed by `blood bench` + `--prove` + `--static` + `@budget`.
-   - **#2 Transparent Surface for Any Tool (`tools/*`):** any dev or third-party tool (`tools/agent`, external capture, profilers, telemetry) mounts cleanly on top of `pkg/*` and is 100% removable on ship.
-   - **#3 Zero Editor & Zero Tool Creep:** zero visual editor, zero hidden RPC `patch`/`undo` editor, zero engine-side PNG/screenshot capture, zero hardcoded game schema/tick rate in `pkg/*`.
+   - **#2 Removable Real Dev Plugins (`tools/*`):** real dev tools (visual testing `frame_pixel_stats` + pure-Blood `PNG` + `DebugOverlay`, `VirtualInput` mouse/key simulation via `InputLog`, direct dev/bench commands, semantic `inspect`/`diff`/`pick`/`verify`) mount cleanly as plugins in `apps/*_dev` and are 100% removed on ship.
+   - **#3 Agent-First Autonomous Dev (Zero Human Editor & Zero Engine Tool Creep):** zero human visual editor, zero live field-patching RPC (`patch`/`undo`), zero PNG/agent/dev code inside `pkg/*`, zero hardcoded game schema/tick rate in `pkg/*`. Agent develops and verifies autonomously without window restrictions via `Headless Offscreen Vulkan` + `stdio` while live window smoke tests guard `GLFW + Swapchain`.
 
 4. **What could go wrong, and what is still unverified? (المخاطر والافتراضات)**
    - Call out any assumption not yet proven by the compiler, test, or benchmark.
@@ -75,4 +75,4 @@ Before executing the step, present a concise gate check (in the user's language)
 - Never rubber-stamp all four checks and start editing in the same turn.
 - Never run this check *after* making the change.
 - Never wave away downstream breakage with "we will refactor it later."
-- Never silently introduce editor concepts (`patch`/`undo`, gizmos, inspectors), engine-side third-party features (screenshots, telemetry), Bevy-style runtime schedulers, speculative AAA subsystems without consumers, or unmeasured performance claims.
+- Never silently introduce human editor concepts (`patch`/`undo`, gizmos, inspectors), engine-side dev/agent/PNG code inside `pkg/*`, Bevy-style runtime schedulers, speculative AAA subsystems without consumers, or unmeasured performance claims.

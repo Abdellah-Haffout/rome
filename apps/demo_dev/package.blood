@@ -2,10 +2,11 @@ Package {
     name: "demo.dev"
     version: "0.1.0"
     entry: "demo.dev.main"
-    caps: [.Stdio, .Scheduler]
+    caps: [.Stdio, .Scheduler, .Fs]
     deps: [
         Dep { name: "rome.core", caps: [] }
         Dep { name: "rome.sim", caps: [] }
+        Dep { name: "rome.host", caps: [], allow_ffi: true }
         Dep { name: "demo.game", caps: [] }
         Dep { name: "rome.agent", caps: [] }
     ]

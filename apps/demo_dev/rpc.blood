@@ -6,6 +6,8 @@ namespace demo.dev
 // `snapshot`, `restore`, `diff`, `verify` — ZERO live editor mutation RPCs!
 // ============================================================================
 
+/// Pure non-GPU JSON-RPC 2.0 dispatcher (`inspect`, `step`, `pick_click`, `pick_point`,
+/// `feedback_next`, `snapshot`, `restore`, `diff`, `verify`).
 pub fn AgentSession.handle_rpc(
     mut s: AgentSession,
     req: rome.agent.RpcRequest,
@@ -212,24 +214,74 @@ pub fn AgentSession.handle_rpc(
         }
     }
 
+    if req.method == "pick_point" {
+        return try {
+            let wx = cur.f64_or("world_x", -8064.0f64)?.to_f32()
+            let wy = cur.f64_or("world_y", -8064.0f64)?.to_f32()
+            let rad = cur.f64_or("radius", 12.0f64)?.to_f32()
+            let sx = cur.i64_or("screen_x", 320i64)?.to_u32()
+            let sy = cur.i64_or("screen_y", 180i64)?.to_u32()
+            let note: str = if cur.get_field("note")? is .Some(nc) { nc.as_str()? } else { "" }
+            let max_nb: u64 = cur.i64_or("max_neighbors", 6i64)?.to_u64()
+            let nb_rad: f32 = cur.f64_or("neighbor_radius", 64.0f64)?.to_f32()
+            let res = s.pick_point_2d(wx, wy, rad, sx, sy, note, max_nb, nb_rad)
+            rome.agent.format_rpc_ok(req.id, std.json.encode(res))
+        } catch {
+            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid pick_point params"),
+        }
+    }
+
     rome.agent.format_rpc_err(req.id, -32601i64, "method not found: ${req.method}")
 }
 
-/// Headless JSON-RPC 2.0 `stdio` entrypoint for `tools/agent` (dev build ONLY — absent on ship).
-pub fn main() -> u8 {
-    let ok: bool = provide { std.sys.SystemStdio, std.tasks.PoolTasks } {
-        try {
-            let session = AgentSession.new_scaled(4u32, 200u32, 2048u32)?
-            let _handled = rome.agent.serve_stdio_ndjson() { req =>
-                session.handle_rpc(req)
-            }?
-            true
+/// Visual-capable JSON-RPC 2.0 dispatcher adding `capture_frame` (`Offscreen Vulkan` + `PNG`)
+/// and delegating all simulation/semantic commands directly to `handle_rpc`.
+pub fn AgentSession.handle_rpc_gfx(
+    mut s: AgentSession,
+    surf: rome.host.SurfaceHandle,
+    req: rome.agent.RpcRequest,
+) -> str needs { std.tasks.Tasks, rome.host.Gfx, std.sys.Fs } {
+    if req.method == "capture_frame" {
+        let p_bytes: [u8] = req.params_json
+        let cur = std.json.Cursor.new(p_bytes)
+        return try {
+            let cx = cur.f64_or("camera_x", -8064.0f64)?
+            let cy = cur.f64_or("camera_y", -8064.0f64)?
+            let hh = cur.f64_or("half_height", 200.0f64)?.to_f32()
+            let out_path: str = if cur.get_field("out_path")? is .Some(pc) { pc.as_str()? } else { "" }
+            let res = s.capture_frame(surf, cx, cy, hh, out_path)?
+            rome.agent.format_rpc_ok(req.id, std.json.encode(res))
         } catch {
-            std.sys.IoError { .. } => false,
-            rome.core.TableError.InvalidTable { .. } => false,
-            rome.core.TableError.RowOutOfBounds { .. } => false,
-            rome.core.TableError.SpawnRejected { .. } => false,
-            rome.core.TableError.RowCountMismatch { .. } => false,
+            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid capture_frame params"),
+            rome.host.Error.InitFailed {} => rome.agent.format_rpc_err(req.id, -32000i64, "offscreen gpu init failed"),
+            rome.host.Error.PresentFailed { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "offscreen gpu render failed"),
+            std.sys.IoError { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "failed to write png"),
+        }
+    }
+    s.handle_rpc(req)
+}
+
+/// Headless JSON-RPC 2.0 `stdio` entrypoint with `Offscreen Vulkan` visual capture (dev build ONLY!).
+pub fn main() -> u8 {
+    let ok: bool = provide { std.sys.SystemStdio, std.sys.SystemFs, std.tasks.PoolTasks, rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            try {
+                let session = AgentSession.new_scaled(4u32, 200u32, 2048u32)?
+                let surf = rome.host.Gfx.open_offscreen(session.off_width, session.off_height)?
+                let _handled = rome.agent.serve_stdio_ndjson() { req =>
+                    session.handle_rpc_gfx(surf, req)
+                }?
+                rome.host.Gfx.close(surf)
+                true
+            } catch {
+                rome.host.Error.InitFailed {} => false,
+                rome.host.Error.PresentFailed { .. } => false,
+                std.sys.IoError { .. } => false,
+                rome.core.TableError.InvalidTable { .. } => false,
+                rome.core.TableError.RowOutOfBounds { .. } => false,
+                rome.core.TableError.SpawnRejected { .. } => false,
+                rome.core.TableError.RowCountMismatch { .. } => false,
+            }
         }
     }
     if ok { 0u8 } else { 1u8 }

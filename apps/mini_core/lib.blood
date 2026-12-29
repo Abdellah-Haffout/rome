@@ -1,4 +1,4 @@
-namespace rome.mini
+namespace rome.mini.core
 
 // ============================================================================
 // Step 3 Real Playable Open-World Mini-Game Simulation (Pure `caps: []` logic)
@@ -264,7 +264,7 @@ pub fn pack_player_input(inp: PlayerInput, mut dst: [u8]) {
     dst[11u64] = ((ay >> 24u32) & 0xFFu32).to_u8()
 }
 
-priv fn unpack_player_input(src: [u8]) -> PlayerInput {
+pub fn unpack_player_input(src: [u8]) -> PlayerInput {
     if src.len() < INPUT_PAYLOAD_BYTES {
         return PlayerInput { move_x: 0i8, move_y: 0i8, fire: false, aim_x: 1.0f32, aim_y: 0.0f32 }
     }
@@ -1183,4 +1183,134 @@ pub fn MiniWorld.world_hash(w: MiniWorld) -> u64 {
     h.write_f32_slice_raw(pv.ttl)
     h.write_i32_slice(pv.damage)
     h.finish()
+}
+
+// ============================================================================
+// Pure Visual Emitter (`caps: []`, ZERO `pkg/host` / `tools/*` dependency!)
+// Shared identically by shipping `apps/mini_game` and dev `apps/mini_dev`.
+// ============================================================================
+
+pub const COL_BEACON: u32 = 0xAA_90_68_42u32
+pub const COL_MONOLITH: u32 = 0xE6_8A_6C_54u32
+pub const COL_SPIRE: u32 = 0xEC_D6_A0_5Au32
+pub const COL_CHASER_FULL: u32 = 0xF5_48_5A_E8u32
+pub const COL_CHASER_MID: u32 = 0xF5_42_96_FFu32
+pub const COL_CHASER_LOW: u32 = 0xFF_60_DF_FFu32
+pub const COL_PROJ: u32 = 0xFF_FF_F6_8Cu32
+pub const COL_PLAYER_RING: u32 = 0xFF_D0_FF_4Eu32
+pub const COL_PLAYER_CORE: u32 = 0xFF_7A_E8_2Eu32
+pub const COL_PLAYER_HURT: u32 = 0xFF_60_60_FFu32
+pub const COL_RETICLE: u32 = 0xD8_FF_F0_A0u32
+pub const COL_HP_FULL: u32 = 0xEE_8E_EC_42u32
+pub const COL_HP_EMPTY: u32 = 0x88_48_44_44u32
+
+/// Emits every visible camera-relative 2D circle `(x, y, radius, rgba)` (`0 allocs / 0 copies`)
+/// relative to the smoothly interpolated player Floating Origin.
+pub fn for_each_mini_visual(
+    w: MiniWorld,
+    alpha: f32,
+    aspect: f32,
+    half_h: f32,
+    reticle_x: f32,
+    reticle_y: f32,
+    emit: |f32, f32, f32, u32| -> (),
+) {
+    let cam_sx: i32 = w.player.sx
+    let cam_sy: i32 = w.player.sy
+    let cam_lx: f32 = std.f32.fma(w.player.lx - w.player.prev_lx, alpha, w.player.prev_lx)
+    let cam_ly: f32 = std.f32.fma(w.player.ly - w.player.prev_ly, alpha, w.player.prev_ly)
+
+    let cull_w: f32 = half_h * aspect + 10.0f32
+    let cull_h: f32 = half_h + 10.0f32
+
+    // 1) Obstacles & sector corner beacons
+    let ov = w.obstacles.cols.view_of()
+    let n_obs: u64 = ov.sx.len()
+    if ov.sy.len() >= n_obs && ov.lx.len() >= n_obs && ov.ly.len() >= n_obs && ov.radius.len() >= n_obs && ov.kind.len() >= n_obs {
+        for i in 0u64..n_obs {
+            let (rx, ry) = interp_relative_to(
+                ov.sx[i], ov.sy[i], ov.lx[i], ov.ly[i], ov.lx[i], ov.ly[i],
+                cam_sx, cam_sy, cam_lx, cam_ly, alpha,
+            )
+            if std.f32.abs(rx) <= cull_w && std.f32.abs(ry) <= cull_h {
+                let col: u32 = if ov.kind[i] == 2u32 {
+                    COL_BEACON
+                } else if ov.kind[i] == 1u32 {
+                    COL_SPIRE
+                } else {
+                    COL_MONOLITH
+                }
+                emit(rx, ry, ov.radius[i], col)
+            }
+        }
+    }
+
+    // 2) Chasers (interpolated from SoA `prev_lx/prev_ly -> lx/ly`)
+    let cv = w.chasers.cols.view_of()
+    let n_ch: u64 = cv.sx.len()
+    if cv.sy.len() >= n_ch
+        && cv.lx.len() >= n_ch
+        && cv.ly.len() >= n_ch
+        && cv.prev_lx.len() >= n_ch
+        && cv.prev_ly.len() >= n_ch
+        && cv.radius.len() >= n_ch
+        && cv.hp.len() >= n_ch
+    {
+        for i in 0u64..n_ch {
+            let (rx, ry) = interp_relative_to(
+                cv.sx[i], cv.sy[i], cv.prev_lx[i], cv.prev_ly[i], cv.lx[i], cv.ly[i],
+                cam_sx, cam_sy, cam_lx, cam_ly, alpha,
+            )
+            if std.f32.abs(rx) <= cull_w && std.f32.abs(ry) <= cull_h {
+                let hp: i32 = cv.hp[i]
+                let col: u32 = if hp >= 3i32 {
+                    COL_CHASER_FULL
+                } else if hp == 2i32 {
+                    COL_CHASER_MID
+                } else {
+                    COL_CHASER_LOW
+                }
+                let r_vis: f32 = cv.radius[i] * (0.82f32 + hp.to_f32() * 0.07f32)
+                emit(rx, ry, r_vis, col)
+            }
+        }
+    }
+
+    // 3) Projectiles
+    let pv = w.projectiles.cols.view_of()
+    let n_pr: u64 = pv.sx.len()
+    if pv.sy.len() >= n_pr
+        && pv.lx.len() >= n_pr
+        && pv.ly.len() >= n_pr
+        && pv.prev_lx.len() >= n_pr
+        && pv.prev_ly.len() >= n_pr
+        && pv.radius.len() >= n_pr
+    {
+        for i in 0u64..n_pr {
+            let (rx, ry) = interp_relative_to(
+                pv.sx[i], pv.sy[i], pv.prev_lx[i], pv.prev_ly[i], pv.lx[i], pv.ly[i],
+                cam_sx, cam_sy, cam_lx, cam_ly, alpha,
+            )
+            if std.f32.abs(rx) <= cull_w && std.f32.abs(ry) <= cull_h {
+                emit(rx, ry, pv.radius[i], COL_PROJ)
+            }
+        }
+    }
+
+    // 4) Player avatar + muzzle dot + diegetic HP pips + aim reticle
+    let p_outer: u32 = if w.player.hurt_cd > 0.35f32 { COL_PLAYER_HURT } else { COL_PLAYER_RING }
+    emit(0.0f32, 0.0f32, PLAYER_RADIUS, p_outer)
+    emit(0.0f32, 0.0f32, PLAYER_RADIUS * 0.62f32, COL_PLAYER_CORE)
+    emit(
+        w.player.aim_x * (PLAYER_RADIUS + 0.55f32),
+        w.player.aim_y * (PLAYER_RADIUS + 0.55f32),
+        0.42f32,
+        COL_PROJ,
+    )
+    for hp_i in 0i32..PLAYER_MAX_HP {
+        let px: f32 = (hp_i - 2i32).to_f32() * 0.72f32
+        let col: u32 = if hp_i < w.player.hp { COL_HP_FULL } else { COL_HP_EMPTY }
+        emit(px, PLAYER_RADIUS + 1.4f32, 0.26f32, col)
+    }
+    emit(reticle_x, reticle_y, 0.52f32, COL_RETICLE)
 }

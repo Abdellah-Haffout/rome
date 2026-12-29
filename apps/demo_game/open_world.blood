@@ -843,3 +843,139 @@ test "phase2b replay determinism gate: Fixed and Variable InputLog match 100% bi
     assert h_ser == h_par
     assert dw_ser.world_hash() == dw_par.world_hash()
 }
+
+// ============================================================================
+// Pure Shared Open-World Visual Emitter (`caps: []`, ZERO `pkg/host` / `tools/*`)
+// Reused identically by shipping `apps/demo` and dev `apps/demo_dev`.
+// ============================================================================
+
+/// Max HashGrid AABB cell count before falling back to linear chunk scan:
+/// `4096` covers the default `half_height = 240 m` close-up on both `16:9` (`2,220` cells)
+/// and `21:9` (`2,849` cells) while switching to linear scan on wide zoom-outs.
+pub const OW_HASH_AABB_MAX_CELLS: u64 = 4096u64
+pub const OW_FRUSTUM_MARGIN: f32 = 48.0f32
+
+priv const OW_COL_SKYSCRAPER: u32 = 0xDC_C4_80_4Au32
+priv const OW_COL_BUILDING: u32 = 0xD7_BC_9A_74u32
+priv const OW_COL_TREE: u32 = 0xD7_76_A8_3Au32
+priv const OW_COL_PROP: u32 = 0xB9_98_8C_80u32
+priv const OW_COL_ACTOR_FAST: u32 = 0xF5_4C_8A_FFu32
+priv const OW_COL_ACTOR_NORM: u32 = 0xEB_5C_D0_FFu32
+
+@inline
+priv fn ow_static_color(r: f32) -> u32 {
+    if r >= 30.0f32 {
+        OW_COL_SKYSCRAPER
+    } else if r >= 10.0f32 {
+        OW_COL_BUILDING
+    } else if r >= 2.0f32 {
+        OW_COL_TREE
+    } else {
+        OW_COL_PROP
+    }
+}
+
+/// Emits visible camera-relative circles `(x, y, radius, rgba)` using TLAS/BLAS frustum cull
+/// for statics and adaptive HashGrid / linear chunk scan for dynamics (`0 allocs / 0 copies`).
+/// Returns `true` if the linear fallback was used (wide map zoom-out).
+pub fn for_each_open_world_visual(
+    world: OpenWorld,
+    cam_x: f64,
+    cam_y: f64,
+    half_height: f32,
+    aspect: f32,
+    paused: bool,
+    alpha: f32,
+    fixed_dt_s: f32,
+    emit: |f32, f32, f32, u32| -> (),
+) -> bool {
+    let half_h: f64 = half_height.to_f64()
+    let half_w: f64 = half_h * aspect.to_f64()
+    let min_x: f32 = (cam_x - half_w).to_f32() - OW_FRUSTUM_MARGIN
+    let max_x: f32 = (cam_x + half_w).to_f32() + OW_FRUSTUM_MARGIN
+    let min_y: f32 = (cam_y - half_h).to_f32() - OW_FRUSTUM_MARGIN
+    let max_y: f32 = (cam_y + half_h).to_f32() + OW_FRUSTUM_MARGIN
+
+    // 1) Multi-scale statics via 2-level TLAS/BLAS frustum AABB cull.
+    let sv = world.statics.cols.view_of()
+    let s_len: u64 = sv.x.len()
+    if sv.y.len() >= s_len && sv.radius.len() >= s_len {
+        world.static_tlas.for_each_in_aabb(
+            world.sector_blases.view_of(),
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        ) { loc =>
+            let r: u64 = loc.row.to_u64()
+            if r < s_len {
+                let rad: f32 = sv.radius[r]
+                let rx: f32 = (sv.x[r].to_f64() - cam_x).to_f32()
+                let ry: f32 = (sv.y[r].to_f64() - cam_y).to_f32()
+                emit(rx, ry, rad, ow_static_color(rad))
+            }
+        }
+    }
+
+    // 2) Dynamics: HashGrid AABB when zoomed in (`<= OW_HASH_AABB_MAX_CELLS`), else linear chunk scan.
+    let inv_cell: f32 = 1.0f32 / OW_HASH_CELL_SIZE
+    let cx0: i64 = std.f32.floor(min_x * inv_cell).to_i64()
+    let cx1: i64 = std.f32.floor(max_x * inv_cell).to_i64()
+    let cy0: i64 = std.f32.floor(min_y * inv_cell).to_i64()
+    let cy1: i64 = std.f32.floor(max_y * inv_cell).to_i64()
+    let nx: u64 = if cx1 >= cx0 { (cx1 - cx0).to_u64().wrapping_add(1u64) } else { 1u64 }
+    let ny: u64 = if cy1 >= cy0 { (cy1 - cy0).to_u64().wrapping_add(1u64) } else { 1u64 }
+    let use_linear: bool =
+        nx > OW_HASH_AABB_MAX_CELLS || ny > OW_HASH_AABB_MAX_CELLS || nx.wrapping_mul(ny) > OW_HASH_AABB_MAX_CELLS
+
+    let back_dt: f32 = if paused { 0.0f32 } else { (1.0f32 - alpha) * fixed_dt_s }
+    let chunks = world.dynamics.chunks_view()
+    let n_chunks: u64 = chunks.len()
+
+    if !use_linear {
+        world.dyn_hash.for_each_in_aabb(min_x, min_y, max_x, max_y) { loc =>
+            let r: u64 = loc.row.to_u64()
+            let ci: u64 = r >> rome.core.CHUNK_SHIFT
+            let lane: u64 = r & rome.core.CHUNK_MASK
+            if ci < n_chunks {
+                let dv = chunks[ci].cols.view_of()
+                if lane < dv.x.len()
+                    && lane < dv.y.len()
+                    && lane < dv.vx.len()
+                    && lane < dv.vy.len()
+                    && lane < dv.radius.len()
+                {
+                    let vx: f32 = dv.vx[lane]
+                    let vy: f32 = dv.vy[lane]
+                    let wx: f32 = std.f32.fma(-vx, back_dt, dv.x[lane])
+                    let wy: f32 = std.f32.fma(-vy, back_dt, dv.y[lane])
+                    if wx >= min_x && wx <= max_x && wy >= min_y && wy <= max_y {
+                        let speed2: f32 = vx * vx + vy * vy
+                        let col: u32 = if speed2 >= 100.0f32 { OW_COL_ACTOR_FAST } else { OW_COL_ACTOR_NORM }
+                        emit((wx.to_f64() - cam_x).to_f32(), (wy.to_f64() - cam_y).to_f32(), dv.radius[lane], col)
+                    }
+                }
+            }
+        }
+    } else {
+        for ci in 0u64..n_chunks {
+            let dv = chunks[ci].cols.view_of()
+            let n: u64 = dv.x.len()
+            if dv.y.len() < n || dv.vx.len() < n || dv.vy.len() < n || dv.radius.len() < n {
+                continue
+            }
+            for li in 0u64..n {
+                let vx: f32 = dv.vx[li]
+                let vy: f32 = dv.vy[li]
+                let wx: f32 = std.f32.fma(-vx, back_dt, dv.x[li])
+                let wy: f32 = std.f32.fma(-vy, back_dt, dv.y[li])
+                if wx >= min_x && wx <= max_x && wy >= min_y && wy <= max_y {
+                    let speed2: f32 = vx * vx + vy * vy
+                    let col: u32 = if speed2 >= 100.0f32 { OW_COL_ACTOR_FAST } else { OW_COL_ACTOR_NORM }
+                    emit((wx.to_f64() - cam_x).to_f32(), (wy.to_f64() - cam_y).to_f32(), dv.radius[li], col)
+                }
+            }
+        }
+    }
+    use_linear
+}

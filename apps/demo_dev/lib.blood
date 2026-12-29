@@ -57,6 +57,21 @@ pub struct RestoreResult {
     pub elapsed_us: u64,
 }
 
+pub const DEMO_OFF_WIDTH: u32 = 640u32
+pub const DEMO_OFF_HEIGHT: u32 = 360u32
+
+@derive(Eq, Show, std.Json)
+pub struct DemoCaptureResult {
+    pub tick: u64,
+    pub world_hash: u64,
+    pub visible_instances: u64,
+    pub cull_used_linear: bool,
+    pub render_us: u64,
+    pub png_bytes: u64,
+    pub saved_path: str,
+    pub stats: rome.agent.PixelStats,
+}
+
 @derive(Copy, Eq, Show, std.Json)
 pub struct ClickResult {
     pub queued: bool,
@@ -82,6 +97,11 @@ pub struct AgentSession {
     pub scratch_vy: Vec<f32>,
     pub scratch_r: Vec<f32>,
     pub scratch_u32: Vec<u32>,
+    pub vis_instances: Vec<rome.host.Instance2D>,
+    pub rgba_buf: Vec<u8>,
+    pub png_buf: Vec<u8>,
+    pub off_width: u32,
+    pub off_height: u32,
     pub last_energy: f32,
     pub n_sectors: u32,
     pub statics_per_sector: u32,
@@ -156,6 +176,11 @@ pub fn AgentSession.new_scaled(
         scratch_vy: Vec.filled<f32>(1024u64, 0.0f32),
         scratch_r: Vec.filled<f32>(max_rows, 0.0f32),
         scratch_u32: Vec.filled<u32>(max_rows, 0u32),
+        vis_instances: Vec.with_capacity<rome.host.Instance2D>(rome.host.MAX_INSTANCES),
+        rgba_buf: Vec.filled<u8>((DEMO_OFF_WIDTH * DEMO_OFF_HEIGHT * 4u32).to_u64(), 0u8),
+        png_buf: Vec.with_capacity<u8>((DEMO_OFF_WIDTH * DEMO_OFF_HEIGHT * 4u32).to_u64() + 8192u64),
+        off_width: DEMO_OFF_WIDTH,
+        off_height: DEMO_OFF_HEIGHT,
         last_energy: 0.0f32,
         n_sectors,
         statics_per_sector,
@@ -274,14 +299,8 @@ pub fn AgentSession.click_ray(
     )
     let best_t: f32 = if best_hit is .Some(h) { h.dist } else { ray.max_dist }
 
-    let end_x: f32 = std.f32.fma(ray.dx, best_t, ray.ox)
-    let end_y: f32 = std.f32.fma(ray.dy, best_t, ray.oy)
-    let min_x: f32 = if ray.ox < end_x { ray.ox } else { end_x }
-    let max_x: f32 = if ray.ox > end_x { ray.ox } else { end_x }
-    let min_y: f32 = if ray.oy < end_y { ray.oy } else { end_y }
-    let max_y: f32 = if ray.oy > end_y { ray.oy } else { end_y }
     let dyn_chunks = s.world.dynamics.chunks_view()
-    s.world.dyn_hash.for_each_in_aabb(min_x - 2.0f32, min_y - 2.0f32, max_x + 2.0f32, max_y + 2.0f32) { loc =>
+    s.world.dyn_hash.for_each_along_ray_dda(ray.ox, ray.oy, ray.dx, ray.dy, best_t, 2.0f32) { loc =>
         if loc.table == TABLE_OPEN_DYNAMICS {
             let r: u64 = loc.row.to_u64()
             let ci: u64 = r >> rome.core.CHUNK_SHIFT
@@ -396,6 +415,225 @@ pub fn AgentSession.click_ray(
         hit_entity,
         hit_dist,
         pending_feedback: s.feedback.len(),
+    }
+}
+
+/// Exact 2D top-down point pick at `(world_x, world_y)` over TLAS/BLAS statics + HashGrid dynamics.
+pub fn AgentSession.pick_point_2d(
+    mut s: AgentSession,
+    world_x: f32,
+    world_y: f32,
+    pick_radius: f32,
+    screen_x: u32,
+    screen_y: u32,
+    human_note: str,
+    max_neighbors: u64,
+    neighbor_radius: f32,
+) -> ClickResult {
+    let rad: f32 = if pick_radius <= 0.1f32 { 8.0f32 } else { pick_radius }
+    let best_d: f32 = rad + 64.0f32
+    let hit_table: Option<u32> = .None
+    let hit_row: Option<u32> = .None
+
+    let sv = s.world.statics.cols.view_of()
+    s.world.static_tlas.for_each_in_aabb(
+        s.world.sector_blases.view_of(),
+        world_x - rad,
+        world_y - rad,
+        world_x + rad,
+        world_y + rad,
+    ) { loc =>
+        let r = loc.row.to_u64()
+        if r < sv.x.len() {
+            let dx = sv.x[r] - world_x
+            let dy = sv.y[r] - world_y
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d <= sv.radius[r] + rad && d < best_d {
+                best_d = d
+                hit_table = .Some(TABLE_OPEN_STATICS)
+                hit_row = .Some(loc.row)
+            }
+        }
+    }
+
+    let dyn_chunks = s.world.dynamics.chunks_view()
+    s.world.dyn_hash.for_each_in_radius(world_x, world_y, rad + 2.0f32) { loc =>
+        if loc.table == TABLE_OPEN_DYNAMICS {
+            let r = loc.row.to_u64()
+            let ci = r >> rome.core.CHUNK_SHIFT
+            let lane = r & rome.core.CHUNK_MASK
+            if ci < dyn_chunks.len() {
+                let dv = dyn_chunks[ci].cols.view_of()
+                if lane < dv.x.len() {
+                    let dx = dv.x[lane] - world_x
+                    let dy = dv.y[lane] - world_y
+                    let d = std.f32.sqrt(dx * dx + dy * dy)
+                    if d <= dv.radius[lane] + rad && d < best_d {
+                        best_d = d
+                        hit_table = .Some(TABLE_OPEN_DYNAMICS)
+                        hit_row = .Some(loc.row)
+                    }
+                }
+            }
+        }
+    }
+
+    let hit_entity: Option<rome.agent.EntityView> = .None
+    let meta: Option<rome.agent.EntityMetaView> = .None
+    let fields: Vec<rome.agent.NamedField> = Vec.new<rome.agent.NamedField>()
+    if hit_table is .Some(tid) {
+        if hit_row is .Some(row_u32) {
+            let maybe_ent: Option<rome.core.Entity> = if tid == TABLE_OPEN_STATICS {
+                s.world.statics.entity_at(row_u32.to_u64())
+            } else {
+                s.world.dynamics.entity_at(row_u32.to_u64())
+            }
+            if maybe_ent is .Some(ent) {
+                let insp = s.inspect_entity(ent)
+                hit_entity = .Some(insp.entity)
+                meta = insp.meta
+                fields = insp.fields
+            }
+        }
+    }
+
+    let k_cap: u64 = if max_neighbors == 0u64 { 8u64 } else { max_neighbors }
+    let nb_r: f32 = if neighbor_radius <= 0.0f32 { 32.0f32 } else { neighbor_radius }
+    let neighbors: Vec<rome.agent.NeighborSummary> = Vec.with_capacity<rome.agent.NeighborSummary>(k_cap)
+    s.world.dyn_hash.for_each_in_radius(world_x, world_y, nb_r) { loc =>
+        if neighbors.len() < k_cap && loc.table == TABLE_OPEN_DYNAMICS {
+            let r = loc.row.to_u64()
+            let ci = r >> rome.core.CHUNK_SHIFT
+            let lane = r & rome.core.CHUNK_MASK
+            if ci < dyn_chunks.len() {
+                let dv = dyn_chunks[ci].cols.view_of()
+                if lane < dv.x.len() {
+                    if dyn_chunks[ci].entity_at(lane) is .Some(ne) {
+                        let dx = dv.x[lane] - world_x
+                        let dy = dv.y[lane] - world_y
+                        let dist = std.f32.sqrt(dx * dx + dy * dy)
+                        let lbl: str = if s.cold_meta.resolve_view(s.interner, ne) is .Some(mv) {
+                            mv.label
+                        } else {
+                            ""
+                        }
+                        neighbors.push(rome.agent.NeighborSummary {
+                            entity: rome.agent.EntityView.from_entity(ne),
+                            table_id: loc.table,
+                            row: loc.row,
+                            x: dv.x[lane],
+                            y: dv.y[lane],
+                            dist,
+                            label: lbl,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let final_dist: f32 = if hit_table.is_some() { best_d } else { rad }
+    let ev = rome.agent.PickFeedbackEvent {
+        tick: s.clock.tick,
+        world_hash: s.world.world_hash(s.clock),
+        hit_entity,
+        table_id: hit_table,
+        row: hit_row,
+        hit_x: world_x,
+        hit_y: world_y,
+        hit_z: 0.0f32,
+        normal_x: 0.0f32,
+        normal_y: 0.0f32,
+        normal_z: 1.0f32,
+        hit_dist: final_dist,
+        screen_x,
+        screen_y,
+        meta,
+        fields,
+        neighbors,
+        camera: rome.agent.CameraPose.default_2d(world_x, world_y),
+        human_note: human_note.clone(),
+    }
+    let queued = s.feedback.push(move ev)
+    ClickResult {
+        queued,
+        hit_entity,
+        hit_dist: final_dist,
+        pending_feedback: s.feedback.len(),
+    }
+}
+
+priv fn gather_open_world_into(
+    world: demo.game.OpenWorld,
+    cam_x: f64,
+    cam_y: f64,
+    half_h: f32,
+    aspect: f32,
+    mut out: Vec<rome.host.Instance2D>,
+) -> (u64, bool) {
+    out.clear()
+    let used_lin = demo.game.for_each_open_world_visual(
+        world, cam_x, cam_y, half_h, aspect, true, 1.0f32, 0.016666667f32,
+    ) { x, y, radius, rgba =>
+        if out.len() < rome.host.MAX_INSTANCES {
+            out.push(rome.host.Instance2D { x, y, radius, rgba })
+        }
+    }
+    (out.len(), used_lin)
+}
+
+/// Renders `OpenWorld` headlessly via `Offscreen Vulkan`, computes `PixelStats`, and writes optional PNG.
+pub fn AgentSession.capture_frame(
+    mut s: AgentSession,
+    surf: rome.host.SurfaceHandle,
+    cam_x: f64,
+    cam_y: f64,
+    half_h: f32,
+    out_path: str,
+) -> DemoCaptureResult needs { rome.host.Gfx, std.sys.Fs } fails { rome.host.Error, std.sys.IoError } {
+    let hh: f32 = std.f32.min(std.f32.max(half_h, 24.0f32), 9500.0f32)
+    let aspect: f32 = s.off_width.to_f32() / s.off_height.to_f32()
+    let half_w: f32 = hh * aspect
+    let (vis_count, used_lin) = gather_open_world_into(s.world, cam_x, cam_y, hh, aspect, mut s.vis_instances)
+
+    let min_world_r: f32 = (hh * 2.0f32 / s.off_height.to_f32()) * 1.5f32
+    let byte_len: u64 = s.off_width.to_u64() * s.off_height.to_u64() * 4u64
+    let t0 = std.perf.now_ns()
+    let _rc = rome.host.Gfx.render_offscreen_rgba(
+        surf,
+        rome.host.ClearColor.rgba(0.035f32, 0.050f32, 0.080f32, 1.0f32),
+        1.0f32 / half_w,
+        1.0f32 / hh,
+        min_world_r,
+        s.vis_instances.view_of(),
+        mut s.rgba_buf.slice_mut(0u64, byte_len),
+    )?
+    let render_us = (std.perf.now_ns() - t0) / 1000u64
+
+    let raw = s.rgba_buf.view_of()
+    let bg_r: u8 = if byte_len >= 4u64 { raw[0u64] } else { 0u8 }
+    let bg_g: u8 = if byte_len >= 4u64 { raw[1u64] } else { 0u8 }
+    let bg_b: u8 = if byte_len >= 4u64 { raw[2u64] } else { 0u8 }
+    let stats = rome.agent.analyze_rgba(raw, s.off_width, s.off_height, bg_r, bg_g, bg_b, 10u8)
+
+    let png_len: u64 = 0u64
+    let saved: str = ""
+    if !out_path.is_empty() {
+        if rome.agent.encode_rgba_png(raw, s.off_width, s.off_height, mut s.png_buf) {
+            png_len = s.png_buf.len()
+            std.sys.Fs.write_atomic(out_path, s.png_buf.view_of())?
+            saved = out_path.clone()
+        }
+    }
+    DemoCaptureResult {
+        tick: s.clock.tick,
+        world_hash: s.world.world_hash(s.clock),
+        visible_instances: vis_count,
+        cull_used_linear: used_lin,
+        render_us,
+        png_bytes: png_len,
+        saved_path: saved,
+        stats,
     }
 }
 
