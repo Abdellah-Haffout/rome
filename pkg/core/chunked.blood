@@ -376,6 +376,7 @@ pub fn ChunkedTable.push_with<C: Columns>(
         }
         let next_ci: u64 = t.chunks.len()
         fresh.base_row = (next_ci << CHUNK_SHIFT).to_u32()
+        fresh.dirty.clear_all()
         t.chunks.push(move fresh)
     }
     let ci: u64 = t.chunks.len() - 1u64
@@ -531,6 +532,7 @@ pub fn ChunkedTable.swap_remove<C: Columns>(
 
         if t.chunks[dst_ci].row_to_entity.is_empty() {
             if t.chunks.try_pop() is .Some(empty_ch) {
+                empty_ch.dirty.clear_all()
                 t.spare_chunks.push(move empty_ch)
             }
         }
@@ -579,6 +581,7 @@ pub fn ChunkedTable.swap_remove<C: Columns>(
     last_ch.dirty.clear_bit(old_last_lane)
 
     if last_ch.row_to_entity.is_empty() {
+        last_ch.dirty.clear_all()
         t.spare_chunks.push(move last_ch)
     } else {
         t.chunks.push(move last_ch)

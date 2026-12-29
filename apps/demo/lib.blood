@@ -1,0 +1,393 @@
+namespace demo.app
+
+// ============================================================================
+// Pure Shipping Application (`apps/demo` — ZERO `tools/*` Dependency!)
+// Fixed-timestep simulation + Floating Origin + Adaptive Frustum/Linear Culling
+// + Zero-Alloc `@ptr` Vulkan Instancing (`164,000` Open-World Entities).
+// ============================================================================
+
+pub const FIXED_DT_NS: u64 = 16666667u64
+pub const FIXED_DT_S: f32 = 0.016666667f32
+pub const MAX_SIM_SUBSTEPS: u32 = 4u32
+/// Max HashGrid AABB cell count before falling back to linear chunk scan (prevents Zoom-Out trap!).
+pub const HASH_AABB_MAX_CELLS: u64 = 2048u64
+pub const CAM_MIN_HALF_H: f32 = 24.0f32
+pub const CAM_MAX_HALF_H: f32 = 9500.0f32
+pub const FRUSTUM_MARGIN: f32 = 48.0f32
+
+priv const COL_SKYSCRAPER: u32 = 0xDC_C4_80_4Au32
+priv const COL_BUILDING: u32 = 0xD7_BC_9A_74u32
+priv const COL_TREE: u32 = 0xD7_76_A8_3Au32
+priv const COL_PROP: u32 = 0xB9_98_8C_80u32
+priv const COL_ACTOR_FAST: u32 = 0xF5_4C_8A_FFu32
+priv const COL_ACTOR_NORM: u32 = 0xEB_5C_D0_FFu32
+
+pub struct DemoApp {
+    pub world: demo.game.OpenWorld,
+    pub clock: rome.core.SimClock,
+    pub camera: rome.host.Camera2D,
+    pub visible_instances: Vec<rome.host.Instance2D>,
+    pub accum_ns: u64,
+    pub frame_index: u64,
+    pub paused: bool,
+    pub space_was_down: bool,
+}
+
+pub fn DemoApp.new_open_world() -> DemoApp fails { rome.core.TableError } {
+    DemoApp.new_scaled(
+        demo.game.OW_STATIC_SECTORS,
+        demo.game.OW_STATICS_PER_SECTOR,
+        demo.game.OW_TOTAL_DYNAMICS,
+    )?
+}
+
+pub fn DemoApp.new_scaled(
+    n_sectors: u32,
+    statics_per_sector: u32,
+    n_dynamics: u32,
+) -> DemoApp fails { rome.core.TableError } {
+    let world = demo.game.OpenWorld.scenario_scaled(
+        n_sectors,
+        statics_per_sector,
+        n_dynamics,
+        demo.game.OW_SEED,
+    )?
+    // Start focused over Downtown Sector 0 (-8064, -8064) with dense landmarks + bustling actors.
+    DemoApp {
+        world,
+        clock: rome.core.SimClock.fixed(FIXED_DT_NS),
+        camera: rome.host.Camera2D {
+            x: -8064.0f64,
+            y: -8064.0f64,
+            half_height: 240.0f32,
+        },
+        visible_instances: Vec.with_capacity<rome.host.Instance2D>(rome.host.MAX_INSTANCES),
+        accum_ns: 0u64,
+        frame_index: 0u64,
+        paused: false,
+        space_was_down: false,
+    }
+}
+
+/// Applies raw camera pan (`WASD`), zoom (`scroll_y`, `Q`/`E`, `+/-`), and pause toggle (`Space`).
+pub fn DemoApp.update_camera(mut app: DemoApp, ps: rome.host.PollState, dt_s: f32) {
+    let space_down: bool = (ps.key_bits & rome.host.KEY_SPACE) != 0u32
+    if space_down && !app.space_was_down {
+        app.paused = !app.paused
+    }
+    app.space_was_down = space_down
+
+    let pan_step: f64 = app.camera.half_height.to_f64() * 1.4f64 * dt_s.to_f64()
+    if (ps.key_bits & rome.host.KEY_W) != 0u32 {
+        app.camera.y = app.camera.y + pan_step
+    }
+    if (ps.key_bits & rome.host.KEY_S) != 0u32 {
+        app.camera.y = app.camera.y - pan_step
+    }
+    if (ps.key_bits & rome.host.KEY_D) != 0u32 {
+        app.camera.x = app.camera.x + pan_step
+    }
+    if (ps.key_bits & rome.host.KEY_A) != 0u32 {
+        app.camera.x = app.camera.x - pan_step
+    }
+
+    let h: f32 = app.camera.half_height
+    if ps.scroll_y != 0.0f64 {
+        let factor: f32 = std.f32.min(std.f32.max(1.0f32 - ps.scroll_y.to_f32() * 0.14f32, 0.60f32), 1.65f32)
+        h = h * factor
+    }
+    if (ps.key_bits & (rome.host.KEY_Q | rome.host.KEY_MINUS)) != 0u32 {
+        h = h * (1.0f32 + 1.4f32 * dt_s)
+    }
+    if (ps.key_bits & (rome.host.KEY_E | rome.host.KEY_PLUS)) != 0u32 {
+        h = h * std.f32.max(1.0f32 - 1.4f32 * dt_s, 0.5f32)
+    }
+    app.camera.half_height = std.f32.min(std.f32.max(h, CAM_MIN_HALF_H), CAM_MAX_HALF_H)
+}
+
+@inline
+priv fn static_color_for_radius(r: f32) -> u32 {
+    if r >= 30.0f32 {
+        COL_SKYSCRAPER
+    } else if r >= 10.0f32 {
+        COL_BUILDING
+    } else if r >= 2.0f32 {
+        COL_TREE
+    } else {
+        COL_PROP
+    }
+}
+
+/// Disjoint read/write kernel so Blood's `[access]` checker proves `world` (read-only) and
+/// `out` (`mut`) never alias with zero overhead.
+@inline(never)
+pub fn gather_open_world_instances(
+    world: demo.game.OpenWorld,
+    camera: rome.host.Camera2D,
+    paused: bool,
+    aspect: f32,
+    alpha: f32,
+    mut out: Vec<rome.host.Instance2D>,
+) -> (u64, bool) {
+    out.clear()
+
+    let cam_x: f64 = camera.x
+    let cam_y: f64 = camera.y
+    let half_h: f64 = camera.half_height.to_f64()
+    let half_w: f64 = half_h * aspect.to_f64()
+    let min_x: f32 = (cam_x - half_w).to_f32() - FRUSTUM_MARGIN
+    let max_x: f32 = (cam_x + half_w).to_f32() + FRUSTUM_MARGIN
+    let min_y: f32 = (cam_y - half_h).to_f32() - FRUSTUM_MARGIN
+    let max_y: f32 = (cam_y + half_h).to_f32() + FRUSTUM_MARGIN
+
+    // 1) Multi-scale statics via 2-level TLAS/BLAS frustum AABB cull (`~18 µs`).
+    let sv = world.statics.cols.view_of()
+    let s_len: u64 = sv.x.len()
+    if sv.y.len() >= s_len && sv.radius.len() >= s_len {
+        world.static_tlas.for_each_in_aabb(
+            world.sector_blases.view_of(),
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        ) { loc =>
+            let r: u64 = loc.row.to_u64()
+            if r < s_len && out.len() < rome.host.MAX_INSTANCES {
+                let rad: f32 = sv.radius[r]
+                let rx: f32 = (sv.x[r].to_f64() - cam_x).to_f32()
+                let ry: f32 = (sv.y[r].to_f64() - cam_y).to_f32()
+                out.push(rome.host.Instance2D {
+                    x: rx,
+                    y: ry,
+                    radius: rad,
+                    rgba: static_color_for_radius(rad),
+                })
+            }
+        }
+    }
+
+    // 2) Dynamics: choose HashGrid AABB when zoomed in (`nx * ny <= 2048`), else linear chunk scan!
+    let inv_cell: f32 = 1.0f32 / demo.game.OW_HASH_CELL_SIZE
+    let cx0: i64 = std.f32.floor(min_x * inv_cell).to_i64()
+    let cx1: i64 = std.f32.floor(max_x * inv_cell).to_i64()
+    let cy0: i64 = std.f32.floor(min_y * inv_cell).to_i64()
+    let cy1: i64 = std.f32.floor(max_y * inv_cell).to_i64()
+    let nx: u64 = if cx1 >= cx0 { (cx1 - cx0).to_u64().wrapping_add(1u64) } else { 1u64 }
+    let ny: u64 = if cy1 >= cy0 { (cy1 - cy0).to_u64().wrapping_add(1u64) } else { 1u64 }
+    let use_linear: bool =
+        nx > HASH_AABB_MAX_CELLS || ny > HASH_AABB_MAX_CELLS || nx.wrapping_mul(ny) > HASH_AABB_MAX_CELLS
+
+    let back_dt: f32 = if paused { 0.0f32 } else { (1.0f32 - alpha) * FIXED_DT_S }
+    let chunks = world.dynamics.chunks_view()
+    let n_chunks: u64 = chunks.len()
+
+    if !use_linear {
+        world.dyn_hash.for_each_in_aabb(min_x, min_y, max_x, max_y) { loc =>
+            if out.len() < rome.host.MAX_INSTANCES {
+                let r: u64 = loc.row.to_u64()
+                let ci: u64 = r >> rome.core.CHUNK_SHIFT
+                let lane: u64 = r & rome.core.CHUNK_MASK
+                if ci < n_chunks {
+                    let dv = chunks[ci].cols.view_of()
+                    if lane < dv.x.len()
+                        && lane < dv.y.len()
+                        && lane < dv.vx.len()
+                        && lane < dv.vy.len()
+                        && lane < dv.radius.len()
+                    {
+                        let vx: f32 = dv.vx[lane]
+                        let vy: f32 = dv.vy[lane]
+                        let wx: f32 = std.f32.fma(-vx, back_dt, dv.x[lane])
+                        let wy: f32 = std.f32.fma(-vy, back_dt, dv.y[lane])
+                        if wx >= min_x && wx <= max_x && wy >= min_y && wy <= max_y {
+                            let speed2: f32 = vx * vx + vy * vy
+                            let col: u32 = if speed2 >= 100.0f32 { COL_ACTOR_FAST } else { COL_ACTOR_NORM }
+                            out.push(rome.host.Instance2D {
+                                x: (wx.to_f64() - cam_x).to_f32(),
+                                y: (wy.to_f64() - cam_y).to_f32(),
+                                radius: dv.radius[lane],
+                                rgba: col,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for ci in 0u64..n_chunks {
+            let dv = chunks[ci].cols.view_of()
+            let n: u64 = dv.x.len()
+            if dv.y.len() < n || dv.vx.len() < n || dv.vy.len() < n || dv.radius.len() < n {
+                continue
+            }
+            for li in 0u64..n {
+                if out.len() >= rome.host.MAX_INSTANCES {
+                    break
+                }
+                let vx: f32 = dv.vx[li]
+                let vy: f32 = dv.vy[li]
+                let wx: f32 = std.f32.fma(-vx, back_dt, dv.x[li])
+                let wy: f32 = std.f32.fma(-vy, back_dt, dv.y[li])
+                if wx >= min_x && wx <= max_x && wy >= min_y && wy <= max_y {
+                    let speed2: f32 = vx * vx + vy * vy
+                    let col: u32 = if speed2 >= 100.0f32 { COL_ACTOR_FAST } else { COL_ACTOR_NORM }
+                    out.push(rome.host.Instance2D {
+                        x: (wx.to_f64() - cam_x).to_f32(),
+                        y: (wy.to_f64() - cam_y).to_f32(),
+                        radius: dv.radius[li],
+                        rgba: col,
+                    })
+                }
+            }
+        }
+    }
+
+    (out.len(), use_linear)
+}
+
+/// Packs visible static (TLAS/BLAS frustum cull) and dynamic entities into `app.visible_instances`
+/// using Floating Origin (`f64` camera subtraction) with **0 heap allocs and 0 buffer copies**.
+@inline(never)
+pub fn DemoApp.gather_visible_instances(
+    mut app: DemoApp,
+    aspect: f32,
+    alpha: f32,
+) -> (u64, bool) {
+    gather_open_world_instances(
+        app.world,
+        app.camera,
+        app.paused,
+        aspect,
+        alpha,
+        mut app.visible_instances,
+    )
+}
+
+/// Runs one complete shipping frame: camera update, `Fixed`-timestep simulation substeps,
+/// zero-alloc frustum/linear instance gather, and direct `@ptr` Vulkan instanced present.
+pub fn DemoApp.step_and_render(
+    mut app: DemoApp,
+    surf: rome.host.SurfaceHandle,
+    ps: rome.host.PollState,
+    dt_frame_ns: u64,
+) -> rome.host.FrameStats needs { rome.host.Gfx, std.tasks.Tasks } fails { rome.host.Error } {
+    let t_frame0: u64 = std.perf.now_ns()
+    let clamped_ns: u64 = if dt_frame_ns > 50000000u64 { 50000000u64 } else { dt_frame_ns }
+    let dt_cam_s: f32 = clamped_ns.to_f32() * 0.000000001f32
+    app.update_camera(ps, dt_cam_s)
+
+    // Fixed-timestep simulation accumulator (no Variable physics drift!).
+    let t_sim0: u64 = std.perf.now_ns()
+    let sim_ticks: u32 = 0u32
+    if !app.paused {
+        app.accum_ns = app.accum_ns.wrapping_add(clamped_ns)
+        while app.accum_ns >= FIXED_DT_NS && sim_ticks < MAX_SIM_SUBSTEPS {
+            let dt: f32 = app.clock.advance(FIXED_DT_NS)
+            app.world.rebuild_dynamic_hash()
+            let _ = app.world.step_heavy_gather_parallel(dt, 1u64)
+            app.accum_ns = app.accum_ns.wrapping_sub(FIXED_DT_NS)
+            sim_ticks = sim_ticks.wrapping_add(1u32)
+        }
+        if app.accum_ns >= FIXED_DT_NS {
+            app.accum_ns = app.accum_ns % FIXED_DT_NS
+        }
+    }
+    let sim_us: u32 = ((std.perf.now_ns() - t_sim0) / 1000u64).to_u32()
+
+    let fb_w: f32 = if ps.fb_width > 0u32 { ps.fb_width.to_f32() } else { 1280.0f32 }
+    let fb_h: f32 = if ps.fb_height > 0u32 { ps.fb_height.to_f32() } else { 720.0f32 }
+    let aspect: f32 = fb_w / fb_h
+    let alpha: f32 = std.f32.min(std.f32.max(app.accum_ns.to_f32() / FIXED_DT_NS.to_f32(), 0.0f32), 1.0f32)
+
+    let t_g0: u64 = std.perf.now_ns()
+    let (vis_count, used_linear) = app.gather_visible_instances(aspect, alpha)
+    let gather_us: u32 = ((std.perf.now_ns() - t_g0) / 1000u64).to_u32()
+
+    let half_h: f32 = app.camera.half_height
+    let half_w: f32 = half_h * aspect
+    // Guarantee >= 1.5 px radius even when zoomed all the way out to 16 km.
+    let min_world_r: f32 = (half_h * 2.0f32 / fb_h) * 1.5f32
+
+    let t_p0: u64 = std.perf.now_ns()
+    let _rc = rome.host.Gfx.render_instances(
+        surf,
+        rome.host.ClearColor.rgba(0.035f32, 0.050f32, 0.080f32, 1.0f32),
+        1.0f32 / half_w,
+        1.0f32 / half_h,
+        min_world_r,
+        app.visible_instances.view_of(),
+    )?
+    let present_us: u32 = ((std.perf.now_ns() - t_p0) / 1000u64).to_u32()
+    let frame_us: u32 = ((std.perf.now_ns() - t_frame0) / 1000u64).to_u32()
+
+    let idx: u64 = app.frame_index
+    app.frame_index = app.frame_index.wrapping_add(1u64)
+    rome.host.FrameStats {
+        frame_index: idx,
+        sim_ticks,
+        visible_instances: vis_count.to_u32(),
+        sim_us,
+        gather_us,
+        present_us,
+        frame_us,
+        cull_used_linear: used_linear,
+    }
+}
+
+/// Pure shipping `Rome` open-world entrypoint (`apps/demo` — ZERO `tools/*` linked!).
+/// Controls: `WASD` pan, Mouse Wheel / `Q`/`E` / `+`/`-` zoom, `Space` pause, `ESC` quit.
+pub fn main() -> u8 {
+    let ok: bool = provide { std.sys.SystemStdio, std.tasks.PoolTasks, rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            try {
+                let app = DemoApp.new_open_world()?
+                let config = rome.host.WindowConfig {
+                    width: 1280u32,
+                    height: 720u32,
+                    title: "Rome v0.1 — 164k Open World [WASD pan | Wheel/Q/E zoom | Space pause | ESC quit]",
+                    present_mode: .Mailbox,
+                }
+                let surf = rome.host.Gfx.open(config)?
+                let info = rome.host.Gfx.gpu_info(surf)
+                std.sys.Stdio.eprintln(
+                    "ROME_DEMO gpu=${info.device_name} discrete=${info.is_discrete} entities=${app.world.entities.live_count()}",
+                )
+
+                let prev_ns: u64 = std.perf.now_ns()
+                let report_ns: u64 = prev_ns
+                let frames_in_sec: u64 = 0u64
+                loop {
+                    let ps = rome.host.Gfx.poll(surf)
+                    if !ps.open || (ps.key_bits & rome.host.KEY_ESC) != 0u32 {
+                        break
+                    }
+                    let now_ns: u64 = std.perf.now_ns()
+                    let dt_ns: u64 = now_ns.wrapping_sub(prev_ns)
+                    prev_ns = now_ns
+
+                    let stats = app.step_and_render(surf, ps, dt_ns)?
+                    frames_in_sec = frames_in_sec.wrapping_add(1u64)
+
+                    if now_ns.wrapping_sub(report_ns) >= 1000000000u64 {
+                        let mode_str: str = if stats.cull_used_linear { "linear" } else { "hash" }
+                        std.sys.Stdio.eprintln(
+                            "ROME_FPS fps=${frames_in_sec} visible=${stats.visible_instances} cull=${mode_str} sim_us=${stats.sim_us} gather_us=${stats.gather_us} present_us=${stats.present_us} half_h=${app.camera.half_height}",
+                        )
+                        frames_in_sec = 0u64
+                        report_ns = now_ns
+                    }
+                }
+                rome.host.Gfx.close(surf)
+                true
+            } catch {
+                rome.host.Error.InitFailed {} => false,
+                rome.host.Error.PresentFailed { .. } => false,
+                rome.core.TableError.InvalidTable { .. } => false,
+                rome.core.TableError.RowOutOfBounds { .. } => false,
+                rome.core.TableError.SpawnRejected { .. } => false,
+                rome.core.TableError.RowCountMismatch { .. } => false,
+            }
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}

@@ -9,6 +9,19 @@ test "host HeadlessGfx runs cleanly with zero FFI and zero window" {
         assert ps.open && ps.fb_width == 1280u32 && ps.fb_height == 720u32
         let rc = Gfx.clear_present(surf, ClearColor.rgba(0.08f32, 0.10f32, 0.14f32, 1.0f32))?
         assert rc == 0i32
+        let insts: [Instance2D; 2] = [
+            Instance2D { x: 0.0f32, y: 0.0f32, radius: 10.0f32, rgba: pack_rgba(255u8, 180u8, 64u8, 255u8) },
+            Instance2D { x: 25.0f32, y: -15.0f32, radius: 4.0f32, rgba: pack_rgba(80u8, 200u8, 255u8, 255u8) },
+        ]
+        let rc2 = Gfx.render_instances(
+            surf,
+            ClearColor.rgba(0.05f32, 0.07f32, 0.11f32, 1.0f32),
+            0.01f32,
+            0.01f32,
+            0.5f32,
+            insts,
+        )?
+        assert rc2 == 0i32
         let info = Gfx.gpu_info(surf)
         assert info.device_name == "HeadlessGfx"
         Gfx.close(surf)
@@ -65,13 +78,30 @@ test "host live Vulkan + GLFW smoke: skips headlessly if no display, otherwise p
             }
             assert !info.device_name.is_empty()
             assert info.api_version != 0u32
+            let insts: Vec<Instance2D> = Vec.with_capacity<Instance2D>(64u64)
+            for i in 0u64..64u64 {
+                let ang: f32 = (i.to_f32() / 64.0f32) * 6.2831853f32
+                insts.push(Instance2D {
+                    x: std.f32.cos(ang) * 40.0f32,
+                    y: std.f32.sin(ang) * 24.0f32,
+                    radius: 2.5f32,
+                    rgba: pack_rgba(90u8, 210u8, 255u8, 240u8),
+                })
+            }
             for f in 0u64..5u64 {
                 let ps = Gfx.poll(surf)
                 if !ps.open {
                     break
                 }
-                let shade: f32 = 0.08f32 + (f.to_f32() * 0.03f32)
-                let rc = Gfx.clear_present(surf, ClearColor.rgba(shade, 0.12f32, 0.18f32, 1.0f32))?
+                let shade: f32 = 0.04f32 + (f.to_f32() * 0.01f32)
+                let rc = Gfx.render_instances(
+                    surf,
+                    ClearColor.rgba(shade, 0.06f32, 0.10f32, 1.0f32),
+                    1.0f32 / 80.0f32,
+                    1.0f32 / 45.0f32,
+                    0.25f32,
+                    insts.view_of(),
+                )?
                 assert rc >= 0i32
             }
             Gfx.close(surf)

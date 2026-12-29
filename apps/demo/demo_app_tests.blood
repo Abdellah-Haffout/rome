@@ -1,0 +1,130 @@
+namespace demo.app
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_gather(mut app: DemoApp, aspect: f32, alpha: f32) -> (u64, bool) {
+    app.gather_visible_instances(aspect, alpha)
+}
+
+test "demo.app zoom-out fallback switches cleanly from HashGrid AABB to linear chunk scan with 0 allocs" {
+    let app = DemoApp.new_open_world()?
+    let aspect: f32 = 1280.0f32 / 720.0f32
+
+    // 1) Close-up downtown view (half_height = 200 m -> ~1,100 cells <= 2048): MUST use HashGrid!
+    app.camera = rome.host.Camera2D { x: -8064.0f64, y: -8064.0f64, half_height: 200.0f32 }
+    let (vis_close, lin_close) = guarded_gather(mut app, aspect, 0.5f32)
+    assert !lin_close
+    assert vis_close > 0u64
+    assert vis_close < 40000u64
+
+    // 2) Full 16 km map zoom-out (half_height = 9500 m -> > 1,000,000 cells): MUST switch to linear scan!
+    app.camera = rome.host.Camera2D { x: 0.0f64, y: 0.0f64, half_height: 9500.0f32 }
+    let (vis_wide, lin_wide) = guarded_gather(mut app, aspect, 0.5f32)
+    assert lin_wide
+    assert vis_wide == 164000u64
+}
+
+test "demo.app headless fixed-timestep loop handles scroll/Q/E zoom, WASD pan, and Space pause" {
+    let app = DemoApp.new_scaled(4u32, 100u32, 2048u32)?
+    provide { rome.host.HeadlessGfx, std.tasks.PoolTasks } {
+        let surf = rome.host.Gfx.open(rome.host.WindowConfig.default_720p("Demo Headless"))?
+
+        // Frame 1: pan right + zoom in via scroll wheel + run 1 fixed step.
+        let ps1 = rome.host.PollState {
+            open: true,
+            fb_width: 1280u32,
+            fb_height: 720u32,
+            mouse_x: 640.0f64,
+            mouse_y: 360.0f64,
+            mouse_ndc_x: 0.0f32,
+            mouse_ndc_y: 0.0f32,
+            scroll_y: 1.0f64,
+            mouse_buttons: 0u32,
+            key_bits: rome.host.KEY_D,
+        }
+        let cam_x0 = app.camera.x
+        let half_h0 = app.camera.half_height
+        let st1 = app.step_and_render(surf, ps1, FIXED_DT_NS)?
+        assert st1.sim_ticks == 1u32
+        assert st1.visible_instances > 0u32
+        assert app.camera.x > cam_x0
+        assert app.camera.half_height < half_h0
+
+        // Frame 2: zoom out via Q and toggle pause via Space.
+        let half_h1 = app.camera.half_height
+        let ps2 = rome.host.PollState {
+            open: true,
+            fb_width: 1280u32,
+            fb_height: 720u32,
+            mouse_x: 640.0f64,
+            mouse_y: 360.0f64,
+            mouse_ndc_x: 0.0f32,
+            mouse_ndc_y: 0.0f32,
+            scroll_y: 0.0f64,
+            mouse_buttons: 0u32,
+            key_bits: rome.host.KEY_Q | rome.host.KEY_SPACE,
+        }
+        let st2 = app.step_and_render(surf, ps2, FIXED_DT_NS)?
+        assert app.paused
+        assert st2.sim_ticks == 0u32
+        assert app.camera.half_height > half_h1
+
+        rome.host.Gfx.close(surf)
+    }
+}
+
+test "demo.app live Vulkan 164k open-world instanced render smoke (close-up + 16km zoom-out)" {
+    provide { rome.host.GfxSys, std.tasks.PoolTasks } {
+        if !rome.host.has_display() {
+            return
+        }
+        provide { rome.host.NativeGfx } {
+            let app = DemoApp.new_open_world()?
+            let config = rome.host.WindowConfig {
+                width: 1280u32,
+                height: 720u32,
+                title: "Rome Step 2 Live 164k Smoke",
+                present_mode: .Mailbox,
+            }
+            let surf = rome.host.Gfx.open(config)?
+
+            // 5 close-up downtown frames (`HashGrid` path) + 5 full-map 16 km frames (`linear` fallback, 164k instances!).
+            let close_gather_us: u32 = 999999u32
+            let close_present_us: u32 = 999999u32
+            let close_vis: u32 = 0u32
+            for _f in 0u64..5u64 {
+                let ps = rome.host.Gfx.poll(surf)
+                if !ps.open { break }
+                let st = app.step_and_render(surf, ps, FIXED_DT_NS)?
+                assert !st.cull_used_linear
+                close_vis = st.visible_instances
+                if st.gather_us < close_gather_us { close_gather_us = st.gather_us }
+                if st.present_us < close_present_us { close_present_us = st.present_us }
+            }
+
+            app.camera = rome.host.Camera2D { x: 0.0f64, y: 0.0f64, half_height: 9500.0f32 }
+            let wide_gather_us: u32 = 999999u32
+            let wide_present_us: u32 = 999999u32
+            let wide_sim_us: u32 = 999999u32
+            let wide_vis: u32 = 0u32
+            for _f in 0u64..5u64 {
+                let ps = rome.host.Gfx.poll(surf)
+                if !ps.open { break }
+                let st = app.step_and_render(surf, ps, FIXED_DT_NS)?
+                assert st.cull_used_linear
+                wide_vis = st.visible_instances
+                if st.sim_us < wide_sim_us { wide_sim_us = st.sim_us }
+                if st.gather_us < wide_gather_us { wide_gather_us = st.gather_us }
+                if st.present_us < wide_present_us { wide_present_us = st.present_us }
+            }
+
+            provide { std.sys.SystemStdio } {
+                std.sys.Stdio.eprintln(
+                    "STEP2_LIVE_164K close_vis=${close_vis} close_gather_us=${close_gather_us} close_present_us=${close_present_us} | wide_vis=${wide_vis} wide_sim_us=${wide_sim_us} wide_gather_us=${wide_gather_us} wide_present_us=${wide_present_us}",
+                )
+            }
+            assert close_vis > 0u32
+            assert wide_vis == 164000u32
+            rome.host.Gfx.close(surf)
+        }
+    }
+}

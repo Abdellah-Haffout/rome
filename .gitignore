@@ -1,4 +1,6 @@
 .blood/
+/debug/
+/release/
 *.exe
 *.dll
 *.pdb

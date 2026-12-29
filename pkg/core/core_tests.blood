@@ -1153,3 +1153,29 @@ test "parallel choose_batch enforces no-6-potatoes threshold and PoolTasks match
     assert cnt_p == n.to_u64()
     assert std.f32.to_bits(sum_s) == std.f32.to_bits(sum_p)
 }
+
+test "chunked table recycled spare chunk clears stale all_dirty before push_with" {
+    let ents = Entities.with_capacity(2048u32)
+    let tbl = ChunkedTable.with_capacity(0u32, 2048u32) { c =>
+        TestMoverRow.SoA.with_capacity(c)
+    }
+    let (e0, _r0) = tbl.spawn_with(mut ents) { mut cols =>
+        cols.push(TestMoverRow { x: 1.0f32, y: 2.0f32, vx: 0.0f32, vy: 0.0f32 })
+    }?
+    let chunks_m = tbl.chunks_mut()
+    chunks_m[0u64].mark_all_dirty()
+    assert tbl.chunks_view()[0u64].dirty.all_dirty
+
+    let _ = tbl.despawn_entity(mut ents, e0)?
+    assert tbl.chunk_count() == 0u64
+
+    let e_restored = Entity.new(0u32, 3u32)
+    let _ = tbl.push_with(e_restored) { mut cols =>
+        cols.push(TestMoverRow { x: 5.0f32, y: 6.0f32, vx: 0.0f32, vy: 0.0f32 })
+    }?
+    assert tbl.chunk_count() == 1u64
+    let ch0 = tbl.chunks_view()[0u64]
+    assert !ch0.dirty.all_dirty
+    assert ch0.dirty.is_lane_dirty(0u64)
+    assert !ch0.dirty.is_lane_dirty(1u64)
+}

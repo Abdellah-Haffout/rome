@@ -1,15 +1,22 @@
 #include "rome_gfx.h"
+#include "rome_shaders_spv.h"
 
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+_Static_assert(sizeof(RomeInstance2D) == 16u, "RomeInstance2D must be exactly 16 bytes");
+
 #define ROME_MAX_FRAMES_IN_FLIGHT 2u
 
+static int g_glfw_refcount = 0;
+
 typedef struct RomeGfxContext {
+    int glfw_ref_held;
     GLFWwindow *window;
     VkInstance instance;
     VkSurfaceKHR surface;
@@ -34,13 +41,32 @@ typedef struct RomeGfxContext {
     // Indexed by acquired `image_index` (sized to `image_count`) per Vulkan sync spec.
     VkSemaphore *render_finished;
 
+    // 2D instanced SDF pipeline (built once with dynamic viewport/scissor; zero vertex buffer).
+    VkPipelineLayout pipeline_layout;
+    VkPipeline pipeline;
+
+    // Persistently-mapped double-buffered instance storage (prefers ReBAR DEVICE_LOCAL|HOST_VISIBLE).
+    VkBuffer inst_buf[ROME_MAX_FRAMES_IN_FLIGHT];
+    VkDeviceMemory inst_mem[ROME_MAX_FRAMES_IN_FLIGHT];
+    void *inst_mapped[ROME_MAX_FRAMES_IN_FLIGHT];
+    int inst_is_rebar;
+
     VkCommandPool command_pool;
     VkCommandBuffer command_buffers[ROME_MAX_FRAMES_IN_FLIGHT];
     VkSemaphore image_available[ROME_MAX_FRAMES_IN_FLIGHT];
     VkFence in_flight[ROME_MAX_FRAMES_IN_FLIGHT];
     uint32_t current_frame;
     int framebuffer_resized;
+    double scroll_y_accum;
 } RomeGfxContext;
+
+static void rome_scroll_cb(GLFWwindow *win, double xoffset, double yoffset) {
+    (void)xoffset;
+    RomeGfxContext *ctx = (RomeGfxContext *)glfwGetWindowUserPointer(win);
+    if (ctx) {
+        ctx->scroll_y_accum += yoffset;
+    }
+}
 
 int32_t rome_gfx_has_display(void) {
     const char *skip = getenv("ROME_SKIP_LIVE_GPU");
@@ -225,7 +251,244 @@ static int pick_physical_device(RomeGfxContext *ctx) {
     return 1;
 }
 
-static void destroy_swapchain_resources(RomeGfxContext *ctx) {
+static void destroy_pipeline(RomeGfxContext *ctx) {
+    if (!ctx || ctx->device == VK_NULL_HANDLE) return;
+    if (ctx->pipeline != VK_NULL_HANDLE) {
+        vkDestroyPipeline(ctx->device, ctx->pipeline, NULL);
+        ctx->pipeline = VK_NULL_HANDLE;
+    }
+    if (ctx->pipeline_layout != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(ctx->device, ctx->pipeline_layout, NULL);
+        ctx->pipeline_layout = VK_NULL_HANDLE;
+    }
+}
+
+static int create_inst2d_pipeline(RomeGfxContext *ctx) {
+    if (ctx->render_pass == VK_NULL_HANDLE) return 0;
+
+    VkShaderModuleCreateInfo vs_ci;
+    memset(&vs_ci, 0, sizeof(vs_ci));
+    vs_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    vs_ci.codeSize = sizeof(rome_inst2d_vert_spv);
+    vs_ci.pCode = rome_inst2d_vert_spv;
+
+    VkShaderModule vert_mod = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(ctx->device, &vs_ci, NULL, &vert_mod) != VK_SUCCESS) {
+        return 0;
+    }
+
+    VkShaderModuleCreateInfo fs_ci;
+    memset(&fs_ci, 0, sizeof(fs_ci));
+    fs_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    fs_ci.codeSize = sizeof(rome_inst2d_frag_spv);
+    fs_ci.pCode = rome_inst2d_frag_spv;
+
+    VkShaderModule frag_mod = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(ctx->device, &fs_ci, NULL, &frag_mod) != VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, vert_mod, NULL);
+        return 0;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2];
+    memset(stages, 0, sizeof(stages));
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vert_mod;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = frag_mod;
+    stages[1].pName = "main";
+
+    VkVertexInputBindingDescription binding;
+    binding.binding = 0u;
+    binding.stride = (uint32_t)sizeof(RomeInstance2D);
+    binding.inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+
+    VkVertexInputAttributeDescription attrs[3];
+    attrs[0].location = 0u;
+    attrs[0].binding = 0u;
+    attrs[0].format = VK_FORMAT_R32G32_SFLOAT;
+    attrs[0].offset = (uint32_t)offsetof(RomeInstance2D, x);
+
+    attrs[1].location = 1u;
+    attrs[1].binding = 0u;
+    attrs[1].format = VK_FORMAT_R32_SFLOAT;
+    attrs[1].offset = (uint32_t)offsetof(RomeInstance2D, radius);
+
+    attrs[2].location = 2u;
+    attrs[2].binding = 0u;
+    attrs[2].format = VK_FORMAT_R32_UINT;
+    attrs[2].offset = (uint32_t)offsetof(RomeInstance2D, rgba);
+
+    VkPipelineVertexInputStateCreateInfo vi;
+    memset(&vi, 0, sizeof(vi));
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vi.vertexBindingDescriptionCount = 1u;
+    vi.pVertexBindingDescriptions = &binding;
+    vi.vertexAttributeDescriptionCount = 3u;
+    vi.pVertexAttributeDescriptions = attrs;
+
+    VkPipelineInputAssemblyStateCreateInfo ia;
+    memset(&ia, 0, sizeof(ia));
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    VkPipelineViewportStateCreateInfo vp;
+    memset(&vp, 0, sizeof(vp));
+    vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp.viewportCount = 1u;
+    vp.scissorCount = 1u;
+
+    VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dyn;
+    memset(&dyn, 0, sizeof(dyn));
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = 2u;
+    dyn.pDynamicStates = dyn_states;
+
+    VkPipelineRasterizationStateCreateInfo rast;
+    memset(&rast, 0, sizeof(rast));
+    rast.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rast.polygonMode = VK_POLYGON_MODE_FILL;
+    rast.cullMode = VK_CULL_MODE_NONE;
+    rast.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rast.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo ms;
+    memset(&ms, 0, sizeof(ms));
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineColorBlendAttachmentState blend_att;
+    memset(&blend_att, 0, sizeof(blend_att));
+    blend_att.blendEnable = VK_TRUE;
+    blend_att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    blend_att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blend_att.colorBlendOp = VK_BLEND_OP_ADD;
+    blend_att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    blend_att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blend_att.alphaBlendOp = VK_BLEND_OP_ADD;
+    blend_att.colorWriteMask =
+        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+    VkPipelineColorBlendStateCreateInfo blend;
+    memset(&blend, 0, sizeof(blend));
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    blend.attachmentCount = 1u;
+    blend.pAttachments = &blend_att;
+
+    VkPushConstantRange pc_range;
+    pc_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    pc_range.offset = 0u;
+    pc_range.size = 16u;
+
+    VkPipelineLayoutCreateInfo pl_ci;
+    memset(&pl_ci, 0, sizeof(pl_ci));
+    pl_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pl_ci.pushConstantRangeCount = 1u;
+    pl_ci.pPushConstantRanges = &pc_range;
+
+    if (vkCreatePipelineLayout(ctx->device, &pl_ci, NULL, &ctx->pipeline_layout) != VK_SUCCESS) {
+        vkDestroyShaderModule(ctx->device, frag_mod, NULL);
+        vkDestroyShaderModule(ctx->device, vert_mod, NULL);
+        return 0;
+    }
+
+    VkGraphicsPipelineCreateInfo gp_ci;
+    memset(&gp_ci, 0, sizeof(gp_ci));
+    gp_ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp_ci.stageCount = 2u;
+    gp_ci.pStages = stages;
+    gp_ci.pVertexInputState = &vi;
+    gp_ci.pInputAssemblyState = &ia;
+    gp_ci.pViewportState = &vp;
+    gp_ci.pRasterizationState = &rast;
+    gp_ci.pMultisampleState = &ms;
+    gp_ci.pColorBlendState = &blend;
+    gp_ci.pDynamicState = &dyn;
+    gp_ci.layout = ctx->pipeline_layout;
+    gp_ci.renderPass = ctx->render_pass;
+    gp_ci.subpass = 0u;
+
+    VkResult pr = vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1u, &gp_ci, NULL, &ctx->pipeline);
+    vkDestroyShaderModule(ctx->device, frag_mod, NULL);
+    vkDestroyShaderModule(ctx->device, vert_mod, NULL);
+    if (pr != VK_SUCCESS) {
+        destroy_pipeline(ctx);
+        return 0;
+    }
+    return 1;
+}
+
+static int find_memory_type(
+    VkPhysicalDevice phys,
+    uint32_t type_filter,
+    VkMemoryPropertyFlags required,
+    uint32_t *out_index
+) {
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        if ((type_filter & (1u << i)) &&
+            ((mp.memoryTypes[i].propertyFlags & required) == required)) {
+            *out_index = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int create_instance_buffers(RomeGfxContext *ctx) {
+    const VkDeviceSize byte_size = (VkDeviceSize)ROME_MAX_INSTANCES * (VkDeviceSize)sizeof(RomeInstance2D);
+    ctx->inst_is_rebar = 0;
+    for (uint32_t i = 0; i < ROME_MAX_FRAMES_IN_FLIGHT; ++i) {
+        VkBufferCreateInfo b_ci;
+        memset(&b_ci, 0, sizeof(b_ci));
+        b_ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        b_ci.size = byte_size;
+        b_ci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        b_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(ctx->device, &b_ci, NULL, &ctx->inst_buf[i]) != VK_SUCCESS) {
+            return 0;
+        }
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(ctx->device, ctx->inst_buf[i], &req);
+
+        uint32_t mem_idx = 0;
+        VkMemoryPropertyFlags rebar_flags =
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        VkMemoryPropertyFlags host_flags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if (find_memory_type(ctx->phys_device, req.memoryTypeBits, rebar_flags, &mem_idx)) {
+            ctx->inst_is_rebar = 1;
+        } else if (!find_memory_type(ctx->phys_device, req.memoryTypeBits, host_flags, &mem_idx)) {
+            return 0;
+        }
+
+        VkMemoryAllocateInfo a_ci;
+        memset(&a_ci, 0, sizeof(a_ci));
+        a_ci.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        a_ci.allocationSize = req.size;
+        a_ci.memoryTypeIndex = mem_idx;
+        if (vkAllocateMemory(ctx->device, &a_ci, NULL, &ctx->inst_mem[i]) != VK_SUCCESS) {
+            return 0;
+        }
+        if (vkBindBufferMemory(ctx->device, ctx->inst_buf[i], ctx->inst_mem[i], 0) != VK_SUCCESS) {
+            return 0;
+        }
+        if (vkMapMemory(ctx->device, ctx->inst_mem[i], 0, byte_size, 0, &ctx->inst_mapped[i]) != VK_SUCCESS) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void destroy_swapchain_resources(RomeGfxContext *ctx, int destroy_render_pass) {
     if (!ctx || ctx->device == VK_NULL_HANDLE) return;
     if (ctx->render_finished) {
         for (uint32_t i = 0; i < ctx->image_count; ++i) {
@@ -245,7 +508,8 @@ static void destroy_swapchain_resources(RomeGfxContext *ctx) {
         free(ctx->framebuffers);
         ctx->framebuffers = NULL;
     }
-    if (ctx->render_pass != VK_NULL_HANDLE) {
+    if (destroy_render_pass && ctx->render_pass != VK_NULL_HANDLE) {
+        destroy_pipeline(ctx);
         vkDestroyRenderPass(ctx->device, ctx->render_pass, NULL);
         ctx->render_pass = VK_NULL_HANDLE;
     }
@@ -342,6 +606,7 @@ static int create_swapchain_resources(RomeGfxContext *ctx) {
     sc_ci.presentMode = ctx->active_present_mode;
     sc_ci.clipped = VK_TRUE;
 
+    VkFormat prev_format = ctx->swapchain_format;
     if (vkCreateSwapchainKHR(ctx->device, &sc_ci, NULL, &ctx->swapchain) != VK_SUCCESS) {
         return 0;
     }
@@ -354,7 +619,7 @@ static int create_swapchain_resources(RomeGfxContext *ctx) {
     ctx->framebuffers = (VkFramebuffer *)calloc(ctx->image_count, sizeof(VkFramebuffer));
     ctx->render_finished = (VkSemaphore *)calloc(ctx->image_count, sizeof(VkSemaphore));
     if (!ctx->images || !ctx->image_views || !ctx->framebuffers || !ctx->render_finished) {
-        destroy_swapchain_resources(ctx);
+        destroy_swapchain_resources(ctx, 0);
         return 0;
     }
     vkGetSwapchainImagesKHR(ctx->device, ctx->swapchain, &ctx->image_count, ctx->images);
@@ -376,53 +641,67 @@ static int create_swapchain_resources(RomeGfxContext *ctx) {
         iv_ci.subresourceRange.baseArrayLayer = 0;
         iv_ci.subresourceRange.layerCount = 1;
         if (vkCreateImageView(ctx->device, &iv_ci, NULL, &ctx->image_views[i]) != VK_SUCCESS) {
-            destroy_swapchain_resources(ctx);
+            destroy_swapchain_resources(ctx, 0);
             return 0;
         }
     }
 
-    VkAttachmentDescription color_att;
-    memset(&color_att, 0, sizeof(color_att));
-    color_att.format = ctx->swapchain_format;
-    color_att.samples = VK_SAMPLE_COUNT_1_BIT;
-    color_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    color_att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    color_att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    color_att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    color_att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    // Build `render_pass` and `pipeline` once (only recreate if surface format actually changes).
+    if (ctx->render_pass != VK_NULL_HANDLE && prev_format != ctx->swapchain_format) {
+        destroy_pipeline(ctx);
+        vkDestroyRenderPass(ctx->device, ctx->render_pass, NULL);
+        ctx->render_pass = VK_NULL_HANDLE;
+    }
+    if (ctx->render_pass == VK_NULL_HANDLE) {
+        VkAttachmentDescription color_att;
+        memset(&color_att, 0, sizeof(color_att));
+        color_att.format = ctx->swapchain_format;
+        color_att.samples = VK_SAMPLE_COUNT_1_BIT;
+        color_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        color_att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        color_att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        color_att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        color_att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
-    VkAttachmentReference color_ref;
-    color_ref.attachment = 0;
-    color_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference color_ref;
+        color_ref.attachment = 0;
+        color_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
-    VkSubpassDescription subpass;
-    memset(&subpass, 0, sizeof(subpass));
-    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    subpass.colorAttachmentCount = 1;
-    subpass.pColorAttachments = &color_ref;
+        VkSubpassDescription subpass;
+        memset(&subpass, 0, sizeof(subpass));
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &color_ref;
 
-    VkSubpassDependency dep;
-    memset(&dep, 0, sizeof(dep));
-    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
-    dep.dstSubpass = 0;
-    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        VkSubpassDependency dep;
+        memset(&dep, 0, sizeof(dep));
+        dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+        dep.dstSubpass = 0;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 
-    VkRenderPassCreateInfo rp_ci;
-    memset(&rp_ci, 0, sizeof(rp_ci));
-    rp_ci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    rp_ci.attachmentCount = 1;
-    rp_ci.pAttachments = &color_att;
-    rp_ci.subpassCount = 1;
-    rp_ci.pSubpasses = &subpass;
-    rp_ci.dependencyCount = 1;
-    rp_ci.pDependencies = &dep;
+        VkRenderPassCreateInfo rp_ci;
+        memset(&rp_ci, 0, sizeof(rp_ci));
+        rp_ci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rp_ci.attachmentCount = 1;
+        rp_ci.pAttachments = &color_att;
+        rp_ci.subpassCount = 1;
+        rp_ci.pSubpasses = &subpass;
+        rp_ci.dependencyCount = 1;
+        rp_ci.pDependencies = &dep;
 
-    if (vkCreateRenderPass(ctx->device, &rp_ci, NULL, &ctx->render_pass) != VK_SUCCESS) {
-        destroy_swapchain_resources(ctx);
-        return 0;
+        if (vkCreateRenderPass(ctx->device, &rp_ci, NULL, &ctx->render_pass) != VK_SUCCESS) {
+            destroy_swapchain_resources(ctx, 1);
+            return 0;
+        }
+    }
+    if (ctx->pipeline == VK_NULL_HANDLE) {
+        if (!create_inst2d_pipeline(ctx)) {
+            destroy_swapchain_resources(ctx, 1);
+            return 0;
+        }
     }
 
     for (uint32_t i = 0; i < ctx->image_count; ++i) {
@@ -436,7 +715,7 @@ static int create_swapchain_resources(RomeGfxContext *ctx) {
         fb_ci.height = ctx->swapchain_extent.height;
         fb_ci.layers = 1;
         if (vkCreateFramebuffer(ctx->device, &fb_ci, NULL, &ctx->framebuffers[i]) != VK_SUCCESS) {
-            destroy_swapchain_resources(ctx);
+            destroy_swapchain_resources(ctx, 0);
             return 0;
         }
     }
@@ -446,7 +725,7 @@ static int create_swapchain_resources(RomeGfxContext *ctx) {
     sem_ci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
     for (uint32_t i = 0; i < ctx->image_count; ++i) {
         if (vkCreateSemaphore(ctx->device, &sem_ci, NULL, &ctx->render_finished[i]) != VK_SUCCESS) {
-            destroy_swapchain_resources(ctx);
+            destroy_swapchain_resources(ctx, 0);
             return 0;
         }
     }
@@ -460,7 +739,7 @@ static int recreate_swapchain(RomeGfxContext *ctx) {
         return 0;
     }
     vkDeviceWaitIdle(ctx->device);
-    destroy_swapchain_resources(ctx);
+    destroy_swapchain_resources(ctx, 0);
     ctx->framebuffer_resized = 0;
     return create_swapchain_resources(ctx);
 }
@@ -480,19 +759,29 @@ uint64_t rome_gfx_open(
     } else {
         strcpy(title_buf, "Rome");
     }
-    if (!glfwInit()) {
-        return 0;
+    if (g_glfw_refcount == 0) {
+        if (!glfwInit()) {
+            return 0;
+        }
     }
+    g_glfw_refcount += 1;
     if (!glfwVulkanSupported()) {
-        glfwTerminate();
+        g_glfw_refcount -= 1;
+        if (g_glfw_refcount == 0) {
+            glfwTerminate();
+        }
         return 0;
     }
 
     RomeGfxContext *ctx = (RomeGfxContext *)calloc(1, sizeof(RomeGfxContext));
     if (!ctx) {
-        glfwTerminate();
+        g_glfw_refcount -= 1;
+        if (g_glfw_refcount == 0) {
+            glfwTerminate();
+        }
         return 0;
     }
+    ctx->glfw_ref_held = 1;
     ctx->preferred_present_mode = present_mode;
 
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
@@ -510,6 +799,7 @@ uint64_t rome_gfx_open(
     }
     glfwSetWindowUserPointer(ctx->window, ctx);
     glfwSetFramebufferSizeCallback(ctx->window, rome_fb_resize_cb);
+    glfwSetScrollCallback(ctx->window, rome_scroll_cb);
 
     uint32_t ext_count = 0;
     const char **exts = glfwGetRequiredInstanceExtensions(&ext_count);
@@ -602,6 +892,11 @@ uint64_t rome_gfx_open(
         return 0;
     }
 
+    if (!create_instance_buffers(ctx)) {
+        rome_gfx_close((uint64_t)(uintptr_t)ctx);
+        return 0;
+    }
+
     VkCommandPoolCreateInfo pool_ci;
     memset(&pool_ci, 0, sizeof(pool_ci));
     pool_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -650,6 +945,16 @@ void rome_gfx_close(uint64_t handle) {
     if (ctx->device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(ctx->device);
         for (uint32_t i = 0; i < ROME_MAX_FRAMES_IN_FLIGHT; ++i) {
+            if (ctx->inst_mapped[i] != NULL) {
+                vkUnmapMemory(ctx->device, ctx->inst_mem[i]);
+                ctx->inst_mapped[i] = NULL;
+            }
+            if (ctx->inst_buf[i] != VK_NULL_HANDLE) {
+                vkDestroyBuffer(ctx->device, ctx->inst_buf[i], NULL);
+            }
+            if (ctx->inst_mem[i] != VK_NULL_HANDLE) {
+                vkFreeMemory(ctx->device, ctx->inst_mem[i], NULL);
+            }
             if (ctx->image_available[i] != VK_NULL_HANDLE) {
                 vkDestroySemaphore(ctx->device, ctx->image_available[i], NULL);
             }
@@ -660,7 +965,7 @@ void rome_gfx_close(uint64_t handle) {
         if (ctx->command_pool != VK_NULL_HANDLE) {
             vkDestroyCommandPool(ctx->device, ctx->command_pool, NULL);
         }
-        destroy_swapchain_resources(ctx);
+        destroy_swapchain_resources(ctx, 1);
         vkDestroyDevice(ctx->device, NULL);
     }
     if (ctx->surface != VK_NULL_HANDLE && ctx->instance != VK_NULL_HANDLE) {
@@ -672,8 +977,14 @@ void rome_gfx_close(uint64_t handle) {
     if (ctx->window) {
         glfwDestroyWindow(ctx->window);
     }
+    int held_glfw = ctx->glfw_ref_held;
     free(ctx);
-    glfwTerminate();
+    if (held_glfw && g_glfw_refcount > 0) {
+        g_glfw_refcount -= 1;
+        if (g_glfw_refcount == 0) {
+            glfwTerminate();
+        }
+    }
 }
 
 int32_t rome_gfx_poll_events(
@@ -682,6 +993,9 @@ int32_t rome_gfx_poll_events(
     uint32_t *out_fb_h,
     double *out_mouse_x,
     double *out_mouse_y,
+    float *out_mouse_ndc_x,
+    float *out_mouse_ndc_y,
+    double *out_scroll_y,
     uint32_t *out_mouse_buttons,
     uint32_t *out_key_bits
 ) {
@@ -694,10 +1008,22 @@ int32_t rome_gfx_poll_events(
     *out_fb_w = fbw > 0 ? (uint32_t)fbw : 0u;
     *out_fb_h = fbh > 0 ? (uint32_t)fbh : 0u;
 
+    int win_w = 0, win_h = 0;
+    glfwGetWindowSize(ctx->window, &win_w, &win_h);
+
     double mx = 0.0, my = 0.0;
     glfwGetCursorPos(ctx->window, &mx, &my);
     *out_mouse_x = mx;
     *out_mouse_y = my;
+    if (win_w > 0 && win_h > 0) {
+        *out_mouse_ndc_x = (float)((mx / (double)win_w) * 2.0 - 1.0);
+        *out_mouse_ndc_y = (float)(1.0 - (my / (double)win_h) * 2.0);
+    } else {
+        *out_mouse_ndc_x = 0.0f;
+        *out_mouse_ndc_y = 0.0f;
+    }
+    *out_scroll_y = ctx->scroll_y_accum;
+    ctx->scroll_y_accum = 0.0;
 
     uint32_t mb = 0u;
     if (glfwGetMouseButton(ctx->window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS) mb |= ROME_MOUSE_LEFT;
@@ -712,15 +1038,36 @@ int32_t rome_gfx_poll_events(
     if (glfwGetKey(ctx->window, GLFW_KEY_D) == GLFW_PRESS) kb |= ROME_KEY_D;
     if (glfwGetKey(ctx->window, GLFW_KEY_SPACE) == GLFW_PRESS) kb |= ROME_KEY_SPACE;
     if (glfwGetKey(ctx->window, GLFW_KEY_ESCAPE) == GLFW_PRESS) kb |= ROME_KEY_ESC;
+    if (glfwGetKey(ctx->window, GLFW_KEY_Q) == GLFW_PRESS) kb |= ROME_KEY_Q;
+    if (glfwGetKey(ctx->window, GLFW_KEY_E) == GLFW_PRESS) kb |= ROME_KEY_E;
+    if (glfwGetKey(ctx->window, GLFW_KEY_EQUAL) == GLFW_PRESS ||
+        glfwGetKey(ctx->window, GLFW_KEY_KP_ADD) == GLFW_PRESS) {
+        kb |= ROME_KEY_PLUS;
+    }
+    if (glfwGetKey(ctx->window, GLFW_KEY_MINUS) == GLFW_PRESS ||
+        glfwGetKey(ctx->window, GLFW_KEY_KP_SUBTRACT) == GLFW_PRESS) {
+        kb |= ROME_KEY_MINUS;
+    }
     *out_key_bits = kb;
 
-    if (glfwWindowShouldClose(ctx->window) || (kb & ROME_KEY_ESC)) {
+    if (glfwWindowShouldClose(ctx->window)) {
         return 0;
     }
     return 1;
 }
 
-int32_t rome_gfx_clear_present(uint64_t handle, float r, float g, float b, float a) {
+int32_t rome_gfx_render_instances(
+    uint64_t handle,
+    float clear_r,
+    float clear_g,
+    float clear_b,
+    float clear_a,
+    float inv_half_w,
+    float inv_half_h,
+    float min_world_r,
+    const RomeInstance2D *instances,
+    uint64_t instance_count
+) {
     if (handle == 0) return -1;
     RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
 
@@ -758,9 +1105,18 @@ int32_t rome_gfx_clear_present(uint64_t handle, float r, float g, float b, float
         return -3;
     }
 
-    vkResetFences(ctx->device, 1, &ctx->in_flight[fi]);
+    uint32_t draw_count = 0u;
+    if (instances != NULL && instance_count > 0u && ctx->inst_mapped[fi] != NULL) {
+        draw_count = instance_count > (uint64_t)ROME_MAX_INSTANCES
+            ? ROME_MAX_INSTANCES
+            : (uint32_t)instance_count;
+        memcpy(ctx->inst_mapped[fi], instances, (size_t)draw_count * sizeof(RomeInstance2D));
+    }
+
     VkCommandBuffer cb = ctx->command_buffers[fi];
-    vkResetCommandBuffer(cb, 0);
+    if (vkResetCommandBuffer(cb, 0) != VK_SUCCESS) {
+        return -4;
+    }
 
     VkCommandBufferBeginInfo begin_info;
     memset(&begin_info, 0, sizeof(begin_info));
@@ -770,10 +1126,10 @@ int32_t rome_gfx_clear_present(uint64_t handle, float r, float g, float b, float
     }
 
     VkClearValue clear_val;
-    clear_val.color.float32[0] = r;
-    clear_val.color.float32[1] = g;
-    clear_val.color.float32[2] = b;
-    clear_val.color.float32[3] = a;
+    clear_val.color.float32[0] = clear_r;
+    clear_val.color.float32[1] = clear_g;
+    clear_val.color.float32[2] = clear_b;
+    clear_val.color.float32[3] = clear_a;
 
     VkRenderPassBeginInfo rp_bi;
     memset(&rp_bi, 0, sizeof(rp_bi));
@@ -787,6 +1143,31 @@ int32_t rome_gfx_clear_present(uint64_t handle, float r, float g, float b, float
     rp_bi.pClearValues = &clear_val;
 
     vkCmdBeginRenderPass(cb, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
+    if (draw_count > 0u && ctx->pipeline != VK_NULL_HANDLE) {
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->pipeline);
+
+        VkViewport vp;
+        vp.x = 0.0f;
+        vp.y = 0.0f;
+        vp.width = (float)ctx->swapchain_extent.width;
+        vp.height = (float)ctx->swapchain_extent.height;
+        vp.minDepth = 0.0f;
+        vp.maxDepth = 1.0f;
+        vkCmdSetViewport(cb, 0u, 1u, &vp);
+
+        VkRect2D sc;
+        sc.offset.x = 0;
+        sc.offset.y = 0;
+        sc.extent = ctx->swapchain_extent;
+        vkCmdSetScissor(cb, 0u, 1u, &sc);
+
+        float pc[4] = { inv_half_w, inv_half_h, min_world_r, 0.0f };
+        vkCmdPushConstants(cb, ctx->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 0u, sizeof(pc), pc);
+
+        VkDeviceSize vb_offset = 0;
+        vkCmdBindVertexBuffers(cb, 0u, 1u, &ctx->inst_buf[fi], &vb_offset);
+        vkCmdDraw(cb, 6u, draw_count, 0u, 0u);
+    }
     vkCmdEndRenderPass(cb);
 
     if (vkEndCommandBuffer(cb) != VK_SUCCESS) {
@@ -805,6 +1186,9 @@ int32_t rome_gfx_clear_present(uint64_t handle, float r, float g, float b, float
     sub.signalSemaphoreCount = 1;
     sub.pSignalSemaphores = &ctx->render_finished[image_index];
 
+    if (vkResetFences(ctx->device, 1, &ctx->in_flight[fi]) != VK_SUCCESS) {
+        return -6;
+    }
     if (vkQueueSubmit(ctx->graphics_queue, 1, &sub, ctx->in_flight[fi]) != VK_SUCCESS) {
         return -6;
     }
@@ -827,6 +1211,10 @@ int32_t rome_gfx_clear_present(uint64_t handle, float r, float g, float b, float
 
     ctx->current_frame = (ctx->current_frame + 1u) % ROME_MAX_FRAMES_IN_FLIGHT;
     return 0;
+}
+
+int32_t rome_gfx_clear_present(uint64_t handle, float r, float g, float b, float a) {
+    return rome_gfx_render_instances(handle, r, g, b, a, 1.0f, 1.0f, 0.0f, NULL, 0u);
 }
 
 uint64_t rome_gfx_device_info(

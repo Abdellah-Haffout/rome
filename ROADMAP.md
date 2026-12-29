@@ -87,7 +87,7 @@ rome/
 ## نموذج الإضافات الساكنة (`Static Plugins`) وعقد الحتمية (`Blood 0.0.26`)
 
 - **`Static Plugins` بلا `dyn` وبلا مُجدوِل Bevy:** كل ميزة في `pkg/*` أو `tools/*` عبارة عن `State struct` + دوال نقية بصريح القراءة والكتابة (يتحقق مدقّق `[access]` من عدم تضاربها وقت الترجمة مجاناً) + `trait` دور خفيف عند الحاجة.
-- **نطاق الحتمية:** نفس البناء + نفس الهدف `x86-64-v3` + نفس `InputLog` ⇐ نفس `world_hash` بتّياً بنسبة `100%` عبر `BLOOD_THREADS = 1 / 4 / 8 / 16` في وضعَي `Fixed` و`Variable`.
+- **نطاق الحتمية:** نفس البناء + نفس الهدف `x86-64-v3` + نفس `InputLog` ⇐ نفس `world_hash` بتّياً بنسبة `100%` عبر `BLOOD_THREADS = 1 / 4 / 8 / 16` في وضع **`Fixed`** المعتمد للمحاكاة والفيزياء (مع قدرة `InputLog` على إعادة تشغيل قيم `dt_ns` المسجّلة عند الحاجة).
 - **الزمن وسجل المدخلات:** `rome.core.SimClock` بـ `u64` نانوثانية (لا ساعة نظام، لا معدل tick مفروض)، و`InputLog` مسار واحد مشترك للعبة وإعادة التشغيل والتحقق.
 - **مسار SIMD وذيله:** `f32x8.fma` + حارس طول مسبق + `while i + 8u64 <= n` + ذيل `std.f32.fma` (بلا صفوف حشو)، ونطاق مفتوح `a..b.wrapping_add(1u64)` بدل `a..=b` لإلغاء مصائد الفيضان (`traps=0`).
 - **التوازي الشرطي (`pkg/core/parallel.blood`, `~60` سطراً):** عتبة «لا للبطاطة الست» (`DEFAULT_MIN_WORK = 65536`) + سرقة عمل ديناميكية (`batch = 1`) + اختزال حتمي عبر `TableChunk.scratch_*` بترتيب `0..num_chunks` (`0` False Sharing، `worker_leaks = 0`).
@@ -130,13 +130,16 @@ rome/
   - `pkg/host` (الوحيدة بـ `ffi: Ffi { symbols: ["rome_gfx_*"], linux: Link { c_sources: ["c/rome_gfx.c"], libs: ["vulkan", "glfw"] } }`، صفر تبعية على `tools/*`).
   - أُثبِت تمرير شرائح `@ptr x: [f32]` بصفر نسخ وصفر تخصيص (`0 allocs / 0 copies`، تطابق IEEE-754 بتّي)، وفتح نافذة `GLFW` وتهيئة `Vulkan 1.4.363` على **`AMD Radeon RX 9060 XT (RADV GFX1200)` (`DISCRETE_GPU`, `vendor=0x1002`)** مع `VkSwapchainKHR` و`VkRenderPass` (`LOAD_OP_CLEAR`).
   - **تأمين الأساس (الخطوة 1):** فهرسة `render_finished[image_index]` بحجم `image_count` وفق مواصفة Vulkan، إضافة `PresentMode` (`Fifo` / `Mailbox` / `Immediate`) وتفعيل اختياري لـ `VK_LAYER_KHRONOS_validation` عبر `ROME_VK_VALIDATION=1`، تحييد اختبار النافذة الحية في `blood test` عبر `has_display()` وعدم اشتراط `is_discrete`، سدّ فجوة `i8`/`i16` في `@deriver ComponentSchema`، سقف `MAX_SNAPSHOTS = 16` والتحقق من `world_hash` عند `restore`، وأول `git commit` نظيف.
-- **الخطوة 2 (دمج 4.2 + 4.3 بواقعية) — أقصر طريق للبكسلات الحية في `apps/demo` (صفر `tools/*`):**
-  - محاكاة بـ `Fixed` timestep فقط (لا تناقض فيزياء مع `Variable`).
-  - تخزين `prev_x, prev_y` **داخل بنية الـ `SoA` نفسها** (لتلافي عطل القفز عند `swap_remove`) مع تهيئة `prev = curr` عند الولادة (`spawn`) وتعديل `prev_lx ± sector_size` عند عبور حدود القطاع (`sector.Pos2D`).
-  - تجميع الكيانات المرئية فقط على CPU (`Frustum Cull` + `Floating Origin` + استيفاء `lerp`) في مصفوفة `visible_instances` متجاورة واحدة ورفعها لـ `VkBuffer` عبر `@ptr` مع شيدر `SPIR-V` (`glslc`) ورسم مثيلاتها في `apps/demo` الصرف (بلا أي تبعية على `tools/*`).
-- **الخطوة 3 — نموذج لعبة مصغّرة حقيقية (قبل أي توسيع لمحاكاة الجسيمات أو بناء Hot-Reload معقّد):**
-  - لاعب يتحرك ويصوّب بمدخلات حية (`WASD` + فأرة مسجّلة في `InputLog`)، `2–3` أنواع كيانات حقيقية، تصادم حقيقي + ولادة/موت فعلي (`swap_remove`) + عبور فعلي لقطاعات `sector.Pos2D` في العالم المفتوح.
-  - عند الحاجة لضبط القيم حياً في التطوير: ملف إعدادات صغير يُعاد تحميله عند التعديل (`~30` سطراً) — ولا يُبنى `--emit dylib` hot-reload إلا إذا أصبحت سرعة إعادة الترجمة عائقاً فعلياً.
+- **الخطوة 2 (دمج 4.2 + 4.3 بواقعية) — أقصر طريق للبكسلات الحية في `apps/demo` (صفر `tools/*`) ✅ مكتملة:**
+  - شيدر 2D SDF instanced (`pkg/host/shaders/inst2d.{vert,frag}` ← `glslc -O` ← `rome_shaders_spv.h`) بلا Vertex Buffer (`gl_VertexIndex`)، و`VkPipeline` واحد مع `VK_DYNAMIC_STATE_VIEWPORT/SCISSOR`، ومخزني مثيلات مزدوجين بـ Persistent Mapping (تفضيل ReBAR `DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT`)، وعقد C ABI مضمون بـ `@repr(C) struct Instance2D` (`16 B`)، مع مدخلات `scroll_y` و`Q`/`E`/`+`/`-` في `PollState`.
+  - حزمة الإنتاج الصرف `apps/demo` (`demo.app`، صفر تبعية على `tools/*` — ثنائي release بحجم **`477 KiB`**): حلقة `Fixed` timestep (`60 Hz`) + Floating Origin (`Camera2D` بـ `f64`) + تحوّل تلقائي من `HashGrid.for_each_in_aabb` إلى مسح خطي للشرائح عند تجاوز `nx * ny > 2048` (علاج فخّ Zoom Out) + `@budget(0 allocs, 0 copies)`.
+  - **أرقام `--release` الحية على `RX 9060 XT` + `7800X3D` (`PresentMode.Mailbox`):** لقطة قريبة (`3,269` كيان، `HashGrid`): `gather = 52 µs`, `present = 39 µs` | تكبير الخريطة الكاملة `16 km` (**`164,000` كيان مرئي معاً**، `linear` fallback): `sim = 1,613 µs`, `gather = 834 µs`, `present = 147 µs` (**`2.59 ms` إجمالي**!).
+- **الخطوة 3 — نموذج لعبة مصغّرة حقيقية (`apps/mini_game`، صفر `tools/*`) ✅ مكتملة:**
+  - حزمة مستقلة [`apps/mini_game`](file:///home/abdellah/Projects/rome/apps/mini_game/package.blood) (`rome.mini`، ثنائي `--release` بحجم **`236 KiB`**، تعتمد فقط على `pkg/core` + `pkg/sim` + `pkg/host` بلا `tools/*` وبلا خيوط إضافية).
+  - لاعب يتحرك بـ `WASD` ويصوّب بـ `mouse_ndc_x/y` (آمن على Wayland HiDPI عبر `glfwGetWindowSize`) ويطلق بـ `LMB`/`Space` مع تسجيل مدخلاته الثنائية (`12 B/tick`) في `InputLog` وإعادة تشغيل بتّية `100%`.
+  - **`3` جداول SoA حقيقية متمايزة:** عوائق ومعالم حدود قطاعية (`MonolithRow`) + مطاردون (`ChaserRow`) + مقذوفات (`BoltRow`)، مع تصادم حقيقي، وبث قطاعات `64 m` مفتوح (`3×3` حول اللاعب عبر `rome.sim.sector.Pos2D`)، وولادة/موت حتمي عبر `CommandQueue` ← `Table.swap_remove`.
+  - **تخزين `prev_lx, prev_ly` داخل الـ `SoA` نفسها** مع معالجة حالتي الحدودين والتحقق منهما آلياً: تهيئة `prev = curr` عند الولادة + إزاحة `prev ± sector_size` عند عبور حدود القطاع (حتى عند قطاع `(50000, -30000)`) + انتقال ذرّي مع `swap_remove`، و`@budget(0 allocs, 0 copies)` على كل من `step_tick` و`gather_mini_instances`.
+  - **أرقام `--release` الحية على `RX 9060 XT`:** `sim = 6 µs`, `gather < 1 µs`, `present = 29 µs` (`53/53` اختباراً ناجحاً، `0` lint).
 - **الخطوة 4 (`4.4`) — تركيب `tools/agent` على النافذة الحية في `apps/demo_dev`:**
   - `Freeze` (`Space`) + خيط `stdio` غير حاجز (`std.sync.Channel`) + استبدال مسح AABB الكامل لشعاع الالتقاط الديناميكي بـ `DDA` + إثبات حتمية إعادة تشغيل `InputLog` المسجّل من اللعب الحي.
 

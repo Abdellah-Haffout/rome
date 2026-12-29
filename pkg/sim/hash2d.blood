@@ -28,6 +28,7 @@ pub struct HashGrid {
     priv bucket_mask: u64,
     priv entry_cap: u64,
     priv entry_count: u64,
+    priv dropped_count: u64,
     priv count_cursor: u64,
     priv scatter_cursor: u64,
     priv bucket_offsets: Vec<u32>,
@@ -64,6 +65,7 @@ pub fn HashGrid.with_capacity(config: Config, entry_cap: u32) -> HashGrid {
         bucket_mask: buckets.wrapping_sub(1u64),
         entry_cap: cap_u64,
         entry_count: 0u64,
+        dropped_count: 0u64,
         count_cursor: 0u64,
         scatter_cursor: 0u64,
         bucket_offsets: Vec.filled<u32>(buckets.wrapping_add(1u64), 0u32),
@@ -83,6 +85,10 @@ pub fn HashGrid.entry_count(g: HashGrid) -> u64 {
 
 pub fn HashGrid.entry_cap(g: HashGrid) -> u64 {
     g.entry_cap
+}
+
+pub fn HashGrid.dropped_count(g: HashGrid) -> u64 {
+    g.dropped_count
 }
 
 @inline
@@ -107,6 +113,7 @@ pub fn HashGrid.begin_build(mut g: HashGrid) {
         offs[i] = 0u32
     }
     g.entry_count = 0u64
+    g.dropped_count = 0u64
     g.count_cursor = 0u64
     g.scatter_cursor = 0u64
 }
@@ -122,6 +129,9 @@ pub fn HashGrid.count_points(mut g: HashGrid, xs: [f32], ys: [f32]) {
         g.entry_cap - g.count_cursor
     } else {
         0u64
+    }
+    if n_in > avail {
+        g.dropped_count = g.dropped_count.wrapping_add(n_in - avail)
     }
     let count: u64 = if n_in < avail { n_in } else { avail }
     if count == 0u64 {

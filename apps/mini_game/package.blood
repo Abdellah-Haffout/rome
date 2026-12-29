@@ -1,0 +1,11 @@
+Package {
+    name: "rome.mini"
+    version: "0.1.0"
+    entry: "rome.mini.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "rome.core", caps: [] }
+        Dep { name: "rome.sim", caps: [] }
+        Dep { name: "rome.host", caps: [], allow_ffi: true }
+    ]
+}

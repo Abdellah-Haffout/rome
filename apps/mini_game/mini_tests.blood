@@ -1,0 +1,264 @@
+namespace rome.mini
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_mini_tick(mut w: MiniWorld, inp: PlayerInput) {
+    w.step_tick(inp)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_mini_gather(w: MiniWorld, mut out: Vec<rome.host.Instance2D>) -> u64 {
+    gather_mini_instances(w, 0.5f32, 16.0f32 / 9.0f32, 32.0f32, 5.0f32, 0.0f32, mut out)
+}
+
+test "mini edge case #1: spawn initializes prev_lx/prev_ly = lx/ly (zero teleport from origin)" {
+    let w = MiniWorld.new(101u64)?
+    let p = rome.sim.sector.Pos2D.new(3i32, -2i32, 42.5f32, 19.25f32)
+    let e_ch = w.spawn_chaser(p, 3i32)
+    let e_pr = w.spawn_projectile(p, 30.0f32, -10.0f32, 1i32)
+    assert e_ch.is_some()
+    assert e_pr.is_some()
+
+    let cv = w.chasers.cols.view_of()
+    let ci = cv.lx.len() - 1u64
+    assert cv.sx[ci] == 3i32 && cv.sy[ci] == -2i32
+    assert cv.prev_lx[ci] == 42.5f32 && cv.prev_ly[ci] == 19.25f32
+    assert cv.lx[ci] == 42.5f32 && cv.ly[ci] == 19.25f32
+
+    let pv = w.projectiles.cols.view_of()
+    let pi = pv.lx.len() - 1u64
+    assert pv.prev_lx[pi] == 42.5f32 && pv.prev_ly[pi] == 19.25f32
+
+    // Interpolated position at alpha = 0.0 and 0.5 must equal exact spawn location (never (0,0)).
+    let (rx0, ry0) = interp_relative_to(3i32, -2i32, cv.prev_lx[ci], cv.prev_ly[ci], cv.lx[ci], cv.ly[ci], 3i32, -2i32, 0.0f32, 0.0f32, 0.0f32)
+    let (rx5, ry5) = interp_relative_to(3i32, -2i32, cv.prev_lx[ci], cv.prev_ly[ci], cv.lx[ci], cv.ly[ci], 3i32, -2i32, 0.0f32, 0.0f32, 0.5f32)
+    assert std.f32.abs(rx0 - 42.5f32) < 0.0001f32 && std.f32.abs(ry0 - 19.25f32) < 0.0001f32
+    assert std.f32.abs(rx5 - 42.5f32) < 0.0001f32 && std.f32.abs(ry5 - 19.25f32) < 0.0001f32
+}
+
+test "mini edge case #2: sector crossing shifts prev_lx/prev_ly cleanly across +X/-X/+Y/-Y and far sectors (zero snapback)" {
+    // 1) Cross +X boundary: sector 50000, lx=63.5 -> +1.0 m -> sector 50001, lx=0.5, prev_lx=-0.5
+    let (sx1, sy1, lx1, ly1, plx1, ply1) = advance_sector_pos(50000i32, -30000i32, 63.5f32, 10.0f32, 1.0f32, 0.0f32)
+    assert sx1 == 50001i32 && sy1 == -30000i32
+    assert std.f32.abs(lx1 - 0.5f32) < 0.0001f32
+    assert std.f32.abs(plx1 - (-0.5f32)) < 0.0001f32
+    // Relative to camera at sector 50000, lx=60.0: at alpha=0.0 -> 3.5, alpha=0.5 -> 4.0, alpha=1.0 -> 4.5!
+    let (x_a0, _) = interp_relative_to(sx1, sy1, plx1, ply1, lx1, ly1, 50000i32, -30000i32, 60.0f32, 10.0f32, 0.0f32)
+    let (x_a5, _) = interp_relative_to(sx1, sy1, plx1, ply1, lx1, ly1, 50000i32, -30000i32, 60.0f32, 10.0f32, 0.5f32)
+    let (x_a1, _) = interp_relative_to(sx1, sy1, plx1, ply1, lx1, ly1, 50000i32, -30000i32, 60.0f32, 10.0f32, 1.0f32)
+    assert std.f32.abs(x_a0 - 3.5f32) < 0.001f32
+    assert std.f32.abs(x_a5 - 4.0f32) < 0.001f32
+    assert std.f32.abs(x_a1 - 4.5f32) < 0.001f32
+
+    // 2) Cross -X and -Y corner simultaneously: (1, 1, 0.4, 0.3) + (-0.9, -0.8) -> (0, 0, 63.5, 63.5)
+    let (sx2, sy2, lx2, ly2, plx2, ply2) = advance_sector_pos(1i32, 1i32, 0.4f32, 0.3f32, -0.9f32, -0.8f32)
+    assert sx2 == 0i32 && sy2 == 0i32
+    assert std.f32.abs(lx2 - 63.5f32) < 0.001f32 && std.f32.abs(ly2 - 63.5f32) < 0.001f32
+    assert std.f32.abs(plx2 - 64.4f32) < 0.001f32 && std.f32.abs(ply2 - 64.3f32) < 0.001f32
+    let (c_mid_x, c_mid_y) = interp_relative_to(sx2, sy2, plx2, ply2, lx2, ly2, 0i32, 0i32, 64.0f32, 64.0f32, 0.5f32)
+    assert std.f32.abs(c_mid_x - (-0.05f32)) < 0.001f32
+    assert std.f32.abs(c_mid_y - (-0.10f32)) < 0.001f32
+}
+
+test "mini edge case #3: swap_remove moves prev_lx/prev_ly atomically with swapped entity (zero teleport)" {
+    let w = MiniWorld.new(202u64)?
+    // Clear default chasers and spawn 4 known chasers at distinct spots.
+    let existing = w.chasers.row_to_entity_view()
+    for i in 0u64..existing.len() {
+        w.commands.push_despawn(SYS_ORDER_COMBAT, existing[i])?
+    }
+    w.flush_despawns()
+    assert w.chasers.len() == 0u64
+
+    let Some(e0) = w.spawn_chaser(rome.sim.sector.Pos2D.new(0i32, 0i32, 10.0f32, 10.0f32), 3i32) else { assert false; return }
+    let Some(_e1) = w.spawn_chaser(rome.sim.sector.Pos2D.new(0i32, 0i32, 20.0f32, 20.0f32), 3i32) else { assert false; return }
+    let Some(_e2) = w.spawn_chaser(rome.sim.sector.Pos2D.new(0i32, 0i32, 30.0f32, 30.0f32), 3i32) else { assert false; return }
+    let Some(e3) = w.spawn_chaser(rome.sim.sector.Pos2D.new(0i32, 0i32, 50.0f32, 55.0f32), 3i32) else { assert false; return }
+
+    // Set distinct (prev, curr) on e3 (last row = 3) before killing e0 (row = 0).
+    let cv_mut = w.chasers.cols.view_of_mut()
+    cv_mut.prev_lx[3u64] = 49.5f32
+    cv_mut.prev_ly[3u64] = 54.5f32
+    cv_mut.lx[3u64] = 50.25f32
+    cv_mut.ly[3u64] = 55.25f32
+
+    w.commands.push_despawn(SYS_ORDER_COMBAT, e0)?
+    w.flush_despawns()
+    assert w.chasers.len() == 3u64
+    // `e3` moved into row 0 via `swap_remove` — its `prev_lx/prev_ly` MUST have moved with it!
+    assert w.entities.get(e3) == .Some(rome.core.Location.new(TABLE_CHASERS, 0u32))
+    let cv = w.chasers.cols.view_of()
+    assert std.f32.abs(cv.prev_lx[0u64] - 49.5f32) < 0.0001f32
+    assert std.f32.abs(cv.prev_ly[0u64] - 54.5f32) < 0.0001f32
+    assert std.f32.abs(cv.lx[0u64] - 50.25f32) < 0.0001f32
+    assert std.f32.abs(cv.ly[0u64] - 55.25f32) < 0.0001f32
+}
+
+test "mini combat + sector crossing + streaming + zero-alloc steady tick & gather + InputLog bit-exact replay" {
+    let w_live = MiniWorld.new(777u64)?
+    let log = rome.core.InputLog.with_capacity(512u64, 16384u64)
+    let out = Vec.with_capacity<rome.host.Instance2D>(4096u64)
+    let pbuf: [u8; 12] = [0u8; 12]
+
+    // Place a guaranteed target chaser right along +X in front of the player so shots definitely kill it.
+    let _ = w_live.spawn_chaser(rome.sim.sector.Pos2D.new(0i32, 0i32, 46.0f32, 32.0f32), 2i32)
+
+    // Walk +X across sector boundary `(0,0) -> (1,0)` while firing continuously for 220 ticks (~3.6s)!
+    for t in 0u64..220u64 {
+        // Aim dynamically toward the closest chaser relative to the player for real combat action!
+        let origin = rome.sim.sector.Coord2D.new(w_live.player.sx, w_live.player.sy)
+        let aim_x: f32 = 1.0f32
+        let aim_y: f32 = 0.0f32
+        let best_d2: f32 = 9999999.0f32
+        let cv = w_live.chasers.cols.view_of()
+        for ci in 0u64..cv.sx.len() {
+            let (rx, ry) = rome.sim.sector.Pos2D.relative_to(
+                rome.sim.sector.Pos2D.new(cv.sx[ci], cv.sy[ci], cv.lx[ci], cv.ly[ci]),
+                origin,
+                SECTOR_SIZE,
+            )
+            let dx: f32 = rx - w_live.player.lx
+            let dy: f32 = ry - w_live.player.ly
+            let d2: f32 = dx * dx + dy * dy
+            if d2 > 0.01f32 && d2 < best_d2 {
+                best_d2 = d2
+                aim_x = dx
+                aim_y = dy
+            }
+        }
+        let inp = PlayerInput { move_x: 1i8, move_y: 0i8, fire: true, aim_x, aim_y }
+        pack_player_input(inp, mut pbuf)
+        log.push_tick(t, FIXED_DT_NS, pbuf)?
+        guarded_mini_tick(mut w_live, inp)
+        let vis = guarded_mini_gather(w_live, mut out)
+        assert vis > 5u64
+    }
+
+    assert w_live.sector_crossings >= 1u64
+    assert w_live.player.sx >= 1i32
+    assert w_live.shots_fired >= 20u64
+    assert w_live.kills >= 1u64
+    assert w_live.obstacles.len() > 0u64
+    let h_live: u64 = w_live.world_hash()
+
+    // Replay the exact recorded `InputLog` into a fresh `MiniWorld` and assert 100% bit-identical state!
+    let w_rep = MiniWorld.new(777u64)?
+    let _ = w_rep.spawn_chaser(rome.sim.sector.Pos2D.new(0i32, 0i32, 46.0f32, 32.0f32), 2i32)
+    for t in 0u64..log.len() {
+        let payload = log.payload_at(t)?
+        let inp = unpack_player_input(payload)
+        w_rep.step_tick(inp)
+    }
+    assert w_rep.world_hash() == h_live
+    assert w_rep.kills == w_live.kills
+    assert w_rep.sector_crossings == w_live.sector_crossings
+    assert w_rep.player.sx == w_live.player.sx && w_rep.player.sy == w_live.player.sy
+}
+
+test "mini live Vulkan smoke: runs playable mini-game frames on GPU (skips headlessly)" {
+    provide { rome.host.GfxSys } {
+        if !rome.host.has_display() {
+            return
+        }
+        provide { rome.host.NativeGfx } {
+            let app = MiniApp.new(0x524F4D45u64)?
+            let config = rome.host.WindowConfig {
+                width: 1280u32,
+                height: 720u32,
+                title: "Rome Step 3 Mini-Game Smoke",
+                present_mode: .Mailbox,
+            }
+            let surf = rome.host.Gfx.open(config)?
+            let best_sim_us: u32 = 999999u32
+            let best_gather_us: u32 = 999999u32
+            let best_present_us: u32 = 999999u32
+            let last_vis: u32 = 0u32
+            for _f in 0u64..10u64 {
+                let ps = rome.host.Gfx.poll(surf)
+                if !ps.open { break }
+                let st = app.step_and_render(surf, ps, FIXED_DT_NS)?
+                last_vis = st.visible_instances
+                if st.sim_us < best_sim_us { best_sim_us = st.sim_us }
+                if st.gather_us < best_gather_us { best_gather_us = st.gather_us }
+                if st.present_us < best_present_us { best_present_us = st.present_us }
+            }
+            provide { std.sys.SystemStdio } {
+                std.sys.Stdio.eprintln(
+                    "STEP3_MINI_GPU vis=${last_vis} sim_us=${best_sim_us} gather_us=${best_gather_us} present_us=${best_present_us}",
+                )
+            }
+            assert last_vis > 10u32
+            rome.host.Gfx.close(surf)
+        }
+    }
+}
+
+test "mini world_hash detects mutations to chaser hp, sector coord sx, and player cooldown" {
+    let w = MiniWorld.new(303u64)?
+    let h0 = w.world_hash()
+
+    // Mutate chaser hp -> hash MUST change!
+    let cv_m = w.chasers.cols.view_of_mut()
+    let orig_hp = cv_m.hp[0u64]
+    cv_m.hp[0u64] = orig_hp - 1i32
+    assert w.world_hash() != h0
+    let cv_m2 = w.chasers.cols.view_of_mut()
+    cv_m2.hp[0u64] = orig_hp
+    assert w.world_hash() == h0
+
+    // Mutate obstacle sector sx -> hash MUST change!
+    let ov_m = w.obstacles.cols.view_of_mut()
+    let orig_sx = ov_m.sx[0u64]
+    ov_m.sx[0u64] = orig_sx + 1i32
+    assert w.world_hash() != h0
+    let ov_m2 = w.obstacles.cols.view_of_mut()
+    ov_m2.sx[0u64] = orig_sx
+    assert w.world_hash() == h0
+
+    // Mutate player fire_cd -> hash MUST change!
+    let orig_cd = w.player.fire_cd
+    w.player.fire_cd = 0.05f32
+    assert w.world_hash() != h0
+    w.player.fire_cd = orig_cd
+    assert w.world_hash() == h0
+}
+
+test "mini obstacle push crossing sector border triggers sector_crossings and sync_active_sectors" {
+    let w = MiniWorld.new(404u64)?
+    // Place player just inside +X edge of sector (0, 0) with zero velocity, overlapping a monolith to its left.
+    w.player.sx = 0i32
+    w.player.sy = 0i32
+    w.player.lx = SECTOR_SIZE - 0.5f32
+    w.player.ly = 32.0f32
+    w.player.prev_lx = SECTOR_SIZE - 0.5f32
+    w.player.prev_ly = 32.0f32
+    w.player.vx = 0.0f32
+    w.player.vy = 0.0f32
+
+    let _ = w.obstacles.spawn_with(mut w.entities) { mut cols =>
+        cols.push(MonolithRow {
+            sx: 0i32,
+            sy: 0i32,
+            lx: SECTOR_SIZE - 2.0f32,
+            ly: 32.0f32,
+            radius: 3.0f32,
+            kind: 0u32,
+        })
+    }?
+    w.rebuild_spatial_hashes()
+    let crossings_before = w.sector_crossings
+
+    let idle_inp = PlayerInput { move_x: 0i8, move_y: 0i8, fire: false, aim_x: 1.0f32, aim_y: 0.0f32 }
+    w.step_tick(idle_inp)
+
+    assert w.player.sx == 1i32
+    assert w.sector_crossings == crossings_before + 1u64
+    let new_edge = rome.sim.sector.Coord2D.new(1i32 + STREAM_RADIUS, 0i32)
+    let loaded = for i in 0u64..w.loaded_sectors.len() {
+        if w.loaded_sectors[i] == new_edge {
+            break true
+        }
+    } else {
+        false
+    }
+    assert loaded
+}

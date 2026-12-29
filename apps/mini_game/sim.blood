@@ -1,0 +1,1186 @@
+namespace rome.mini
+
+// ============================================================================
+// Step 3 Real Playable Open-World Mini-Game Simulation (Pure `caps: []` logic)
+// - Player movement + HiDPI aiming + shooting recorded in `rome.core.InputLog`
+// - 3 distinct entity tables (`Obstacles`, `Chasers`, `Projectiles`)
+// - Real `rome.sim.sector.Pos2D` multi-sector streaming + boundary crossings
+// - `prev_lx, prev_ly` stored INSIDE SoA (spawn init + sector-shift + swap_remove safe!)
+// - Real collisions + deterministic deferred despawns (`CommandQueue` -> `swap_remove`)
+// ============================================================================
+
+pub const FIXED_DT_NS: u64 = 16666667u64
+pub const FIXED_DT_S: f32 = 0.016666667f32
+/// 64 m sectors so normal player movement crosses real sector borders every ~3 seconds!
+pub const SECTOR_SIZE: f32 = 64.0f32
+pub const STREAM_RADIUS: i32 = 2i32
+
+pub const TABLE_OBSTACLES: u32 = 0u32
+pub const TABLE_CHASERS: u32 = 1u32
+pub const TABLE_PROJECTILES: u32 = 2u32
+
+pub const MAX_OBSTACLES: u32 = 1024u32
+pub const MAX_CHASERS: u32 = 256u32
+pub const MAX_PROJECTILES: u32 = 512u32
+pub const MAX_ENTITIES: u32 = 2048u32
+pub const TARGET_CHASERS: u64 = 36u64
+
+pub const SYS_ORDER_STREAM: u32 = 1u32
+pub const SYS_ORDER_COMBAT: u32 = 2u32
+pub const SYS_ORDER_TTL: u32 = 3u32
+
+pub const PLAYER_SPEED: f32 = 22.0f32
+pub const PLAYER_RADIUS: f32 = 1.35f32
+pub const PLAYER_MAX_HP: i32 = 5i32
+pub const FIRE_COOLDOWN_S: f32 = 0.11f32
+pub const PROJ_SPEED: f32 = 64.0f32
+pub const PROJ_RADIUS: f32 = 0.45f32
+pub const PROJ_TTL_S: f32 = 1.6f32
+pub const CHASER_SPEED: f32 = 12.5f32
+pub const CHASER_RADIUS: f32 = 1.25f32
+
+pub const INPUT_PAYLOAD_BYTES: u64 = 12u64
+
+// ============================================================================
+// Sector-Safe SoA Motion Helpers (Zero-Snapback Interpolation Across Sectors!)
+// ============================================================================
+
+/// Advances `(sx, sy, lx, ly)` by `(dx, dy)`, wraps across `SECTOR_SIZE`, and shifts
+/// `(prev_lx, prev_ly)` into the NEW `(new_sx, new_sy)` sector frame so `lerp(prev, curr, alpha)`
+/// moves monotonically across sector borders with zero snapback!
+@inline
+pub fn advance_sector_pos(
+    sx: i32,
+    sy: i32,
+    lx: f32,
+    ly: f32,
+    dx: f32,
+    dy: f32,
+) -> (i32, i32, f32, f32, f32, f32) {
+    let old_lx: f32 = lx
+    let old_ly: f32 = ly
+    let np = rome.sim.sector.Pos2D.normalize(
+        rome.sim.sector.Pos2D.new(sx, sy, lx + dx, ly + dy),
+        SECTOR_SIZE,
+    )
+    let dsx: i32 = np.coord.sx.wrapping_sub(sx)
+    let dsy: i32 = np.coord.sy.wrapping_sub(sy)
+    let shifted_prev_lx: f32 = old_lx - dsx.to_f32() * SECTOR_SIZE
+    let shifted_prev_ly: f32 = old_ly - dsy.to_f32() * SECTOR_SIZE
+    (np.coord.sx, np.coord.sy, np.lx, np.ly, shifted_prev_lx, shifted_prev_ly)
+}
+
+/// Applies an intra-tick collision push `(push_dx, push_dy)` while keeping the tick's existing
+/// `(prev_lx, prev_ly)` valid even if the push crosses a sector border!
+@inline
+pub fn adjust_sector_pos_keep_prev(
+    sx: i32,
+    sy: i32,
+    lx: f32,
+    ly: f32,
+    prev_lx: f32,
+    prev_ly: f32,
+    push_dx: f32,
+    push_dy: f32,
+) -> (i32, i32, f32, f32, f32, f32) {
+    let np = rome.sim.sector.Pos2D.normalize(
+        rome.sim.sector.Pos2D.new(sx, sy, lx + push_dx, ly + push_dy),
+        SECTOR_SIZE,
+    )
+    let dsx: i32 = np.coord.sx.wrapping_sub(sx)
+    let dsy: i32 = np.coord.sy.wrapping_sub(sy)
+    let shifted_prev_lx: f32 = prev_lx - dsx.to_f32() * SECTOR_SIZE
+    let shifted_prev_ly: f32 = prev_ly - dsy.to_f32() * SECTOR_SIZE
+    (np.coord.sx, np.coord.sy, np.lx, np.ly, shifted_prev_lx, shifted_prev_ly)
+}
+
+/// Computes Floating-Origin camera-relative interpolated coordinates `(rel_x, rel_y)`.
+@inline
+pub fn interp_relative_to(
+    sx: i32,
+    sy: i32,
+    prev_lx: f32,
+    prev_ly: f32,
+    lx: f32,
+    ly: f32,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_lx: f32,
+    cam_ly: f32,
+    alpha: f32,
+) -> (f32, f32) {
+    let ilx: f32 = std.f32.fma(lx - prev_lx, alpha, prev_lx)
+    let ily: f32 = std.f32.fma(ly - prev_ly, alpha, prev_ly)
+    let dsx: f32 = (sx.to_i64() - cam_sx.to_i64()).to_f32()
+    let dsy: f32 = (sy.to_i64() - cam_sy.to_i64()).to_f32()
+    (
+        std.f32.fma(dsx, SECTOR_SIZE, ilx - cam_lx),
+        std.f32.fma(dsy, SECTOR_SIZE, ily - cam_ly),
+    )
+}
+
+// ============================================================================
+// 3 Distinct Gameplay Entity Tables (All Hot SoA, Zero `DoubleBuffer` Needed!)
+// ============================================================================
+
+/// Kind 1: Static open-world obstacles & sector corner beacons (`24 B` SoA).
+/// `kind`: `0` = stone monolith, `1` = crystal spire, `2` = sector boundary beacon.
+@derive(Copy, Eq, std.SoA)
+pub struct MonolithRow {
+    pub sx: i32,
+    pub sy: i32,
+    pub lx: f32,
+    pub ly: f32,
+    pub radius: f32,
+    pub kind: u32,
+}
+
+/// Kind 2: Pursuing enemy chasers (`40 B` SoA — `prev_lx/prev_ly` live inside SoA!).
+@derive(Copy, Eq, std.SoA)
+pub struct ChaserRow {
+    pub sx: i32,
+    pub sy: i32,
+    pub lx: f32,
+    pub ly: f32,
+    pub prev_lx: f32,
+    pub prev_ly: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub radius: f32,
+    pub hp: i32,
+}
+
+/// Kind 3: Fast player projectiles (`44 B` SoA — `prev_lx/prev_ly` live inside SoA!).
+@derive(Copy, Eq, std.SoA)
+pub struct BoltRow {
+    pub sx: i32,
+    pub sy: i32,
+    pub lx: f32,
+    pub ly: f32,
+    pub prev_lx: f32,
+    pub prev_ly: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub radius: f32,
+    pub ttl: f32,
+    pub damage: i32,
+}
+
+impl rome.core.Columns for MonolithRow.SoA {
+    fn col_len(c: Self) -> u64 { MonolithRow.SoA.len(c) }
+    fn col_swap_remove_row(mut c: Self, row: u64) fails { std.NotFound } {
+        let _r: MonolithRow = MonolithRow.SoA.swap_remove(mut c, row)?
+    }
+    fn col_swap_remove_from(mut dst: Self, dst_row: u64, mut src: Self) fails { std.NotFound } {
+        let moved: MonolithRow = match MonolithRow.SoA.pop(mut src) {
+            .Some(v) => v,
+            .None => fail std.NotFound {},
+        }
+        MonolithRow.SoA.set(mut dst, dst_row, move moved)?
+    }
+    fn col_truncate(mut c: Self, len: u64) { MonolithRow.SoA.truncate(mut c, len) }
+    fn col_clear(mut c: Self) { MonolithRow.SoA.clear(mut c) }
+}
+
+impl rome.core.Columns for ChaserRow.SoA {
+    fn col_len(c: Self) -> u64 { ChaserRow.SoA.len(c) }
+    fn col_swap_remove_row(mut c: Self, row: u64) fails { std.NotFound } {
+        let _r: ChaserRow = ChaserRow.SoA.swap_remove(mut c, row)?
+    }
+    fn col_swap_remove_from(mut dst: Self, dst_row: u64, mut src: Self) fails { std.NotFound } {
+        let moved: ChaserRow = match ChaserRow.SoA.pop(mut src) {
+            .Some(v) => v,
+            .None => fail std.NotFound {},
+        }
+        ChaserRow.SoA.set(mut dst, dst_row, move moved)?
+    }
+    fn col_truncate(mut c: Self, len: u64) { ChaserRow.SoA.truncate(mut c, len) }
+    fn col_clear(mut c: Self) { ChaserRow.SoA.clear(mut c) }
+}
+
+impl rome.core.Columns for BoltRow.SoA {
+    fn col_len(c: Self) -> u64 { BoltRow.SoA.len(c) }
+    fn col_swap_remove_row(mut c: Self, row: u64) fails { std.NotFound } {
+        let _r: BoltRow = BoltRow.SoA.swap_remove(mut c, row)?
+    }
+    fn col_swap_remove_from(mut dst: Self, dst_row: u64, mut src: Self) fails { std.NotFound } {
+        let moved: BoltRow = match BoltRow.SoA.pop(mut src) {
+            .Some(v) => v,
+            .None => fail std.NotFound {},
+        }
+        BoltRow.SoA.set(mut dst, dst_row, move moved)?
+    }
+    fn col_truncate(mut c: Self, len: u64) { BoltRow.SoA.truncate(mut c, len) }
+    fn col_clear(mut c: Self) { BoltRow.SoA.clear(mut c) }
+}
+
+// ============================================================================
+// Player State & Compact Binary `PlayerInput` (Recorded in `InputLog`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct PlayerState {
+    pub sx: i32,
+    pub sy: i32,
+    pub lx: f32,
+    pub ly: f32,
+    pub prev_lx: f32,
+    pub prev_ly: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub aim_x: f32,
+    pub aim_y: f32,
+    pub hp: i32,
+    pub fire_cd: f32,
+    pub hurt_cd: f32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlayerInput {
+    pub move_x: i8,
+    pub move_y: i8,
+    pub fire: bool,
+    pub aim_x: f32,
+    pub aim_y: f32,
+}
+
+pub fn pack_player_input(inp: PlayerInput, mut dst: [u8]) {
+    if dst.len() < INPUT_PAYLOAD_BYTES {
+        return
+    }
+    dst[0u64] = inp.move_x.to_u8()
+    dst[1u64] = inp.move_y.to_u8()
+    dst[2u64] = if inp.fire { 1u8 } else { 0u8 }
+    dst[3u64] = 0u8
+    let ax: u32 = std.f32.to_bits(inp.aim_x)
+    let ay: u32 = std.f32.to_bits(inp.aim_y)
+    dst[4u64] = (ax & 0xFFu32).to_u8()
+    dst[5u64] = ((ax >> 8u32) & 0xFFu32).to_u8()
+    dst[6u64] = ((ax >> 16u32) & 0xFFu32).to_u8()
+    dst[7u64] = ((ax >> 24u32) & 0xFFu32).to_u8()
+    dst[8u64] = (ay & 0xFFu32).to_u8()
+    dst[9u64] = ((ay >> 8u32) & 0xFFu32).to_u8()
+    dst[10u64] = ((ay >> 16u32) & 0xFFu32).to_u8()
+    dst[11u64] = ((ay >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn unpack_player_input(src: [u8]) -> PlayerInput {
+    if src.len() < INPUT_PAYLOAD_BYTES {
+        return PlayerInput { move_x: 0i8, move_y: 0i8, fire: false, aim_x: 1.0f32, aim_y: 0.0f32 }
+    }
+    let mx: i8 = src[0u64].to_i8()
+    let my: i8 = src[1u64].to_i8()
+    let fire: bool = src[2u64] != 0u8
+    let ax: u32 = src[4u64].to_u32()
+        | (src[5u64].to_u32() << 8u32)
+        | (src[6u64].to_u32() << 16u32)
+        | (src[7u64].to_u32() << 24u32)
+    let ay: u32 = src[8u64].to_u32()
+        | (src[9u64].to_u32() << 8u32)
+        | (src[10u64].to_u32() << 16u32)
+        | (src[11u64].to_u32() << 24u32)
+    PlayerInput {
+        move_x: mx,
+        move_y: my,
+        fire,
+        aim_x: std.f32.from_bits(ax),
+        aim_y: std.f32.from_bits(ay),
+    }
+}
+
+// ============================================================================
+// `MiniWorld` — Complete Open-World Playable Game State (`0 allocs` per tick)
+// ============================================================================
+
+pub struct MiniWorld {
+    pub seed: u64,
+    pub clock: rome.core.SimClock,
+    pub entities: rome.core.Entities,
+    pub obstacles: rome.core.Table<MonolithRow.SoA>,
+    pub chasers: rome.core.Table<ChaserRow.SoA>,
+    pub projectiles: rome.core.Table<BoltRow.SoA>,
+    pub commands: rome.core.CommandQueue,
+    pub chaser_hash: rome.sim.hash2d.HashGrid,
+    pub obstacle_hash: rome.sim.hash2d.HashGrid,
+    pub player: PlayerState,
+    pub loaded_sectors: Vec<rome.sim.sector.Coord2D>,
+    pub scratch_rx: Vec<f32>,
+    pub scratch_ry: Vec<f32>,
+    pub kills: u64,
+    pub shots_fired: u64,
+    pub sector_crossings: u64,
+    pub spawn_seq: u64,
+}
+
+pub fn MiniWorld.new(seed: u64) -> MiniWorld fails { rome.core.TableError } {
+    let entities = rome.core.Entities.with_capacity(MAX_ENTITIES)
+    let obstacles = rome.core.Table.with_event_capacity(
+        TABLE_OBSTACLES,
+        MAX_OBSTACLES,
+        128u32,
+        move MonolithRow.SoA.with_capacity(MAX_OBSTACLES.to_u64()),
+    )
+    let chasers = rome.core.Table.with_event_capacity(
+        TABLE_CHASERS,
+        MAX_CHASERS,
+        128u32,
+        move ChaserRow.SoA.with_capacity(MAX_CHASERS.to_u64()),
+    )
+    let projectiles = rome.core.Table.with_event_capacity(
+        TABLE_PROJECTILES,
+        MAX_PROJECTILES,
+        128u32,
+        move BoltRow.SoA.with_capacity(MAX_PROJECTILES.to_u64()),
+    )
+    let start_lx: f32 = SECTOR_SIZE * 0.5f32
+    let start_ly: f32 = SECTOR_SIZE * 0.5f32
+    let player = PlayerState {
+        sx: 0i32,
+        sy: 0i32,
+        lx: start_lx,
+        ly: start_ly,
+        prev_lx: start_lx,
+        prev_ly: start_ly,
+        vx: 0.0f32,
+        vy: 0.0f32,
+        aim_x: 1.0f32,
+        aim_y: 0.0f32,
+        hp: PLAYER_MAX_HP,
+        fire_cd: 0.0f32,
+        hurt_cd: 0.0f32,
+    }
+    let w = MiniWorld {
+        seed,
+        clock: rome.core.SimClock.fixed(FIXED_DT_NS),
+        entities,
+        obstacles,
+        chasers,
+        projectiles,
+        commands: rome.core.CommandQueue.with_capacity(512u64),
+        chaser_hash: rome.sim.hash2d.HashGrid.with_capacity(
+            rome.sim.hash2d.Config { cell_size: 8.0f32, bucket_count: 512u32 },
+            MAX_CHASERS,
+        ),
+        obstacle_hash: rome.sim.hash2d.HashGrid.with_capacity(
+            rome.sim.hash2d.Config { cell_size: 8.0f32, bucket_count: 1024u32 },
+            MAX_OBSTACLES,
+        ),
+        player,
+        loaded_sectors: Vec.with_capacity<rome.sim.sector.Coord2D>(64u64),
+        scratch_rx: Vec.with_capacity<f32>(MAX_OBSTACLES.to_u64()),
+        scratch_ry: Vec.with_capacity<f32>(MAX_OBSTACLES.to_u64()),
+        kills: 0u64,
+        shots_fired: 0u64,
+        sector_crossings: 0u64,
+        spawn_seq: 1u64,
+    }
+    w.sync_active_sectors()?
+    w.spawn_initial_chasers()
+    w.rebuild_spatial_hashes()
+    w
+}
+
+/// Spawns a chaser at `pos` with `prev_lx = lx, prev_ly = ly` (ZERO spawn teleport!).
+pub fn MiniWorld.spawn_chaser(
+    mut w: MiniWorld,
+    pos: rome.sim.sector.Pos2D,
+    hp: i32,
+) -> Option<rome.core.Entity> {
+    if w.chasers.len() >= MAX_CHASERS.to_u64() {
+        return .None
+    }
+    let np = rome.sim.sector.Pos2D.normalize(pos, SECTOR_SIZE)
+    let res: Option<rome.core.Entity> = try {
+        let (e, _row) = w.chasers.spawn_with(mut w.entities) { mut cols =>
+            cols.push(ChaserRow {
+                sx: np.coord.sx,
+                sy: np.coord.sy,
+                lx: np.lx,
+                ly: np.ly,
+                prev_lx: np.lx,
+                prev_ly: np.ly,
+                vx: 0.0f32,
+                vy: 0.0f32,
+                radius: CHASER_RADIUS,
+                hp,
+            })
+        }?
+        .Some(e)
+    } catch {
+        rome.core.TableError.InvalidTable { .. } => .None,
+        rome.core.TableError.RowOutOfBounds { .. } => .None,
+        rome.core.TableError.SpawnRejected { .. } => .None,
+        rome.core.TableError.RowCountMismatch { .. } => .None,
+    }
+    res
+}
+
+/// Spawns a projectile at `pos` with `prev_lx = lx, prev_ly = ly` (ZERO spawn teleport!).
+pub fn MiniWorld.spawn_projectile(
+    mut w: MiniWorld,
+    pos: rome.sim.sector.Pos2D,
+    vx: f32,
+    vy: f32,
+    damage: i32,
+) -> Option<rome.core.Entity> {
+    if w.projectiles.len() >= MAX_PROJECTILES.to_u64() {
+        return .None
+    }
+    let np = rome.sim.sector.Pos2D.normalize(pos, SECTOR_SIZE)
+    let res: Option<rome.core.Entity> = try {
+        let (e, _row) = w.projectiles.spawn_with(mut w.entities) { mut cols =>
+            cols.push(BoltRow {
+                sx: np.coord.sx,
+                sy: np.coord.sy,
+                lx: np.lx,
+                ly: np.ly,
+                prev_lx: np.lx,
+                prev_ly: np.ly,
+                vx,
+                vy,
+                radius: PROJ_RADIUS,
+                ttl: PROJ_TTL_S,
+                damage,
+            })
+        }?
+        .Some(e)
+    } catch {
+        rome.core.TableError.InvalidTable { .. } => .None,
+        rome.core.TableError.RowOutOfBounds { .. } => .None,
+        rome.core.TableError.SpawnRejected { .. } => .None,
+        rome.core.TableError.RowCountMismatch { .. } => .None,
+    }
+    res
+}
+
+priv fn MiniWorld.is_sector_loaded(w: MiniWorld, coord: rome.sim.sector.Coord2D) -> bool {
+    let sl = w.loaded_sectors.view_of()
+    for i in 0u64..sl.len() {
+        if sl[i] == coord {
+            return true
+        }
+    }
+    false
+}
+
+priv fn MiniWorld.populate_sector(
+    mut w: MiniWorld,
+    coord: rome.sim.sector.Coord2D,
+) fails { rome.core.TableError } {
+    if w.is_sector_loaded(coord) {
+        return
+    }
+    let sec_seed: u64 = w.seed ^ rome.sim.sector.Coord2D.hash_u64(coord)
+    // 1) Sector corner beacon at local `(0.0, 0.0)` so sector borders are clearly visible!
+    if w.obstacles.len() < MAX_OBSTACLES.to_u64() {
+        let _ = w.obstacles.spawn_with(mut w.entities) { mut cols =>
+            cols.push(MonolithRow {
+                sx: coord.sx,
+                sy: coord.sy,
+                lx: 0.0f32,
+                ly: 0.0f32,
+                radius: 0.85f32,
+                kind: 2u32,
+            })
+        }?
+    }
+    // 2) 7 deterministic procedural monoliths & spires per sector (leaving center safe in (0,0)).
+    for j in 0u32..7u32 {
+        if w.obstacles.len() >= MAX_OBSTACLES.to_u64() {
+            break
+        }
+        let tag = rome.core.Entity.new(j.wrapping_add(1u32), 1u32)
+        let lx: f32 = rome.core.rand_f32_range(sec_seed, 1u64, tag, 0u64, 7.0f32, SECTOR_SIZE - 7.0f32)
+        let ly: f32 = rome.core.rand_f32_range(sec_seed, 1u64, tag, 1u64, 7.0f32, SECTOR_SIZE - 7.0f32)
+        // Keep spawn clearing open around (32, 32) in origin sector (0, 0).
+        if coord.sx == 0i32 && coord.sy == 0i32 {
+            let dx0: f32 = lx - (SECTOR_SIZE * 0.5f32)
+            let dy0: f32 = ly - (SECTOR_SIZE * 0.5f32)
+            if dx0 * dx0 + dy0 * dy0 < 144.0f32 {
+                continue
+            }
+        }
+        let is_spire: bool = (j & 1u32) == 1u32
+        let rad: f32 = if is_spire {
+            rome.core.rand_f32_range(sec_seed, 1u64, tag, 2u64, 1.8f32, 2.8f32)
+        } else {
+            rome.core.rand_f32_range(sec_seed, 1u64, tag, 2u64, 3.0f32, 4.8f32)
+        }
+        let kind: u32 = if is_spire { 1u32 } else { 0u32 }
+        let _ = w.obstacles.spawn_with(mut w.entities) { mut cols =>
+            cols.push(MonolithRow { sx: coord.sx, sy: coord.sy, lx, ly, radius: rad, kind })
+        }?
+    }
+    if w.loaded_sectors.len() < 64u64 {
+        w.loaded_sectors.push(coord)
+    }
+}
+
+/// Streams a `(2*STREAM_RADIUS+1)^2` ring of sectors around the player:
+/// unloads distant sector obstacles via `CommandQueue` (`swap_remove`) and populates newly entered sectors!
+pub fn MiniWorld.sync_active_sectors(mut w: MiniWorld) fails { rome.core.TableError } {
+    let focus = rome.sim.sector.Coord2D.new(w.player.sx, w.player.sy)
+    let keep_r: i64 = STREAM_RADIUS.to_i64()
+
+    // Queue despawns for obstacles outside the active Chebyshev ring.
+    let ov = w.obstacles.cols.view_of()
+    let r2e = w.obstacles.row_to_entity_view()
+    let n_obs: u64 = ov.sx.len()
+    for i in 0u64..n_obs {
+        let c = rome.sim.sector.Coord2D.new(ov.sx[i], ov.sy[i])
+        if rome.sim.sector.Coord2D.chebyshev_dist(focus, c) > keep_r {
+            let _ok: bool = try {
+                w.commands.push_despawn(SYS_ORDER_STREAM, r2e[i])?
+                true
+            } catch {
+                rome.core.CommandQueueError.QueueFull { .. } => false,
+            }
+        }
+    }
+    // Prune `loaded_sectors` list for unloaded sectors (reverse swap_remove).
+    let idx: u64 = w.loaded_sectors.len()
+    while idx > 0u64 {
+        idx = idx.wrapping_sub(1u64)
+        if rome.sim.sector.Coord2D.chebyshev_dist(focus, w.loaded_sectors[idx]) > keep_r {
+            let _ = try {
+                let _rm = w.loaded_sectors.swap_remove(idx)?
+                true
+            } catch {
+                std.NotFound {} => false,
+            }
+        }
+    }
+    // Flush streamed despawns immediately before populating new sectors so capacity stays bounded.
+    w.flush_despawns()
+
+    let span: u64 = (STREAM_RADIUS * 2i32 + 1i32).to_u64()
+    for dy_i in 0u64..span {
+        let sy: i32 = focus.sy.wrapping_add(dy_i.to_i32() - STREAM_RADIUS)
+        for dx_i in 0u64..span {
+            let sx: i32 = focus.sx.wrapping_add(dx_i.to_i32() - STREAM_RADIUS)
+            w.populate_sector(rome.sim.sector.Coord2D.new(sx, sy))?
+        }
+    }
+}
+
+priv fn MiniWorld.spawn_initial_chasers(mut w: MiniWorld) {
+    for _i in 0u64..TARGET_CHASERS {
+        w.spawn_chaser_around_player()
+    }
+}
+
+priv fn MiniWorld.spawn_chaser_around_player(mut w: MiniWorld) {
+    if w.chasers.len() >= MAX_CHASERS.to_u64() {
+        return
+    }
+    let seq = w.spawn_seq
+    w.spawn_seq = w.spawn_seq.wrapping_add(1u64)
+    let e_tag = rome.core.Entity.new((seq & 0xFFFFFFFFu64).to_u32(), 1u32)
+    let ang: f32 = rome.core.rand_f32_range(w.seed, w.clock.tick, e_tag, 0u64, 0.0f32, 6.2831853f32)
+    let dist: f32 = rome.core.rand_f32_range(w.seed, w.clock.tick, e_tag, 1u64, 24.0f32, 46.0f32)
+    let pos = rome.sim.sector.Pos2D.new(
+        w.player.sx,
+        w.player.sy,
+        std.f32.fma(std.f32.cos(ang), dist, w.player.lx),
+        std.f32.fma(std.f32.sin(ang), dist, w.player.ly),
+    )
+    let _ = w.spawn_chaser(pos, 3i32)
+}
+
+/// Rebuilds `obstacle_hash` in player-sector-relative `f32` coordinates (`0 allocs`).
+/// Called only on init and when the player's sector changes (active sectors streamed).
+pub fn MiniWorld.rebuild_obstacle_hash(mut w: MiniWorld) {
+    let origin = rome.sim.sector.Coord2D.new(w.player.sx, w.player.sy)
+    w.scratch_rx.clear()
+    w.scratch_ry.clear()
+    let ov = w.obstacles.cols.view_of()
+    let n_obs: u64 = ov.sx.len()
+    for i in 0u64..n_obs {
+        let p = rome.sim.sector.Pos2D.new(ov.sx[i], ov.sy[i], ov.lx[i], ov.ly[i])
+        let (rx, ry) = rome.sim.sector.Pos2D.relative_to(p, origin, SECTOR_SIZE)
+        w.scratch_rx.push(rx)
+        w.scratch_ry.push(ry)
+    }
+    w.obstacle_hash.begin_build()
+    w.obstacle_hash.count_points(w.scratch_rx.view_of(), w.scratch_ry.view_of())
+    w.obstacle_hash.finish_counts()
+    w.obstacle_hash.scatter_points(TABLE_OBSTACLES, 0u32, w.scratch_rx.view_of(), w.scratch_ry.view_of())
+}
+
+/// Rebuilds `chaser_hash` in player-sector-relative `f32` coordinates (`0 allocs`).
+pub fn MiniWorld.rebuild_chaser_hash(mut w: MiniWorld) {
+    let origin = rome.sim.sector.Coord2D.new(w.player.sx, w.player.sy)
+    w.scratch_rx.clear()
+    w.scratch_ry.clear()
+    let cv = w.chasers.cols.view_of()
+    let n_ch: u64 = cv.sx.len()
+    for i in 0u64..n_ch {
+        let p = rome.sim.sector.Pos2D.new(cv.sx[i], cv.sy[i], cv.lx[i], cv.ly[i])
+        let (rx, ry) = rome.sim.sector.Pos2D.relative_to(p, origin, SECTOR_SIZE)
+        w.scratch_rx.push(rx)
+        w.scratch_ry.push(ry)
+    }
+    w.chaser_hash.begin_build()
+    w.chaser_hash.count_points(w.scratch_rx.view_of(), w.scratch_ry.view_of())
+    w.chaser_hash.finish_counts()
+    w.chaser_hash.scatter_points(TABLE_CHASERS, 0u32, w.scratch_rx.view_of(), w.scratch_ry.view_of())
+}
+
+/// Rebuilds both `obstacle_hash` and `chaser_hash` in **player-sector-relative `f32` coordinates**
+/// so collision queries stay sub-millimeter accurate at ANY sector `(±2.1B, ±2.1B)` with `0 allocs`!
+pub fn MiniWorld.rebuild_spatial_hashes(mut w: MiniWorld) {
+    w.rebuild_obstacle_hash()
+    w.rebuild_chaser_hash()
+}
+
+/// Resolves circle-vs-obstacle push-out in `origin`-relative space (`0 allocs`).
+priv fn push_out_of_obstacles(
+    obs_hash: rome.sim.hash2d.HashGrid,
+    obstacles: rome.core.Table<MonolithRow.SoA>,
+    origin: rome.sim.sector.Coord2D,
+    rx_in: f32,
+    ry_in: f32,
+    ent_radius: f32,
+) -> (f32, f32) {
+    let push_x: f32 = 0.0f32
+    let push_y: f32 = 0.0f32
+    let ov = obstacles.cols.view_of()
+    let n_obs: u64 = ov.sx.len()
+    let query_r: f32 = ent_radius + 5.2f32
+    obs_hash.for_each_in_radius(rx_in, ry_in, query_r) { loc =>
+        let r: u64 = loc.row.to_u64()
+        if r < n_obs && ov.kind[r] != 2u32 {
+            let op = rome.sim.sector.Pos2D.new(ov.sx[r], ov.sy[r], ov.lx[r], ov.ly[r])
+            let (ox, oy) = rome.sim.sector.Pos2D.relative_to(op, origin, SECTOR_SIZE)
+            let dx: f32 = (rx_in + push_x) - ox
+            let dy: f32 = (ry_in + push_y) - oy
+            let min_d: f32 = ent_radius + ov.radius[r]
+            let d2: f32 = dx * dx + dy * dy
+            if d2 < min_d * min_d {
+                if d2 > 0.00001f32 {
+                    let d: f32 = std.f32.sqrt(d2)
+                    let pen: f32 = min_d - d
+                    push_x = push_x + (dx / d) * pen
+                    push_y = push_y + (dy / d) * pen
+                } else {
+                    push_x = push_x + min_d
+                }
+            }
+        }
+    }
+    (push_x, push_y)
+}
+
+/// Applies all queued deterministic `Despawn` commands (`Table.swap_remove` across all 3 tables).
+pub fn MiniWorld.flush_despawns(mut w: MiniWorld) {
+    w.commands.sort_deterministic()
+    let items = w.commands.items_view()
+    for i in 0u64..items.len() {
+        if items[i].cmd is rome.core.Command.Despawn { entity } {
+            if w.entities.get(entity) is .Some(loc) {
+                let _ok: bool = try {
+                    if loc.table == TABLE_OBSTACLES {
+                        let _ = w.obstacles.despawn_entity(mut w.entities, entity)?
+                    } else if loc.table == TABLE_CHASERS {
+                        let _ = w.chasers.despawn_entity(mut w.entities, entity)?
+                    } else if loc.table == TABLE_PROJECTILES {
+                        let _ = w.projectiles.despawn_entity(mut w.entities, entity)?
+                    }
+                    true
+                } catch {
+                    rome.core.TableError.InvalidTable { .. } => false,
+                    rome.core.TableError.RowOutOfBounds { .. } => false,
+                    rome.core.TableError.SpawnRejected { .. } => false,
+                    rome.core.TableError.RowCountMismatch { .. } => false,
+                }
+            }
+        }
+    }
+    w.commands.clear()
+}
+
+/// Pure disjoint system: steers chasers toward player, separates via `ch_hash`, and slides on obstacles.
+priv fn step_chasers_cols(
+    mut ch_cols: ChaserRow.SoA,
+    ch_hash: rome.sim.hash2d.HashGrid,
+    obs_hash: rome.sim.hash2d.HashGrid,
+    obstacles: rome.core.Table<MonolithRow.SoA>,
+    player: PlayerState,
+    dt: f32,
+) -> (bool, f32, f32) {
+    let origin = rome.sim.sector.Coord2D.new(player.sx, player.sy)
+    let player_rx: f32 = player.lx
+    let player_ry: f32 = player.ly
+    let hit_player: bool = false
+    let hit_kb_x: f32 = 0.0f32
+    let hit_kb_y: f32 = 0.0f32
+
+    let ch_v = ch_cols.view_of_mut()
+    let n_ch: u64 = ch_v.sx.len()
+    if ch_v.sy.len() < n_ch
+        || ch_v.lx.len() < n_ch
+        || ch_v.ly.len() < n_ch
+        || ch_v.prev_lx.len() < n_ch
+        || ch_v.prev_ly.len() < n_ch
+        || ch_v.vx.len() < n_ch
+        || ch_v.vy.len() < n_ch
+        || ch_v.radius.len() < n_ch
+        || ch_v.hp.len() < n_ch
+    {
+        return (false, 0.0f32, 0.0f32)
+    }
+
+    for i in 0u64..n_ch {
+        let csx: i32 = ch_v.sx[i]
+        let csy: i32 = ch_v.sy[i]
+        let clx: f32 = ch_v.lx[i]
+        let cly: f32 = ch_v.ly[i]
+        let cpos = rome.sim.sector.Pos2D.new(csx, csy, clx, cly)
+        if rome.sim.sector.Coord2D.chebyshev_dist(origin, cpos.coord) > 2i64 {
+            continue
+        }
+        let (rx, ry) = rome.sim.sector.Pos2D.relative_to(cpos, origin, SECTOR_SIZE)
+        let to_px: f32 = player_rx - rx
+        let to_py: f32 = player_ry - ry
+        let dist2: f32 = to_px * to_px + to_py * to_py
+        let dir_x: f32 = 0.0f32
+        let dir_y: f32 = 0.0f32
+        if dist2 > 0.001f32 {
+            let inv_d: f32 = 1.0f32 / std.f32.sqrt(dist2)
+            dir_x = to_px * inv_d
+            dir_y = to_py * inv_d
+        }
+        let sep_x: f32 = 0.0f32
+        let sep_y: f32 = 0.0f32
+        ch_hash.for_each_in_radius(rx, ry, 3.5f32) { loc =>
+            let j: u64 = loc.row.to_u64()
+            if j != i && j < n_ch {
+                let jp = rome.sim.sector.Pos2D.new(ch_v.sx[j], ch_v.sy[j], ch_v.lx[j], ch_v.ly[j])
+                let (jx, jy) = rome.sim.sector.Pos2D.relative_to(jp, origin, SECTOR_SIZE)
+                let sx_d: f32 = rx - jx
+                let sy_d: f32 = ry - jy
+                let sd2: f32 = sx_d * sx_d + sy_d * sy_d
+                if sd2 > 0.0001f32 && sd2 < 12.25f32 {
+                    let inv_s: f32 = 1.0f32 / std.f32.sqrt(sd2)
+                    sep_x = sep_x + sx_d * inv_s * 6.0f32
+                    sep_y = sep_y + sy_d * inv_s * 6.0f32
+                }
+            }
+        }
+        let steer_vx: f32 = dir_x * CHASER_SPEED + sep_x
+        let steer_vy: f32 = dir_y * CHASER_SPEED + sep_y
+        let nvx: f32 = std.f32.fma(steer_vx - ch_v.vx[i], std.f32.min(dt * 8.0f32, 1.0f32), ch_v.vx[i])
+        let nvy: f32 = std.f32.fma(steer_vy - ch_v.vy[i], std.f32.min(dt * 8.0f32, 1.0f32), ch_v.vy[i])
+        ch_v.vx[i] = nvx
+        ch_v.vy[i] = nvy
+
+        let (nsx_c, nsy_c, nlx_c, nly_c, plx_c, ply_c) = advance_sector_pos(
+            csx, csy, clx, cly, nvx * dt, nvy * dt,
+        )
+        let (nrx, nry) = rome.sim.sector.Pos2D.relative_to(
+            rome.sim.sector.Pos2D.new(nsx_c, nsy_c, nlx_c, nly_c),
+            origin,
+            SECTOR_SIZE,
+        )
+        let (opx, opy) = push_out_of_obstacles(obs_hash, obstacles, origin, nrx, nry, ch_v.radius[i])
+        if opx != 0.0f32 || opy != 0.0f32 {
+            let (csx2, csy2, clx2, cly2, cpx2, cpy2) = adjust_sector_pos_keep_prev(
+                nsx_c, nsy_c, nlx_c, nly_c, plx_c, ply_c, opx, opy,
+            )
+            ch_v.sx[i] = csx2
+            ch_v.sy[i] = csy2
+            ch_v.lx[i] = clx2
+            ch_v.ly[i] = cly2
+            ch_v.prev_lx[i] = cpx2
+            ch_v.prev_ly[i] = cpy2
+        } else {
+            ch_v.sx[i] = nsx_c
+            ch_v.sy[i] = nsy_c
+            ch_v.lx[i] = nlx_c
+            ch_v.ly[i] = nly_c
+            ch_v.prev_lx[i] = plx_c
+            ch_v.prev_ly[i] = ply_c
+        }
+
+        let contact_r: f32 = PLAYER_RADIUS + ch_v.radius[i]
+        if dist2 < contact_r * contact_r && player.hurt_cd <= 0.0f32 {
+            hit_player = true
+            hit_kb_x = -dir_x * 16.0f32
+            hit_kb_y = -dir_y * 16.0f32
+        }
+    }
+    (hit_player, hit_kb_x, hit_kb_y)
+}
+
+/// Pure disjoint system: advances bolts across sectors, resolves obstacle & chaser hits,
+/// sets `ttl = -1.0` on struck bolts and decrements struck chaser `hp` (returns new kills).
+priv fn step_projectiles_cols(
+    mut pr_cols: BoltRow.SoA,
+    mut ch_cols: ChaserRow.SoA,
+    obs_hash: rome.sim.hash2d.HashGrid,
+    ch_hash: rome.sim.hash2d.HashGrid,
+    obstacles: rome.core.Table<MonolithRow.SoA>,
+    origin: rome.sim.sector.Coord2D,
+    dt: f32,
+) -> u64 {
+    let new_kills: u64 = 0u64
+    let obs_v = obstacles.cols.view_of()
+    let n_obs: u64 = obs_v.sx.len()
+    let ch_v = ch_cols.view_of_mut()
+    let n_ch: u64 = ch_v.sx.len()
+    let pr_v = pr_cols.view_of_mut()
+    let n_pr: u64 = pr_v.sx.len()
+    if pr_v.sy.len() < n_pr
+        || pr_v.lx.len() < n_pr
+        || pr_v.ly.len() < n_pr
+        || pr_v.prev_lx.len() < n_pr
+        || pr_v.prev_ly.len() < n_pr
+        || pr_v.vx.len() < n_pr
+        || pr_v.vy.len() < n_pr
+        || pr_v.radius.len() < n_pr
+        || pr_v.ttl.len() < n_pr
+        || pr_v.damage.len() < n_pr
+        || ch_v.sy.len() < n_ch
+        || ch_v.lx.len() < n_ch
+        || ch_v.ly.len() < n_ch
+        || ch_v.vx.len() < n_ch
+        || ch_v.vy.len() < n_ch
+        || ch_v.radius.len() < n_ch
+        || ch_v.hp.len() < n_ch
+    {
+        return 0u64
+    }
+
+    for i in 0u64..n_pr {
+        let new_ttl: f32 = pr_v.ttl[i] - dt
+        pr_v.ttl[i] = new_ttl
+        let (psx, psy, plx, ply, pplx, pply) = advance_sector_pos(
+            pr_v.sx[i], pr_v.sy[i], pr_v.lx[i], pr_v.ly[i],
+            pr_v.vx[i] * dt, pr_v.vy[i] * dt,
+        )
+        pr_v.sx[i] = psx
+        pr_v.sy[i] = psy
+        pr_v.lx[i] = plx
+        pr_v.ly[i] = ply
+        pr_v.prev_lx[i] = pplx
+        pr_v.prev_ly[i] = pply
+
+        let (prx, pry) = rome.sim.sector.Pos2D.relative_to(
+            rome.sim.sector.Pos2D.new(psx, psy, plx, ply),
+            origin,
+            SECTOR_SIZE,
+        )
+        let prad: f32 = pr_v.radius[i]
+        let hit_something: bool = false
+
+        obs_hash.for_each_in_radius(prx, pry, prad + 5.0f32) { loc =>
+            if !hit_something {
+                let r: u64 = loc.row.to_u64()
+                if r < n_obs && obs_v.kind[r] != 2u32 {
+                    let (ox, oy) = rome.sim.sector.Pos2D.relative_to(
+                        rome.sim.sector.Pos2D.new(obs_v.sx[r], obs_v.sy[r], obs_v.lx[r], obs_v.ly[r]),
+                        origin,
+                        SECTOR_SIZE,
+                    )
+                    let dx: f32 = prx - ox
+                    let dy: f32 = pry - oy
+                    let sum_r: f32 = prad + obs_v.radius[r]
+                    if dx * dx + dy * dy <= sum_r * sum_r {
+                        hit_something = true
+                    }
+                }
+            }
+        }
+
+        let hit_chaser_row: i64 = -1i64
+        if !hit_something {
+            ch_hash.for_each_in_radius(prx, pry, prad + CHASER_RADIUS + 0.5f32) { loc =>
+                if hit_chaser_row < 0i64 {
+                    let r: u64 = loc.row.to_u64()
+                    if r < n_ch && ch_v.hp[r] > 0i32 {
+                        let (cx, cy) = rome.sim.sector.Pos2D.relative_to(
+                            rome.sim.sector.Pos2D.new(ch_v.sx[r], ch_v.sy[r], ch_v.lx[r], ch_v.ly[r]),
+                            origin,
+                            SECTOR_SIZE,
+                        )
+                        let dx: f32 = prx - cx
+                        let dy: f32 = pry - cy
+                        let sum_r: f32 = prad + ch_v.radius[r]
+                        if dx * dx + dy * dy <= sum_r * sum_r {
+                            hit_chaser_row = r.to_i64()
+                        }
+                    }
+                }
+            }
+        }
+        if hit_chaser_row >= 0i64 {
+            let r: u64 = hit_chaser_row.to_u64()
+            hit_something = true
+            ch_v.hp[r] = ch_v.hp[r] - pr_v.damage[i]
+            ch_v.vx[r] = ch_v.vx[r] + pr_v.vx[i] * 0.14f32
+            ch_v.vy[r] = ch_v.vy[r] + pr_v.vy[i] * 0.14f32
+            if ch_v.hp[r] <= 0i32 {
+                new_kills = new_kills.wrapping_add(1u64)
+            }
+        }
+
+        if hit_something {
+            pr_v.ttl[i] = -1.0f32
+        }
+    }
+    new_kills
+}
+
+/// Steps one deterministic `Fixed` 60 Hz gameplay tick (`0 allocs / 0 copies` in steady state):
+/// 1) Player movement + sector crossing + obstacle slide + firing
+/// 2) Stream sectors on crossing
+/// 3) Chaser AI steering + separation (`HashGrid`) + obstacle slide + player contact
+/// 4) Projectile motion + obstacle hits + chaser damage
+/// 5) Queue & flush deterministic `CommandQueue` despawns (`swap_remove`) + maintain population.
+@inline(never)
+pub fn MiniWorld.step_tick(mut w: MiniWorld, inp: PlayerInput) {
+    let dt: f32 = w.clock.advance(FIXED_DT_NS)
+    w.obstacles.begin_tick_changes()
+    w.chasers.begin_tick_changes()
+    w.projectiles.begin_tick_changes()
+
+    // Normalize aim vector safely.
+    let aim_len2: f32 = inp.aim_x * inp.aim_x + inp.aim_y * inp.aim_y
+    if aim_len2 > 0.0001f32 {
+        let inv_l: f32 = 1.0f32 / std.f32.sqrt(aim_len2)
+        w.player.aim_x = inp.aim_x * inv_l
+        w.player.aim_y = inp.aim_y * inv_l
+    }
+
+    // 1) Player movement with exact sector wrap & shifted `prev_lx/prev_ly`.
+    let mx: f32 = inp.move_x.to_f32()
+    let my: f32 = inp.move_y.to_f32()
+    let m_len2: f32 = mx * mx + my * my
+    let target_vx: f32 = 0.0f32
+    let target_vy: f32 = 0.0f32
+    if m_len2 > 0.001f32 {
+        let inv_m: f32 = PLAYER_SPEED / std.f32.sqrt(m_len2)
+        target_vx = mx * inv_m
+        target_vy = my * inv_m
+    }
+    let blend: f32 = std.f32.min(dt * 14.0f32, 1.0f32)
+    w.player.vx = std.f32.fma(target_vx - w.player.vx, blend, w.player.vx)
+    w.player.vy = std.f32.fma(target_vy - w.player.vy, blend, w.player.vy)
+
+    let prev_psx: i32 = w.player.sx
+    let prev_psy: i32 = w.player.sy
+    let (nsx, nsy, nlx, nly, plx, ply) = advance_sector_pos(
+        w.player.sx, w.player.sy, w.player.lx, w.player.ly,
+        w.player.vx * dt, w.player.vy * dt,
+    )
+    w.player.sx = nsx
+    w.player.sy = nsy
+    w.player.lx = nlx
+    w.player.ly = nly
+    w.player.prev_lx = plx
+    w.player.prev_ly = ply
+
+    // If player crossed a sector boundary, stream active sectors + rebuild hashes right away!
+    if w.player.sx != prev_psx || w.player.sy != prev_psy {
+        w.sector_crossings = w.sector_crossings.wrapping_add(1u64)
+        let _ok: bool = try {
+            w.sync_active_sectors()?
+            true
+        } catch {
+            rome.core.TableError.InvalidTable { .. } => false,
+            rome.core.TableError.RowOutOfBounds { .. } => false,
+            rome.core.TableError.SpawnRejected { .. } => false,
+            rome.core.TableError.RowCountMismatch { .. } => false,
+        }
+        w.rebuild_spatial_hashes()
+        prev_psx = w.player.sx
+        prev_psy = w.player.sy
+    }
+
+    let origin = rome.sim.sector.Coord2D.new(w.player.sx, w.player.sy)
+    let (p_push_x, p_push_y) = push_out_of_obstacles(
+        w.obstacle_hash, w.obstacles, origin, w.player.lx, w.player.ly, PLAYER_RADIUS,
+    )
+    if p_push_x != 0.0f32 || p_push_y != 0.0f32 {
+        let (psx2, psy2, plx2, ply2, pprev_x2, pprev_y2) = adjust_sector_pos_keep_prev(
+            w.player.sx, w.player.sy, w.player.lx, w.player.ly,
+            w.player.prev_lx, w.player.prev_ly, p_push_x, p_push_y,
+        )
+        w.player.sx = psx2
+        w.player.sy = psy2
+        w.player.lx = plx2
+        w.player.ly = ply2
+        w.player.prev_lx = pprev_x2
+        w.player.prev_ly = pprev_y2
+        if w.player.sx != prev_psx || w.player.sy != prev_psy {
+            w.sector_crossings = w.sector_crossings.wrapping_add(1u64)
+            let _ok2: bool = try {
+                w.sync_active_sectors()?
+                true
+            } catch {
+                rome.core.TableError.InvalidTable { .. } => false,
+                rome.core.TableError.RowOutOfBounds { .. } => false,
+                rome.core.TableError.SpawnRejected { .. } => false,
+                rome.core.TableError.RowCountMismatch { .. } => false,
+            }
+            w.rebuild_spatial_hashes()
+        }
+    }
+
+    // Cooldowns & firing projectiles (spawned at player's muzzle with `prev = curr`).
+    w.player.fire_cd = std.f32.max(w.player.fire_cd - dt, 0.0f32)
+    w.player.hurt_cd = std.f32.max(w.player.hurt_cd - dt, 0.0f32)
+    if inp.fire && w.player.fire_cd <= 0.0f32 {
+        let muzzle = rome.sim.sector.Pos2D.new(
+            w.player.sx,
+            w.player.sy,
+            std.f32.fma(w.player.aim_x, PLAYER_RADIUS + 0.6f32, w.player.lx),
+            std.f32.fma(w.player.aim_y, PLAYER_RADIUS + 0.6f32, w.player.ly),
+        )
+        if w.spawn_projectile(
+            muzzle,
+            w.player.aim_x * PROJ_SPEED,
+            w.player.aim_y * PROJ_SPEED,
+            1i32,
+        ).is_some() {
+            w.player.fire_cd = FIRE_COOLDOWN_S
+            w.shots_fired = w.shots_fired.wrapping_add(1u64)
+        }
+    }
+
+    // 2) Step chasers (compile-time disjoint read/write via Static Plugins!).
+    let (chaser_hit_player, hit_kb_x, hit_kb_y) = step_chasers_cols(
+        mut w.chasers.cols,
+        w.chaser_hash,
+        w.obstacle_hash,
+        w.obstacles,
+        w.player,
+        dt,
+    )
+    if chaser_hit_player {
+        w.player.hp = w.player.hp - 1i32
+        w.player.hurt_cd = 0.65f32
+        w.player.vx = w.player.vx + hit_kb_x
+        w.player.vy = w.player.vy + hit_kb_y
+        if w.player.hp <= 0i32 {
+            w.player.hp = PLAYER_MAX_HP
+            w.player.hurt_cd = 1.2f32
+        }
+    }
+
+    w.rebuild_chaser_hash()
+
+    // 3) Step projectiles & resolve combat hits (compile-time disjoint!).
+    let origin2 = rome.sim.sector.Coord2D.new(w.player.sx, w.player.sy)
+    let kills_added: u64 = step_projectiles_cols(
+        mut w.projectiles.cols,
+        mut w.chasers.cols,
+        w.obstacle_hash,
+        w.chaser_hash,
+        w.obstacles,
+        origin2,
+        dt,
+    )
+    w.kills = w.kills.wrapping_add(kills_added)
+
+    // 4) Queue deterministic despawns for dead/out-of-range chasers & expired/hit projectiles.
+    let cv_chk = w.chasers.cols.view_of()
+    let ch_r2e = w.chasers.row_to_entity_view()
+    for i in 0u64..cv_chk.hp.len() {
+        let far: bool = rome.sim.sector.Coord2D.chebyshev_dist(
+            origin2,
+            rome.sim.sector.Coord2D.new(cv_chk.sx[i], cv_chk.sy[i]),
+        ) > 2i64
+        if (cv_chk.hp[i] <= 0i32 || far) && i < ch_r2e.len() {
+            let ord: u32 = if cv_chk.hp[i] <= 0i32 { SYS_ORDER_COMBAT } else { SYS_ORDER_STREAM }
+            let _ = try {
+                w.commands.push_despawn(ord, ch_r2e[i])?
+                true
+            } catch {
+                rome.core.CommandQueueError.QueueFull { .. } => false,
+            }
+        }
+    }
+    let pv_chk = w.projectiles.cols.view_of()
+    let pr_r2e = w.projectiles.row_to_entity_view()
+    for i in 0u64..pv_chk.ttl.len() {
+        if pv_chk.ttl[i] <= 0.0f32 && i < pr_r2e.len() {
+            let _ = try {
+                w.commands.push_despawn(SYS_ORDER_TTL, pr_r2e[i])?
+                true
+            } catch {
+                rome.core.CommandQueueError.QueueFull { .. } => false,
+            }
+        }
+    }
+
+    // 5) Flush deterministic `CommandQueue` despawns (`Table.swap_remove` atomically moves `prev_lx/prev_ly`!).
+    w.flush_despawns()
+
+    // 6) Keep chaser population active around the player's current sector.
+    if w.chasers.len() < TARGET_CHASERS && (w.clock.tick % 12u64) == 0u64 {
+        w.spawn_chaser_around_player()
+    }
+    w.rebuild_chaser_hash()
+}
+
+/// Deterministic raw-bit `world_hash` over `clock`, `entities`, `player`, and all 3 SoA tables.
+pub fn MiniWorld.world_hash(w: MiniWorld) -> u64 {
+    let h = rome.core.WorldHasher.new(w.seed)
+    h.write_clock(w.clock)
+    h.write_entities(w.entities)
+    h.write_u64(w.kills)
+    h.write_u64(w.shots_fired)
+    h.write_u64(w.sector_crossings)
+    h.write_u64(w.spawn_seq)
+    h.write_i32(w.player.sx)
+    h.write_i32(w.player.sy)
+    h.write_f32_raw(w.player.lx)
+    h.write_f32_raw(w.player.ly)
+    h.write_f32_raw(w.player.prev_lx)
+    h.write_f32_raw(w.player.prev_ly)
+    h.write_f32_raw(w.player.vx)
+    h.write_f32_raw(w.player.vy)
+    h.write_f32_raw(w.player.aim_x)
+    h.write_f32_raw(w.player.aim_y)
+    h.write_i32(w.player.hp)
+    h.write_f32_raw(w.player.fire_cd)
+    h.write_f32_raw(w.player.hurt_cd)
+
+    h.write_table_header(w.obstacles)
+    let ov = w.obstacles.cols.view_of()
+    h.write_i32_slice(ov.sx)
+    h.write_i32_slice(ov.sy)
+    h.write_f32_slice_raw(ov.lx)
+    h.write_f32_slice_raw(ov.ly)
+    h.write_f32_slice_raw(ov.radius)
+    h.write_u32_slice(ov.kind)
+
+    h.write_table_header(w.chasers)
+    let cv = w.chasers.cols.view_of()
+    h.write_i32_slice(cv.sx)
+    h.write_i32_slice(cv.sy)
+    h.write_f32_slice_raw(cv.lx)
+    h.write_f32_slice_raw(cv.ly)
+    h.write_f32_slice_raw(cv.prev_lx)
+    h.write_f32_slice_raw(cv.prev_ly)
+    h.write_f32_slice_raw(cv.vx)
+    h.write_f32_slice_raw(cv.vy)
+    h.write_f32_slice_raw(cv.radius)
+    h.write_i32_slice(cv.hp)
+
+    h.write_table_header(w.projectiles)
+    let pv = w.projectiles.cols.view_of()
+    h.write_i32_slice(pv.sx)
+    h.write_i32_slice(pv.sy)
+    h.write_f32_slice_raw(pv.lx)
+    h.write_f32_slice_raw(pv.ly)
+    h.write_f32_slice_raw(pv.prev_lx)
+    h.write_f32_slice_raw(pv.prev_ly)
+    h.write_f32_slice_raw(pv.vx)
+    h.write_f32_slice_raw(pv.vy)
+    h.write_f32_slice_raw(pv.radius)
+    h.write_f32_slice_raw(pv.ttl)
+    h.write_i32_slice(pv.damage)
+    h.finish()
+}

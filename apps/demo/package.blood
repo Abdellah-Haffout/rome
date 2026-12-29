@@ -1,0 +1,12 @@
+Package {
+    name: "demo.app"
+    version: "0.1.0"
+    entry: "demo.app.main"
+    caps: [.Stdio, .Scheduler]
+    deps: [
+        Dep { name: "rome.core", caps: [] }
+        Dep { name: "rome.sim", caps: [] }
+        Dep { name: "rome.host", caps: [], allow_ffi: true }
+        Dep { name: "demo.game", caps: [] }
+    ]
+}

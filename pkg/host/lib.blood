@@ -10,10 +10,54 @@ pub const KEY_S: u32 = 1u32 << 2u32
 pub const KEY_D: u32 = 1u32 << 3u32
 pub const KEY_SPACE: u32 = 1u32 << 4u32
 pub const KEY_ESC: u32 = 1u32 << 5u32
+pub const KEY_Q: u32 = 1u32 << 6u32
+pub const KEY_E: u32 = 1u32 << 7u32
+pub const KEY_PLUS: u32 = 1u32 << 8u32
+pub const KEY_MINUS: u32 = 1u32 << 9u32
 
 pub const MOUSE_LEFT: u32 = 1u32 << 0u32
 pub const MOUSE_RIGHT: u32 = 1u32 << 1u32
 pub const MOUSE_MIDDLE: u32 = 1u32 << 2u32
+
+/// Hard per-frame instanced buffer cap matching `ROME_MAX_INSTANCES` in `rome_gfx.h`.
+pub const MAX_INSTANCES: u64 = 262144u64
+
+/// Exact 16-byte C ABI match for `RomeInstance2D` in `pkg/host/c/rome_gfx.h`.
+/// Coordinates `(x, y)` are camera-relative world meters (Floating Origin).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Instance2D {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub rgba: u32,
+}
+
+@inline
+pub fn pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
+/// 2D Floating-Origin camera (`f64` world center for sub-millimeter precision across 16+ km).
+@derive(Copy, Eq, Show)
+pub struct Camera2D {
+    pub x: f64,
+    pub y: f64,
+    pub half_height: f32,
+}
+
+/// Transparent read-only per-frame telemetry exposed by games & consumable by `tools/*`.
+@derive(Copy, Eq, Show)
+pub struct FrameStats {
+    pub frame_index: u64,
+    pub sim_ticks: u32,
+    pub visible_instances: u32,
+    pub sim_us: u32,
+    pub gather_us: u32,
+    pub present_us: u32,
+    pub frame_us: u32,
+    pub cull_used_linear: bool,
+}
 
 @derive(Copy, Eq, Show)
 pub enum Error {
@@ -61,6 +105,7 @@ pub fn ClearColor.rgba(r: f32, g: f32, b: f32, a: f32) -> ClearColor {
 }
 
 /// Raw OS window & input snapshot returned each frame (transparent surface for games & `tools/*`).
+/// `mouse_ndc_x/y` are HiDPI-safe normalized window coords in `[-1, +1]` (+X right, +Y up).
 @derive(Copy, Eq, Show)
 pub struct PollState {
     pub open: bool,
@@ -68,6 +113,9 @@ pub struct PollState {
     pub fb_height: u32,
     pub mouse_x: f64,
     pub mouse_y: f64,
+    pub mouse_ndc_x: f32,
+    pub mouse_ndc_y: f32,
+    pub scroll_y: f64,
     pub mouse_buttons: u32,
     pub key_bits: u32,
 }
@@ -104,10 +152,25 @@ pub extern service GfxSys {
         mut out_fb_h: u32,
         mut out_mouse_x: f64,
         mut out_mouse_y: f64,
+        mut out_mouse_ndc_x: f32,
+        mut out_mouse_ndc_y: f32,
+        mut out_scroll_y: f64,
         mut out_mouse_buttons: u32,
         mut out_key_bits: u32,
     ) -> i32 = "rome_gfx_poll_events"
     fn clear_present(handle: u64, r: f32, g: f32, b: f32, a: f32) -> i32 = "rome_gfx_clear_present"
+    fn render_instances(
+        handle: u64,
+        clear_r: f32,
+        clear_g: f32,
+        clear_b: f32,
+        clear_a: f32,
+        inv_half_w: f32,
+        inv_half_h: f32,
+        min_world_r: f32,
+        @ptr instances: [Instance2D],
+        instance_count: u64,
+    ) -> i32 = "rome_gfx_render_instances"
     fn device_info(
         handle: u64,
         mut out_vendor_id: u32,
@@ -128,6 +191,14 @@ pub service Gfx {
     fn close(handle: SurfaceHandle)
     fn poll(handle: SurfaceHandle) -> PollState
     fn clear_present(handle: SurfaceHandle, color: ClearColor) -> i32 fails { Error }
+    fn render_instances(
+        handle: SurfaceHandle,
+        clear: ClearColor,
+        inv_half_w: f32,
+        inv_half_h: f32,
+        min_world_r: f32,
+        instances: [Instance2D],
+    ) -> i32 fails { Error }
     fn gpu_info(handle: SurfaceHandle) -> GpuInfo
 }
 
@@ -162,6 +233,9 @@ pub layer NativeGfx: Gfx needs { GfxSys } {
         let fb_h: u32 = 0u32
         let mx: f64 = 0.0f64
         let my: f64 = 0.0f64
+        let ndc_x: f32 = 0.0f32
+        let ndc_y: f32 = 0.0f32
+        let sy: f64 = 0.0f64
         let mb: u32 = 0u32
         let kb: u32 = 0u32
         let alive = GfxSys.poll_events(
@@ -170,6 +244,9 @@ pub layer NativeGfx: Gfx needs { GfxSys } {
             mut fb_h,
             mut mx,
             mut my,
+            mut ndc_x,
+            mut ndc_y,
+            mut sy,
             mut mb,
             mut kb,
         )
@@ -179,6 +256,9 @@ pub layer NativeGfx: Gfx needs { GfxSys } {
             fb_height: fb_h,
             mouse_x: mx,
             mouse_y: my,
+            mouse_ndc_x: ndc_x,
+            mouse_ndc_y: ndc_y,
+            scroll_y: sy,
             mouse_buttons: mb,
             key_bits: kb,
         }
@@ -186,6 +266,32 @@ pub layer NativeGfx: Gfx needs { GfxSys } {
 
     fn clear_present(handle: SurfaceHandle, color: ClearColor) -> i32 fails { Error } {
         let rc = GfxSys.clear_present(handle.raw, color.r, color.g, color.b, color.a)
+        if rc < 0i32 {
+            fail Error.PresentFailed { code: rc }
+        }
+        rc
+    }
+
+    fn render_instances(
+        handle: SurfaceHandle,
+        clear: ClearColor,
+        inv_half_w: f32,
+        inv_half_h: f32,
+        min_world_r: f32,
+        instances: [Instance2D],
+    ) -> i32 fails { Error } {
+        let rc = GfxSys.render_instances(
+            handle.raw,
+            clear.r,
+            clear.g,
+            clear.b,
+            clear.a,
+            inv_half_w,
+            inv_half_h,
+            min_world_r,
+            instances,
+            instances.len(),
+        )
         if rc < 0i32 {
             fail Error.PresentFailed { code: rc }
         }
@@ -233,12 +339,26 @@ pub layer HeadlessGfx: Gfx {
             fb_height: 720u32,
             mouse_x: 640.0f64,
             mouse_y: 360.0f64,
+            mouse_ndc_x: 0.0f32,
+            mouse_ndc_y: 0.0f32,
+            scroll_y: 0.0f64,
             mouse_buttons: 0u32,
             key_bits: 0u32,
         }
     }
 
     fn clear_present(_handle: SurfaceHandle, _color: ClearColor) -> i32 fails { Error } {
+        0i32
+    }
+
+    fn render_instances(
+        _handle: SurfaceHandle,
+        _clear: ClearColor,
+        _inv_half_w: f32,
+        _inv_half_h: f32,
+        _min_world_r: f32,
+        _instances: [Instance2D],
+    ) -> i32 fails { Error } {
         0i32
     }
 
