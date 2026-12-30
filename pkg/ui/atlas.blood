@@ -1,0 +1,1003 @@
+namespace rome.ui
+
+// ============================================================================
+// Pure-Blood Font Atlas & Analytical Anti-Aliased Rasterizer (`pkg/ui`, `caps: []`)
+// Uses official Blood `text.font` (`[pure]`) for TrueType/OpenType parsing and
+// packs ASCII `32..126` + a solid white `4x4` rect texel into ONE `RGBA8_SRGB`
+// texture with halo-free `(255, 255, 255, alpha)` pixels. Also provides a
+// zero-asset `builtin_5x7` crisp pixel atlas fallback.
+// ============================================================================
+
+/// First printable ASCII codepoint baked into `FontAtlas` (`' '`).
+pub const FIRST_CHAR: u32 = 32u32
+/// Last printable ASCII codepoint baked into `FontAtlas` (`'~'`).
+pub const LAST_CHAR: u32 = 126u32
+/// Number of ASCII glyphs stored in `FontAtlas` (`95`).
+pub const GLYPH_COUNT: u64 = 95u64
+
+/// Padding between packed glyphs in texels (prevents bilinear bleed).
+priv const ATLAS_PAD: u32 = 2u32
+/// Solid white block size in top-left corner `(0, 0)` for HUD rectangles.
+priv const WHITE_BLOCK_SIZE: u32 = 4u32
+/// Maximum supported baked atlas side in texels.
+priv const MAX_ATLAS_DIM: u32 = 2048u32
+/// Minimum and maximum accepted TrueType pixel size.
+priv const MIN_PX_SIZE: f32 = 6.0f32
+priv const MAX_PX_SIZE: f32 = 192.0f32
+
+/// Errors returned by `pkg/ui` font baking and GPU HUD setup.
+@derive(Eq, Show)
+pub enum UiError {
+    InvalidFont { message: str },
+    InvalidSize,
+    AtlasOverflow,
+    Host { err: rome.host.Error },
+}
+
+/// Metrics and normalized atlas UVs for one baked glyph.
+@derive(Copy, Show)
+pub struct GlyphMetrics {
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+    /// Bitmap width in pixels at `1.0` scale.
+    pub width: f32,
+    /// Bitmap height in pixels at `1.0` scale.
+    pub height: f32,
+    /// Horizontal offset from pen X to bitmap left edge (pixels).
+    pub offset_x: f32,
+    /// Vertical offset from baseline Y to bitmap top edge (pixels, Y-down).
+    pub offset_y: f32,
+    /// Horizontal cursor advance in pixels at `1.0` scale.
+    pub advance: f32,
+    /// True when the glyph has a non-empty bitmap in the atlas.
+    pub visible: bool,
+}
+
+pub fn GlyphMetrics.empty(advance: f32) -> GlyphMetrics {
+    GlyphMetrics {
+        u0: 0.0f32,
+        v0: 0.0f32,
+        u1: 0.0f32,
+        v1: 0.0f32,
+        width: 0.0f32,
+        height: 0.0f32,
+        offset_x: 0.0f32,
+        offset_y: 0.0f32,
+        advance,
+        visible: false,
+    }
+}
+
+/// Measured bounding box of a single- or multi-line text string in pixels.
+@derive(Copy, Show)
+pub struct TextBounds {
+    pub width: f32,
+    pub height: f32,
+}
+
+/// CPU-side baked font atlas (`RGBA8_SRGB` pixels + glyph metrics + kerning).
+/// Separated from GPU upload so CPU unit tests can inspect exact alpha coverage.
+pub struct FontAtlasData {
+    pub width: u32,
+    pub height: u32,
+    pub px_size: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub line_height: f32,
+    /// Center U coordinate of the solid white texel block.
+    pub white_u: f32,
+    /// Center V coordinate of the solid white texel block.
+    pub white_v: f32,
+    /// Recommended sampler filter (`FILTER_LINEAR` for TTF, `FILTER_NEAREST` for 5x7).
+    pub preferred_filter: u32,
+    pub glyphs: Vec<GlyphMetrics>,
+    /// Flat `95 * 95` kerning table in pixels (`empty` when no kerning).
+    pub kern: Vec<f32>,
+    /// Tightly packed `width * height * 4` `RGBA8` pixels with `(255, 255, 255, alpha)`.
+    pub pixels: Vec<u8>,
+}
+
+/// GPU-backed font atlas (`1` bindless `RGBA8_SRGB` texture + CPU metrics/kerning).
+pub struct FontAtlas {
+    pub texture: rome.host.TextureHandle,
+    pub width: u32,
+    pub height: u32,
+    pub px_size: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub line_height: f32,
+    pub white_u: f32,
+    pub white_v: f32,
+    pub preferred_filter: u32,
+    pub glyphs: Vec<GlyphMetrics>,
+    pub kern: Vec<f32>,
+}
+
+// ----------------------------------------------------------------------------
+// Analytical Signed-Area Scanline Rasterizer over `text.font.OutlineSink`
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Edge {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+priv struct EdgeCollector {
+    scale: f32,
+    has_contour: bool,
+    start_x: f32,
+    start_y: f32,
+    cur_x: f32,
+    cur_y: f32,
+    edges: Vec<Edge>,
+}
+
+priv fn EdgeCollector.new(scale: f32) -> EdgeCollector {
+    EdgeCollector {
+        scale,
+        has_contour: false,
+        start_x: 0.0f32,
+        start_y: 0.0f32,
+        cur_x: 0.0f32,
+        cur_y: 0.0f32,
+        edges: Vec.with_capacity<Edge>(128u64),
+    }
+}
+
+priv fn EdgeCollector.reset(mut sink: EdgeCollector, scale: f32) {
+    sink.scale = scale
+    sink.has_contour = false
+    sink.start_x = 0.0f32
+    sink.start_y = 0.0f32
+    sink.cur_x = 0.0f32
+    sink.cur_y = 0.0f32
+    sink.edges.clear()
+}
+
+@inline
+priv fn EdgeCollector.push_seg(mut sink: EdgeCollector, x0: f32, y0: f32, x1: f32, y1: f32) {
+    if y0 != y1 {
+        sink.edges.push(Edge { x0, y0, x1, y1 })
+    }
+}
+
+impl text.font.OutlineSink for EdgeCollector {
+    fn move_to(mut sink: EdgeCollector, x: f32, y: f32) {
+        if sink.has_contour {
+            sink.push_seg(sink.cur_x, sink.cur_y, sink.start_x, sink.start_y)
+        }
+        let px = x * sink.scale
+        let py = -y * sink.scale
+        sink.start_x = px
+        sink.start_y = py
+        sink.cur_x = px
+        sink.cur_y = py
+        sink.has_contour = true
+    }
+
+    fn line_to(mut sink: EdgeCollector, x: f32, y: f32) {
+        let px = x * sink.scale
+        let py = -y * sink.scale
+        sink.push_seg(sink.cur_x, sink.cur_y, px, py)
+        sink.cur_x = px
+        sink.cur_y = py
+    }
+
+    fn quad_to(mut sink: EdgeCollector, cx: f32, cy: f32, x: f32, y: f32) {
+        let x0 = sink.cur_x
+        let y0 = sink.cur_y
+        let x1 = cx * sink.scale
+        let y1 = -cy * sink.scale
+        let x2 = x * sink.scale
+        let y2 = -y * sink.scale
+
+        // Flatness metric: max deviation from chord <= 0.125 px.
+        let ddx = x0 - 2.0f32 * x1 + x2
+        let ddy = y0 - 2.0f32 * y1 + y2
+        let dev = 0.25f32 * std.f32.sqrt(ddx * ddx + ddy * ddy)
+        let steps_f = std.f32.ceil(std.f32.sqrt(dev / 0.125f32))
+        let steps: u32 = if steps_f < 1.0f32 {
+            1u32
+        } else if steps_f > 32.0f32 {
+            32u32
+        } else {
+            steps_f.to_u32()
+        }
+        if steps == 0u32 {
+            steps = 1u32
+        }
+
+        let inv_n = 1.0f32 / steps.to_f32()
+        let px = x0
+        let py = y0
+        for i in 1u32..(steps + 1u32) {
+            let t = i.to_f32() * inv_n
+            let mt = 1.0f32 - t
+            let nx = mt * mt * x0 + 2.0f32 * mt * t * x1 + t * t * x2
+            let ny = mt * mt * y0 + 2.0f32 * mt * t * y1 + t * t * y2
+            sink.push_seg(px, py, nx, ny)
+            px = nx
+            py = ny
+        }
+        sink.cur_x = x2
+        sink.cur_y = y2
+    }
+
+    fn cubic_to(
+        mut sink: EdgeCollector,
+        c1x: f32,
+        c1y: f32,
+        c2x: f32,
+        c2y: f32,
+        x: f32,
+        y: f32,
+    ) {
+        let x0 = sink.cur_x
+        let y0 = sink.cur_y
+        let x1 = c1x * sink.scale
+        let y1 = -c1y * sink.scale
+        let x2 = c2x * sink.scale
+        let y2 = -c2y * sink.scale
+        let x3 = x * sink.scale
+        let y3 = -y * sink.scale
+
+        let d1x = x0 - 2.0f32 * x1 + x2
+        let d1y = y0 - 2.0f32 * y1 + y2
+        let d2x = x1 - 2.0f32 * x2 + x3
+        let d2y = y1 - 2.0f32 * y2 + y3
+        let d1 = std.f32.sqrt(d1x * d1x + d1y * d1y)
+        let d2 = std.f32.sqrt(d2x * d2x + d2y * d2y)
+        let dev = 0.25f32 * (if d1 > d2 { d1 } else { d2 })
+        let steps_f = std.f32.ceil(std.f32.sqrt(dev / 0.125f32))
+        let steps: u32 = if steps_f < 1.0f32 {
+            1u32
+        } else if steps_f > 32.0f32 {
+            32u32
+        } else {
+            steps_f.to_u32()
+        }
+        if steps == 0u32 {
+            steps = 1u32
+        }
+
+        let inv_n = 1.0f32 / steps.to_f32()
+        let px = x0
+        let py = y0
+        for i in 1u32..(steps + 1u32) {
+            let t = i.to_f32() * inv_n
+            let mt = 1.0f32 - t
+            let mt2 = mt * mt
+            let t2 = t * t
+            let nx = mt2 * mt * x0 + 3.0f32 * mt2 * t * x1 + 3.0f32 * mt * t2 * x2 + t2 * t * x3
+            let ny = mt2 * mt * y0 + 3.0f32 * mt2 * t * y1 + 3.0f32 * mt * t2 * y2 + t2 * t * y3
+            sink.push_seg(px, py, nx, ny)
+            px = nx
+            py = ny
+        }
+        sink.cur_x = x3
+        sink.cur_y = y3
+    }
+
+    fn close(mut sink: EdgeCollector) {
+        if sink.has_contour {
+            sink.push_seg(sink.cur_x, sink.cur_y, sink.start_x, sink.start_y)
+            sink.cur_x = sink.start_x
+            sink.cur_y = sink.start_y
+            sink.has_contour = false
+        }
+    }
+}
+
+priv struct RasterGlyph {
+    w: u32,
+    h: u32,
+    offset_x: f32,
+    offset_y: f32,
+    advance: f32,
+    alpha: Vec<u8>,
+}
+
+/// Rasterizes collected pixel-space edges into exact analytical coverage (`0..255`).
+priv fn rasterize_edges(edges: [Edge], advance: f32) -> RasterGlyph {
+    if edges.len() == 0u64 {
+        return RasterGlyph {
+            w: 0u32,
+            h: 0u32,
+            offset_x: 0.0f32,
+            offset_y: 0.0f32,
+            advance,
+            alpha: Vec.new<u8>(),
+        }
+    }
+
+    let min_x = edges[0u64].x0
+    let max_x = edges[0u64].x0
+    let min_y = edges[0u64].y0
+    let max_y = edges[0u64].y0
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        if e.x0 < min_x { min_x = e.x0 }
+        if e.x1 < min_x { min_x = e.x1 }
+        if e.x0 > max_x { max_x = e.x0 }
+        if e.x1 > max_x { max_x = e.x1 }
+        if e.y0 < min_y { min_y = e.y0 }
+        if e.y1 < min_y { min_y = e.y1 }
+        if e.y0 > max_y { max_y = e.y0 }
+        if e.y1 > max_y { max_y = e.y1 }
+    }
+
+    let ix0 = std.f32.floor(min_x).to_i32()
+    let iy0 = std.f32.floor(min_y).to_i32()
+    let ix1 = std.f32.ceil(max_x).to_i32()
+    let iy1 = std.f32.ceil(max_y).to_i32()
+    let gw_i = ix1 - ix0
+    let gh_i = iy1 - iy0
+    if gw_i <= 0i32 || gh_i <= 0i32 {
+        return RasterGlyph {
+            w: 0u32,
+            h: 0u32,
+            offset_x: 0.0f32,
+            offset_y: 0.0f32,
+            advance,
+            alpha: Vec.new<u8>(),
+        }
+    }
+
+    let gw: u32 = gw_i.to_u32()
+    let gh: u32 = gh_i.to_u32()
+    let gw_u64: u64 = gw.to_u64()
+    let gh_u64: u64 = gh.to_u64()
+    let stride_delta: u64 = gw_u64 + 1u64
+    let ox = ix0.to_f32()
+    let oy = iy0.to_f32()
+    let gh_f = gh.to_f32()
+
+    let area = Vec.filled<f32>(gw_u64 * gh_u64, 0.0f32)
+    let delta = Vec.filled<f32>(stride_delta * gh_u64, 0.0f32)
+
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        let x0 = e.x0 - ox
+        let y0 = e.y0 - oy
+        let x1 = e.x1 - ox
+        let y1 = e.y1 - oy
+        if y0 == y1 {
+            continue
+        }
+        let dir: f32 = if y1 > y0 { 1.0f32 } else { -1.0f32 }
+        if y1 < y0 {
+            let tx = x0
+            let ty = y0
+            x0 = x1
+            y0 = y1
+            x1 = tx
+            y1 = ty
+        }
+
+        if y1 <= 0.0f32 || y0 >= gh_f {
+            continue
+        }
+        let inv_dy = 1.0f32 / (y1 - y0)
+        let dx_dy = (x1 - x0) * inv_dy
+
+        let row_start = std.f32.floor(y0).to_i32()
+        if row_start < 0i32 {
+            row_start = 0i32
+        }
+        let row_end = std.f32.ceil(y1).to_i32()
+        if row_end > gh_i {
+            row_end = gh_i
+        }
+
+        let row = row_start
+        while row < row_end {
+            let ry0 = row.to_f32()
+            let ry1 = ry0 + 1.0f32
+            let sy0 = if y0 > ry0 { y0 } else { ry0 }
+            let sy1 = if y1 < ry1 { y1 } else { ry1 }
+            let dy = sy1 - sy0
+            if dy > 0.0f32 {
+                let sx0 = x0 + (sy0 - y0) * dx_dy
+                let sx1 = x0 + (sy1 - y0) * dx_dy
+                let xl = if sx0 < sx1 { sx0 } else { sx1 }
+                let xr = if sx0 < sx1 { sx1 } else { sx0 }
+                let row_u64 = row.to_u64()
+                let area_row = row_u64 * gw_u64
+                let delta_row = row_u64 * stride_delta
+
+                let span_x = xr - xl
+                if span_x <= 0.00001f32 {
+                    let col = std.f32.floor(0.5f32 * (xl + xr)).to_i32()
+                    let sdy = dir * dy
+                    if col < 0i32 {
+                        delta[delta_row] = delta[delta_row] + sdy
+                    } else if col < gw_i {
+                        let cu = col.to_u64()
+                        let x_mid = 0.5f32 * (xl + xr)
+                        let w_right = (col + 1i32).to_f32() - x_mid
+                        area[area_row + cu] = area[area_row + cu] + sdy * w_right
+                        delta[delta_row + cu + 1u64] = delta[delta_row + cu + 1u64] + sdy
+                    }
+                } else {
+                    let inv_span = 1.0f32 / span_x
+                    let col_start = std.f32.floor(xl).to_i32()
+                    let col_end = std.f32.ceil(xr).to_i32()
+                    if col_end <= col_start {
+                        col_end = col_start + 1i32
+                    }
+                    let col = col_start
+                    while col < col_end {
+                        let cf0 = col.to_f32()
+                        let cf1 = cf0 + 1.0f32
+                        let cx0 = if xl > cf0 { xl } else { cf0 }
+                        let cx1 = if xr < cf1 { xr } else { cf1 }
+                        if cx1 > cx0 {
+                            let sub_dy = dir * dy * ((cx1 - cx0) * inv_span)
+                            if col < 0i32 {
+                                delta[delta_row] = delta[delta_row] + sub_dy
+                            } else if col < gw_i {
+                                let cu = col.to_u64()
+                                let x_mid = 0.5f32 * (cx0 + cx1)
+                                let w_right = cf1 - x_mid
+                                area[area_row + cu] = area[area_row + cu] + sub_dy * w_right
+                                delta[delta_row + cu + 1u64] = delta[delta_row + cu + 1u64] + sub_dy
+                            }
+                        }
+                        col += 1i32
+                    }
+                }
+            }
+            row += 1i32
+        }
+    }
+
+    let alpha = Vec.filled<u8>(gw_u64 * gh_u64, 0u8)
+    for r in 0u64..gh_u64 {
+        let acc: f32 = 0.0f32
+        let area_row = r * gw_u64
+        let delta_row = r * stride_delta
+        for c in 0u64..gw_u64 {
+            acc = acc + delta[delta_row + c]
+            let cov = std.f32.abs(acc + area[area_row + c])
+            let clamped = if cov >= 1.0f32 { 1.0f32 } else if cov <= 0.0f32 { 0.0f32 } else { cov }
+            let byte_f = clamped * 255.0f32 + 0.5f32
+            alpha[area_row + c] = if byte_f >= 255.0f32 { 255u8 } else { byte_f.to_u8() }
+        }
+    }
+
+    RasterGlyph {
+        w: gw,
+        h: gh,
+        offset_x: ox,
+        offset_y: oy,
+        advance,
+        alpha,
+    }
+}
+
+/// Attempts to shelf-pack all `95` rasterized glyphs into a `dim x dim` atlas.
+priv fn try_pack_atlas(
+    dim: u32,
+    rasters: [RasterGlyph],
+    px_size: f32,
+    ascent: f32,
+    descent: f32,
+    line_height: f32,
+    preferred_filter: u32,
+    move kern: Vec<f32>,
+) -> Option<FontAtlasData> {
+    let dim_u64 = dim.to_u64()
+    let dim_f = dim.to_f32()
+    let pen_x: u32 = WHITE_BLOCK_SIZE + ATLAS_PAD
+    let pen_y: u32 = ATLAS_PAD
+    let row_h: u32 = WHITE_BLOCK_SIZE
+
+    let placements_x = Vec.filled<u32>(rasters.len(), 0u32)
+    let placements_y = Vec.filled<u32>(rasters.len(), 0u32)
+
+    for i in 0u64..rasters.len() {
+        let gw = rasters[i].w
+        let gh = rasters[i].h
+        if gw == 0u32 || gh == 0u32 {
+            continue
+        }
+        if gw + ATLAS_PAD * 2u32 > dim || gh + ATLAS_PAD * 2u32 > dim {
+            return .None
+        }
+        if pen_x + gw + ATLAS_PAD > dim {
+            pen_x = ATLAS_PAD
+            pen_y = pen_y + row_h + ATLAS_PAD
+            row_h = 0u32
+        }
+        if pen_y + gh + ATLAS_PAD > dim {
+            return .None
+        }
+        placements_x[i] = pen_x
+        placements_y[i] = pen_y
+        pen_x = pen_x + gw + ATLAS_PAD
+        if gh > row_h {
+            row_h = gh
+        }
+    }
+
+    // Initialize atlas to pure white RGB with zero alpha (prevents dark bilinear halos!).
+    let pixel_count = dim_u64 * dim_u64
+    let pixels = Vec.filled<u8>(pixel_count * 4u64, 255u8)
+    for p in 0u64..pixel_count {
+        pixels[p * 4u64 + 3u64] = 0u8
+    }
+
+    // Solid white `4x4` texel block at `(0, 0)..(3, 3)` for solid HUD rectangles.
+    for wy in 0u32..WHITE_BLOCK_SIZE {
+        for wx in 0u32..WHITE_BLOCK_SIZE {
+            let off = (wy.to_u64() * dim_u64 + wx.to_u64()) * 4u64
+            pixels[off + 3u64] = 255u8
+        }
+    }
+
+    let glyphs = Vec.with_capacity<GlyphMetrics>(rasters.len())
+    for i in 0u64..rasters.len() {
+        let g = rasters[i]
+        if g.w == 0u32 || g.h == 0u32 {
+            glyphs.push(GlyphMetrics.empty(g.advance))
+            continue
+        }
+        let dst_x = placements_x[i]
+        let dst_y = placements_y[i]
+        let gw_u64 = g.w.to_u64()
+        let gh_u64 = g.h.to_u64()
+        for ry in 0u64..gh_u64 {
+            let src_row = ry * gw_u64
+            let dst_row = (dst_y.to_u64() + ry) * dim_u64 + dst_x.to_u64()
+            for rx in 0u64..gw_u64 {
+                pixels[(dst_row + rx) * 4u64 + 3u64] = g.alpha[src_row + rx]
+            }
+        }
+        glyphs.push(GlyphMetrics {
+            u0: dst_x.to_f32() / dim_f,
+            v0: dst_y.to_f32() / dim_f,
+            u1: (dst_x + g.w).to_f32() / dim_f,
+            v1: (dst_y + g.h).to_f32() / dim_f,
+            width: g.w.to_f32(),
+            height: g.h.to_f32(),
+            offset_x: g.offset_x,
+            offset_y: g.offset_y,
+            advance: g.advance,
+            visible: true,
+        })
+    }
+
+    .Some(FontAtlasData {
+        width: dim,
+        height: dim,
+        px_size,
+        ascent,
+        descent,
+        line_height,
+        white_u: 2.0f32 / dim_f,
+        white_v: 2.0f32 / dim_f,
+        preferred_filter,
+        glyphs,
+        kern,
+        pixels,
+    })
+}
+
+/// Bakes a TrueType (`.ttf`) font in memory into an anti-aliased `RGBA8_SRGB` atlas (`ASCII 32..126`).
+pub fn FontAtlasData.from_ttf(ttf_bytes: [u8], px_size: f32) -> FontAtlasData fails { UiError } {
+    if !std.f32.is_finite(px_size) || px_size < MIN_PX_SIZE || px_size > MAX_PX_SIZE {
+        fail UiError.InvalidSize
+    }
+
+    let face = try {
+        text.font.Face.from_bytes(ttf_bytes, 0u32)?
+    } catch {
+        e => fail UiError.InvalidFont { message: e.message() },
+    }
+
+    let raw_metrics = face.metrics()
+    if raw_metrics.units_per_em == 0u16 {
+        fail UiError.InvalidFont { message: "units_per_em is zero" }
+    }
+    let scale = px_size / raw_metrics.units_per_em.to_f32()
+
+    let lm = try {
+        face.line_metrics(px_size)?
+    } catch {
+        e => fail UiError.InvalidFont { message: e.message() },
+    }
+
+    let glyph_ids = Vec.with_capacity<text.font.GlyphId>(GLYPH_COUNT)
+    let rasters = Vec.with_capacity<RasterGlyph>(GLYPH_COUNT)
+    let scratch = text.font.Scratch.new()
+    let collector = EdgeCollector.new(scale)
+
+    for cp in FIRST_CHAR..(LAST_CHAR + 1u32) {
+        let gid = match face.glyph_id(cp) {
+            .Some(id) => id,
+            .None => text.font.GlyphId.NOTDEF,
+        }
+        glyph_ids.push(gid)
+        let adv = face.advance_width(gid).to_f32() * scale
+        collector.reset(scale)
+        let _ = try {
+            face.outline_into(gid, mut scratch, mut collector)?
+            true
+        } catch {
+            e => fail UiError.InvalidFont { message: e.message() },
+        }
+        rasters.push(rasterize_edges(collector.edges.view_of(), adv))
+    }
+
+    // Bake O(1) pairwise ASCII kerning table (`95 * 95` f32 = 36 KiB).
+    let kern = Vec.filled<f32>(GLYPH_COUNT * GLYPH_COUNT, 0.0f32)
+    for l in 0u64..GLYPH_COUNT {
+        let gl = glyph_ids[l]
+        let row = l * GLYPH_COUNT
+        for r in 0u64..GLYPH_COUNT {
+            let ka = face.kern_advance(gl, glyph_ids[r])
+            if ka != 0i16 {
+                kern[row + r] = ka.to_f32() * scale
+            }
+        }
+    }
+
+    let dim: u32 = if px_size <= 24.0f32 {
+        256u32
+    } else if px_size <= 52.0f32 {
+        512u32
+    } else {
+        1024u32
+    }
+
+    while dim <= MAX_ATLAS_DIM {
+        let kern_try = kern.clone()
+        if try_pack_atlas(
+            dim,
+            rasters.view_of(),
+            px_size,
+            lm.ascent,
+            lm.descent,
+            lm.line_height,
+            rome.host.FILTER_LINEAR,
+            move kern_try,
+        ) is .Some(packed) {
+            return packed
+        }
+        dim = dim * 2u32
+    }
+    fail UiError.AtlasOverflow
+}
+
+// ----------------------------------------------------------------------------
+// Zero-Asset Built-In 5x7 Pixel Font (`ASCII 32..126`)
+// ----------------------------------------------------------------------------
+
+@inline
+priv fn pack5x7(r0: u8, r1: u8, r2: u8, r3: u8, r4: u8, r5: u8, r6: u8) -> u64 {
+    ((r0 & 31u8).to_u64() << 30u64)
+        | ((r1 & 31u8).to_u64() << 25u64)
+        | ((r2 & 31u8).to_u64() << 20u64)
+        | ((r3 & 31u8).to_u64() << 15u64)
+        | ((r4 & 31u8).to_u64() << 10u64)
+        | ((r5 & 31u8).to_u64() << 5u64)
+        | (r6 & 31u8).to_u64()
+}
+
+/// Returns the 35-bit `5x7` row-major bitmap for ASCII `32..126` (bit 4 = left col, row 0 = top).
+priv fn builtin_glyph_bits(cp: u32) -> u64 {
+    match cp {
+        32u32 => 0u64, // ' '
+        33u32 => pack5x7(0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x00u8, 0x04u8), // '!'
+        34u32 => pack5x7(0x0Au8, 0x0Au8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8), // '"'
+        35u32 => pack5x7(0x0Au8, 0x0Au8, 0x1Fu8, 0x0Au8, 0x1Fu8, 0x0Au8, 0x0Au8), // '#'
+        36u32 => pack5x7(0x04u8, 0x0Fu8, 0x14u8, 0x0Eu8, 0x05u8, 0x1Eu8, 0x04u8), // '$'
+        37u32 => pack5x7(0x18u8, 0x19u8, 0x02u8, 0x04u8, 0x08u8, 0x13u8, 0x03u8), // '%'
+        38u32 => pack5x7(0x0Cu8, 0x12u8, 0x14u8, 0x08u8, 0x15u8, 0x12u8, 0x0Du8), // '&'
+        39u32 => pack5x7(0x04u8, 0x04u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8), // '\''
+        40u32 => pack5x7(0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x08u8, 0x04u8, 0x02u8), // '('
+        41u32 => pack5x7(0x08u8, 0x04u8, 0x02u8, 0x02u8, 0x02u8, 0x04u8, 0x08u8), // ')'
+        42u32 => pack5x7(0x00u8, 0x04u8, 0x15u8, 0x0Eu8, 0x15u8, 0x04u8, 0x00u8), // '*'
+        43u32 => pack5x7(0x00u8, 0x04u8, 0x04u8, 0x1Fu8, 0x04u8, 0x04u8, 0x00u8), // '+'
+        44u32 => pack5x7(0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x04u8, 0x08u8), // ','
+        45u32 => pack5x7(0x00u8, 0x00u8, 0x00u8, 0x1Fu8, 0x00u8, 0x00u8, 0x00u8), // '-'
+        46u32 => pack5x7(0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x06u8), // '.'
+        47u32 => pack5x7(0x01u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x10u8), // '/'
+        48u32 => pack5x7(0x0Eu8, 0x11u8, 0x13u8, 0x15u8, 0x19u8, 0x11u8, 0x0Eu8), // '0'
+        49u32 => pack5x7(0x04u8, 0x0Cu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8), // '1'
+        50u32 => pack5x7(0x0Eu8, 0x11u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x1Fu8), // '2'
+        51u32 => pack5x7(0x1Fu8, 0x02u8, 0x04u8, 0x02u8, 0x01u8, 0x11u8, 0x0Eu8), // '3'
+        52u32 => pack5x7(0x02u8, 0x06u8, 0x0Au8, 0x12u8, 0x1Fu8, 0x02u8, 0x02u8), // '4'
+        53u32 => pack5x7(0x1Fu8, 0x10u8, 0x1Eu8, 0x01u8, 0x01u8, 0x11u8, 0x0Eu8), // '5'
+        54u32 => pack5x7(0x06u8, 0x08u8, 0x10u8, 0x1Eu8, 0x11u8, 0x11u8, 0x0Eu8), // '6'
+        55u32 => pack5x7(0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x08u8), // '7'
+        56u32 => pack5x7(0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8), // '8'
+        57u32 => pack5x7(0x0Eu8, 0x11u8, 0x11u8, 0x0Fu8, 0x01u8, 0x02u8, 0x0Cu8), // '9'
+        58u32 => pack5x7(0x00u8, 0x06u8, 0x06u8, 0x00u8, 0x06u8, 0x06u8, 0x00u8), // ':'
+        59u32 => pack5x7(0x00u8, 0x06u8, 0x06u8, 0x00u8, 0x06u8, 0x04u8, 0x08u8), // ';'
+        60u32 => pack5x7(0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x08u8, 0x04u8, 0x02u8), // '<'
+        61u32 => pack5x7(0x00u8, 0x00u8, 0x1Fu8, 0x00u8, 0x1Fu8, 0x00u8, 0x00u8), // '='
+        62u32 => pack5x7(0x08u8, 0x04u8, 0x02u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8), // '>'
+        63u32 => pack5x7(0x0Eu8, 0x11u8, 0x01u8, 0x02u8, 0x04u8, 0x00u8, 0x04u8), // '?'
+        64u32 => pack5x7(0x0Eu8, 0x11u8, 0x17u8, 0x15u8, 0x17u8, 0x10u8, 0x0Eu8), // '@'
+        65u32 => pack5x7(0x0Eu8, 0x11u8, 0x11u8, 0x1Fu8, 0x11u8, 0x11u8, 0x11u8), // 'A'
+        66u32 => pack5x7(0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8), // 'B'
+        67u32 => pack5x7(0x0Eu8, 0x11u8, 0x10u8, 0x10u8, 0x10u8, 0x11u8, 0x0Eu8), // 'C'
+        68u32 => pack5x7(0x1Cu8, 0x12u8, 0x11u8, 0x11u8, 0x11u8, 0x12u8, 0x1Cu8), // 'D'
+        69u32 => pack5x7(0x1Fu8, 0x10u8, 0x10u8, 0x1Eu8, 0x10u8, 0x10u8, 0x1Fu8), // 'E'
+        70u32 => pack5x7(0x1Fu8, 0x10u8, 0x10u8, 0x1Eu8, 0x10u8, 0x10u8, 0x10u8), // 'F'
+        71u32 => pack5x7(0x0Eu8, 0x11u8, 0x10u8, 0x17u8, 0x11u8, 0x11u8, 0x0Fu8), // 'G'
+        72u32 => pack5x7(0x11u8, 0x11u8, 0x11u8, 0x1Fu8, 0x11u8, 0x11u8, 0x11u8), // 'H'
+        73u32 => pack5x7(0x0Eu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8), // 'I'
+        74u32 => pack5x7(0x07u8, 0x02u8, 0x02u8, 0x02u8, 0x12u8, 0x12u8, 0x0Cu8), // 'J'
+        75u32 => pack5x7(0x11u8, 0x12u8, 0x14u8, 0x18u8, 0x14u8, 0x12u8, 0x11u8), // 'K'
+        76u32 => pack5x7(0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x1Fu8), // 'L'
+        77u32 => pack5x7(0x11u8, 0x1Bu8, 0x15u8, 0x15u8, 0x11u8, 0x11u8, 0x11u8), // 'M'
+        78u32 => pack5x7(0x11u8, 0x19u8, 0x15u8, 0x13u8, 0x11u8, 0x11u8, 0x11u8), // 'N'
+        79u32 => pack5x7(0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8), // 'O'
+        80u32 => pack5x7(0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x10u8, 0x10u8, 0x10u8), // 'P'
+        81u32 => pack5x7(0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x15u8, 0x12u8, 0x0Du8), // 'Q'
+        82u32 => pack5x7(0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x14u8, 0x12u8, 0x11u8), // 'R'
+        83u32 => pack5x7(0x0Fu8, 0x10u8, 0x10u8, 0x0Eu8, 0x01u8, 0x01u8, 0x1Eu8), // 'S'
+        84u32 => pack5x7(0x1Fu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8), // 'T'
+        85u32 => pack5x7(0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8), // 'U'
+        86u32 => pack5x7(0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Au8, 0x04u8), // 'V'
+        87u32 => pack5x7(0x11u8, 0x11u8, 0x11u8, 0x15u8, 0x15u8, 0x1Bu8, 0x11u8), // 'W'
+        88u32 => pack5x7(0x11u8, 0x11u8, 0x0Au8, 0x04u8, 0x0Au8, 0x11u8, 0x11u8), // 'X'
+        89u32 => pack5x7(0x11u8, 0x11u8, 0x0Au8, 0x04u8, 0x04u8, 0x04u8, 0x04u8), // 'Y'
+        90u32 => pack5x7(0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x1Fu8), // 'Z'
+        91u32 => pack5x7(0x0Eu8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x0Eu8), // '['
+        92u32 => pack5x7(0x10u8, 0x10u8, 0x08u8, 0x04u8, 0x02u8, 0x01u8, 0x01u8), // '\\'
+        93u32 => pack5x7(0x0Eu8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x0Eu8), // ']'
+        94u32 => pack5x7(0x04u8, 0x0Au8, 0x11u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8), // '^'
+        95u32 => pack5x7(0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x1Fu8), // '_'
+        96u32 => pack5x7(0x08u8, 0x04u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8), // '`'
+        97u32 => pack5x7(0x00u8, 0x00u8, 0x0Eu8, 0x01u8, 0x0Fu8, 0x11u8, 0x0Fu8), // 'a'
+        98u32 => pack5x7(0x10u8, 0x10u8, 0x1Eu8, 0x11u8, 0x11u8, 0x11u8, 0x1Eu8), // 'b'
+        99u32 => pack5x7(0x00u8, 0x00u8, 0x0Eu8, 0x10u8, 0x10u8, 0x11u8, 0x0Eu8), // 'c'
+        100u32 => pack5x7(0x01u8, 0x01u8, 0x0Fu8, 0x11u8, 0x11u8, 0x11u8, 0x0Fu8), // 'd'
+        101u32 => pack5x7(0x00u8, 0x00u8, 0x0Eu8, 0x11u8, 0x1Fu8, 0x10u8, 0x0Eu8), // 'e'
+        102u32 => pack5x7(0x06u8, 0x08u8, 0x1Cu8, 0x08u8, 0x08u8, 0x08u8, 0x08u8), // 'f'
+        103u32 => pack5x7(0x00u8, 0x0Fu8, 0x11u8, 0x11u8, 0x0Fu8, 0x01u8, 0x0Eu8), // 'g'
+        104u32 => pack5x7(0x10u8, 0x10u8, 0x1Eu8, 0x11u8, 0x11u8, 0x11u8, 0x11u8), // 'h'
+        105u32 => pack5x7(0x04u8, 0x00u8, 0x0Cu8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8), // 'i'
+        106u32 => pack5x7(0x02u8, 0x00u8, 0x06u8, 0x02u8, 0x02u8, 0x12u8, 0x0Cu8), // 'j'
+        107u32 => pack5x7(0x10u8, 0x10u8, 0x12u8, 0x14u8, 0x18u8, 0x14u8, 0x12u8), // 'k'
+        108u32 => pack5x7(0x0Cu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8), // 'l'
+        109u32 => pack5x7(0x00u8, 0x00u8, 0x1Au8, 0x15u8, 0x15u8, 0x11u8, 0x11u8), // 'm'
+        110u32 => pack5x7(0x00u8, 0x00u8, 0x1Eu8, 0x11u8, 0x11u8, 0x11u8, 0x11u8), // 'n'
+        111u32 => pack5x7(0x00u8, 0x00u8, 0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8), // 'o'
+        112u32 => pack5x7(0x00u8, 0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x10u8, 0x10u8), // 'p'
+        113u32 => pack5x7(0x00u8, 0x0Fu8, 0x11u8, 0x11u8, 0x0Fu8, 0x01u8, 0x01u8), // 'q'
+        114u32 => pack5x7(0x00u8, 0x00u8, 0x16u8, 0x19u8, 0x10u8, 0x10u8, 0x10u8), // 'r'
+        115u32 => pack5x7(0x00u8, 0x00u8, 0x0Fu8, 0x10u8, 0x0Eu8, 0x01u8, 0x1Eu8), // 's'
+        116u32 => pack5x7(0x08u8, 0x08u8, 0x1Cu8, 0x08u8, 0x08u8, 0x09u8, 0x06u8), // 't'
+        117u32 => pack5x7(0x00u8, 0x00u8, 0x11u8, 0x11u8, 0x11u8, 0x13u8, 0x0Du8), // 'u'
+        118u32 => pack5x7(0x00u8, 0x00u8, 0x11u8, 0x11u8, 0x11u8, 0x0Au8, 0x04u8), // 'v'
+        119u32 => pack5x7(0x00u8, 0x00u8, 0x11u8, 0x11u8, 0x15u8, 0x15u8, 0x0Au8), // 'w'
+        120u32 => pack5x7(0x00u8, 0x00u8, 0x11u8, 0x0Au8, 0x04u8, 0x0Au8, 0x11u8), // 'x'
+        121u32 => pack5x7(0x00u8, 0x11u8, 0x11u8, 0x11u8, 0x0Fu8, 0x01u8, 0x0Eu8), // 'y'
+        122u32 => pack5x7(0x00u8, 0x00u8, 0x1Fu8, 0x02u8, 0x04u8, 0x08u8, 0x1Fu8), // 'z'
+        123u32 => pack5x7(0x02u8, 0x04u8, 0x04u8, 0x08u8, 0x04u8, 0x04u8, 0x02u8), // '{'
+        124u32 => pack5x7(0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8), // '|'
+        125u32 => pack5x7(0x08u8, 0x04u8, 0x04u8, 0x02u8, 0x04u8, 0x04u8, 0x08u8), // '}'
+        126u32 => pack5x7(0x00u8, 0x00u8, 0x08u8, 0x15u8, 0x02u8, 0x00u8, 0x00u8), // '~'
+        _ => 0u64,
+    }
+}
+
+/// Builds a crisp `5x7` built-in pixel font atlas (`128x128`, zero external font files).
+pub fn FontAtlasData.builtin_5x7() -> FontAtlasData {
+    let rasters = Vec.with_capacity<RasterGlyph>(GLYPH_COUNT)
+    for cp in FIRST_CHAR..(LAST_CHAR + 1u32) {
+        let bits = builtin_glyph_bits(cp)
+        if bits == 0u64 {
+            rasters.push(RasterGlyph {
+                w: 0u32,
+                h: 0u32,
+                offset_x: 0.0f32,
+                offset_y: 0.0f32,
+                advance: 6.0f32,
+                alpha: Vec.new<u8>(),
+            })
+            continue
+        }
+        let alpha = Vec.filled<u8>(35u64, 0u8)
+        for r in 0u64..7u64 {
+            let row_bits = (bits >> ((6u64 - r) * 5u64)) & 31u64
+            for c in 0u64..5u64 {
+                if ((row_bits >> (4u64 - c)) & 1u64) != 0u64 {
+                    alpha[r * 5u64 + c] = 255u8
+                }
+            }
+        }
+        rasters.push(RasterGlyph {
+            w: 5u32,
+            h: 7u32,
+            offset_x: 0.0f32,
+            offset_y: -7.0f32,
+            advance: 6.0f32,
+            alpha,
+        })
+    }
+
+    let empty_kern = Vec.new<f32>()
+    match try_pack_atlas(
+        128u32,
+        rasters.view_of(),
+        8.0f32,
+        7.0f32,
+        -1.0f32,
+        9.0f32,
+        rome.host.FILTER_NEAREST,
+        move empty_kern,
+    ) {
+        .Some(data) => data,
+        .None => FontAtlasData {
+            width: 128u32,
+            height: 128u32,
+            px_size: 8.0f32,
+            ascent: 7.0f32,
+            descent: -1.0f32,
+            line_height: 9.0f32,
+            white_u: 2.0f32 / 128.0f32,
+            white_v: 2.0f32 / 128.0f32,
+            preferred_filter: rome.host.FILTER_NEAREST,
+            glyphs: Vec.new<GlyphMetrics>(),
+            kern: Vec.new<f32>(),
+            pixels: Vec.new<u8>(),
+        },
+    }
+}
+
+// ----------------------------------------------------------------------------
+// GPU FontAtlas Upload, Metrics Lookup, Kerning, and Text Measurement
+// ----------------------------------------------------------------------------
+
+/// Uploads a CPU-baked `FontAtlasData` as a single bindless `RGBA8_SRGB` GPU texture.
+pub fn FontAtlas.from_data(
+    surf: rome.host.SurfaceHandle,
+    move data: FontAtlasData,
+) -> FontAtlas needs { rome.host.Gfx } fails { rome.host.Error } {
+    let tex = rome.host.Gfx.create_texture(
+        surf,
+        data.width,
+        data.height,
+        rome.host.TEX_FMT_RGBA8_SRGB,
+        rome.host.TEX_SAMPLED,
+        data.pixels.view_of(),
+    )?
+    FontAtlas {
+        texture: tex,
+        width: data.width,
+        height: data.height,
+        px_size: data.px_size,
+        ascent: data.ascent,
+        descent: data.descent,
+        line_height: data.line_height,
+        white_u: data.white_u,
+        white_v: data.white_v,
+        preferred_filter: data.preferred_filter,
+        glyphs: data.glyphs,
+        kern: data.kern,
+    }
+}
+
+/// Parses and rasterizes a `.ttf` font in memory and uploads its atlas texture to the GPU.
+pub fn FontAtlas.from_ttf(
+    surf: rome.host.SurfaceHandle,
+    ttf_bytes: [u8],
+    px_size: f32,
+) -> FontAtlas needs { rome.host.Gfx } fails { UiError } {
+    let data = FontAtlasData.from_ttf(ttf_bytes, px_size)?
+    try {
+        FontAtlas.from_data(surf, move data)?
+    } catch {
+        e => fail UiError.Host { err: e },
+    }
+}
+
+/// Builds and uploads the zero-asset `5x7` pixel font atlas.
+pub fn FontAtlas.builtin_5x7(
+    surf: rome.host.SurfaceHandle,
+) -> FontAtlas needs { rome.host.Gfx } fails { UiError } {
+    let data = FontAtlasData.builtin_5x7()
+    try {
+        FontAtlas.from_data(surf, move data)?
+    } catch {
+        e => fail UiError.Host { err: e },
+    }
+}
+
+/// Schedules deferred destruction of the GPU atlas texture.
+pub fn FontAtlas.destroy(mut atlas: FontAtlas, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
+    rome.host.Gfx.destroy_texture(surf, atlas.texture)
+    atlas.texture = rome.host.TextureHandle { id: 0u32 }
+}
+
+/// Maps an ASCII byte to its glyph table index (`'?'` fallback for out-of-range printable bytes).
+@inline
+pub fn ascii_glyph_index(b: u8) -> u64 {
+    let v = b.to_u32()
+    if v >= FIRST_CHAR && v <= LAST_CHAR {
+        (v - FIRST_CHAR).to_u64()
+    } else {
+        // Fallback to '?' (`63 - 32 = 31`).
+        31u64
+    }
+}
+
+/// Looks up baked glyph metrics for an ASCII byte (`0 allocs`).
+@inline
+pub fn FontAtlas.glyph(atlas: FontAtlas, b: u8) -> GlyphMetrics {
+    let idx = ascii_glyph_index(b)
+    if idx < atlas.glyphs.len() {
+        atlas.glyphs[idx]
+    } else {
+        GlyphMetrics.empty(0.0f32)
+    }
+}
+
+/// Looks up O(1) pairwise horizontal kerning in pixels at `1.0` scale (`0 allocs`).
+@inline
+pub fn FontAtlas.kern_px(atlas: FontAtlas, left_idx: u64, right_idx: u64) -> f32 {
+    if atlas.kern.len() == GLYPH_COUNT * GLYPH_COUNT && left_idx < GLYPH_COUNT && right_idx < GLYPH_COUNT {
+        atlas.kern[left_idx * GLYPH_COUNT + right_idx]
+    } else {
+        0.0f32
+    }
+}
+
+/// Measures single- or multi-line ASCII text in pixels (`0 allocs`).
+pub fn FontAtlas.measure_text(atlas: FontAtlas, scale: f32, text: [u8]) -> TextBounds {
+    if text.len() == 0u64 || scale <= 0.0f32 {
+        return TextBounds { width: 0.0f32, height: 0.0f32 }
+    }
+    let space_adv = atlas.glyph(32u8).advance * scale
+    let cur_w: f32 = 0.0f32
+    let max_w: f32 = 0.0f32
+    let lines: u32 = 1u32
+    let has_prev = false
+    let prev_idx: u64 = 0u64
+
+    for i in 0u64..text.len() {
+        let b = text[i]
+        if b == 10u8 {
+            if cur_w > max_w {
+                max_w = cur_w
+            }
+            cur_w = 0.0f32
+            lines += 1u32
+            has_prev = false
+            continue
+        }
+        if b == 13u8 {
+            continue
+        }
+        if b == 9u8 {
+            cur_w = cur_w + space_adv * 4.0f32
+            has_prev = false
+            continue
+        }
+        let idx = ascii_glyph_index(b)
+        if has_prev {
+            cur_w = cur_w + atlas.kern_px(prev_idx, idx) * scale
+        }
+        let g = if idx < atlas.glyphs.len() { atlas.glyphs[idx] } else { GlyphMetrics.empty(0.0f32) }
+        cur_w = cur_w + g.advance * scale
+        prev_idx = idx
+        has_prev = true
+    }
+    if cur_w > max_w {
+        max_w = cur_w
+    }
+    TextBounds {
+        width: max_w,
+        height: lines.to_f32() * atlas.line_height * scale,
+    }
+}

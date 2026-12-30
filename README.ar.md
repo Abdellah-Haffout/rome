@@ -25,6 +25,13 @@ flowchart TB
         Stress3D["stress3d/{core,ship} (4.2M 3D @ 29 FPS)"]
     end
 
+    subgraph Examples["examples/* — أمثلة المستهلكين (ملف واحد، صفر tools/*)"]
+        ExPbr["pbr_showcase (PBR + Parent→Child)"]
+        ExPhys["physics_audio_3d (Box3D + صوت + PBR)"]
+        Ex2D["sandbox_2d (ECS + SIMD + سبرايتات)"]
+        ExSiege["siege_3d (لعبة 3D مكتملة: PBR + Box3D + صوت + UI)"]
+    end
+
     subgraph Tools["tools/* — إضافات تطوير اختيارية (تُنزع 100% عند الشحن)"]
         Agent["tools/agent (rome.agent, caps: [] — image.png_encode + image.diff)"]
         Mcp["tools/mcp (rome.mcp, caps: [.Stdio] — mcp + mcp.stdio الرسمية)"]
@@ -35,8 +42,9 @@ flowchart TB
         Sim["pkg/sim (rome.sim, caps: []) — فصل تام بين 2d/ و 3d/"]
         Host["pkg/host (rome.host — الوحيدة بـ ffi: Vulkan 1.3 + GLFW + dlopen صوت)"]
         R2D["pkg/render2d (rome.render2d, caps: [] — دوائر + سبرايتات)"]
-        R3D["pkg/render3d (rome.render3d, caps: [] — Reverse-Z + ظلال)"]
-        Assets["pkg/assets (rome.assets, caps: [] — glTF .glb + image)"]
+        UI["pkg/ui (rome.ui, caps: [] — أطلس text.font + HudRenderer)"]
+        R3D["pkg/render3d (rome.render3d, caps: [] — Forward PBR + ACES + ظلال)"]
+        Assets["pkg/assets (rome.assets, caps: [] — glTF .glb + PBR + Hierarchy)"]
         Audio["pkg/audio (rome.audio, caps: [] — مازج مكاني فوق audio.sfx)"]
         Phys["third_party/blood-physics (core + physics3, Box3D MIT)"]
     end
@@ -63,7 +71,21 @@ flowchart TB
     Stress --> R2D
     Stress3D --> Core
     Stress3D --> R3D
+    ExPbr --> R3D
+    ExPbr --> Assets
+    ExPhys --> R3D
+    ExPhys --> Audio
+    ExPhys --> Phys
+    Ex2D --> Core
+    Ex2D --> R2D
+    ExSiege --> R3D
+    ExSiege --> Audio
+    ExSiege --> Phys
+    ExSiege --> UI
+    ExSiege --> Sim
     Agent --> Core
+    UI --> R2D
+    UI --> Host
     R2D --> Host
     R3D --> Host
     Audio --> Host
@@ -72,23 +94,29 @@ flowchart TB
 
 ```text
 rome/
-├── workspace.blood              # members: ["pkg/*", "tools/*", "apps/**", "third_party/blood-physics/*"]
+├── workspace.blood              # members: ["pkg/*", "tools/*", "apps/**", "examples/*", "third_party/blood-physics/*"]
 ├── ROADMAP.md                   # الخارطة التفصيلية والثوابت وسجل المراحل
 ├── README.md                    # النسخة الإنجليزية الرسمية
 ├── README.ar.md                 # النسخة العربية
 ├── pkg/
 │   ├── core/                    # rome.core (caps: []) — storage/ · determinism/ · execution/ · tests/
 │   ├── sim/                     # rome.sim  (caps: []) — shared/ · 2d/ · 3d/ (شامل Frustum3D) · tests/
-│   ├── host/                    # rome.host (الوحيدة بـ ffi) — platform/ · rhi/ · audio/ · c/ · tests/
+│   ├── host/                    # rome.host (الوحيدة بـ ffi) — platform/ · rhi/ (شامل BUF_STATIC) · audio/ · c/ · tests/
 │   ├── render2d/                # rome.render2d (caps: []) — CircleRenderer2D · SpriteRenderer2D
-│   ├── render3d/                # rome.render3d (caps: []) — Camera3D · MegaBuffer3D · MeshRenderer3D (3×3 PCF)
-│   ├── assets/                  # rome.assets (caps: []) — محمّل glTF 2.0 (.glb) خالص (`image.decode`)
+│   ├── ui/                      # rome.ui (caps: []) — أطلس text.font مضاد للتعرّج + builtin_5x7 + HudRenderer
+│   ├── render3d/                # rome.render3d (caps: []) — Camera3D · MegaBuffer3D · MeshRenderer3D (PBR + ACES + 3×3 PCF)
+│   ├── assets/                  # rome.assets (caps: []) — محمّل glTF 2.0 (.glb) (PBR، Parent→Child، smooth normals)
 │   └── audio/                   # rome.audio (caps: []) — مازج ستيريو مكاني 16 صوتاً (`audio.sfx`)
 ├── third_party/
 │   └── blood-physics/           # R3DIANCE/blood-physics v0.4.1 (Box3D, MIT) — core/ + physics3/
 ├── tools/
 │   ├── agent/                   # rome.agent (caps: []) — semantic/ · interactive/ · tests/ (تستخدم `image` الرسمية)
 │   └── mcp/                     # rome.mcp (caps: [.Stdio]) — خادم `mcp` + `mcp.stdio` الرسمي
+├── examples/                    # أمثلة المستهلكين بملف واحد وصفر tools/*
+│   ├── pbr_showcase/            # معرض Forward PBR + علاقات Parent→Child + اختبار GPU للـ normal map
+│   ├── physics_audio_3d/        # برج Box3D + قاذف + صوت مكاني + PBR + Frustum3D
+│   ├── sandbox_2d/              # Entities + ChunkedTable + SIMD + دوائر وسبرايتات في ممر واحد
+│   └── siege_3d/                # لعبة 3D مكتملة من 3 مراحل (PBR + مدفع Parent→Child + Box3D + صوت + HUD)
 └── apps/
     ├── demo/                    # {core/, ship/, dev/} — عالم مفتوح 16 km × 16 km (164,000 كيان)
     ├── mini/                    # {core/, ship/, dev/} — لعبة مصغّرة ببث قطاعات (`image.decode`)
@@ -97,7 +125,7 @@ rome/
     └── stress3d/                # {core/, ship/} — اختبار ضغط 3D (`AVX2` + `32 B BDA` + `16T gather`)
 ```
 
-> **ملاحظة:** الأسهم في المخطط تعني «يعتمد على». لا توجد أي دورة تبعية (`blood map --deps`: `0 cycles`)، ولا أي اعتماد من `pkg/*` أو `apps/*/ship` على `tools/*`، ولا خلط بين مسارات `2d/` و`3d/` داخل `pkg/sim`.
+> **ملاحظة:** الأسهم في المخطط تعني «يعتمد على». لا توجد أي دورة تبعية (`blood map --deps`: `0 cycles`)، ولا أي اعتماد من `pkg/*` أو `examples/*` أو `apps/*/ship` على `tools/*`، ولا خلط بين مسارات `2d/` و`3d/` داخل `pkg/sim`.
 
 ---
 
@@ -161,7 +189,7 @@ rome/
 ### 1. التحقق الكامل والاختبارات
 ```sh
 blood check --all-errors
-blood lint pkg tools apps
+blood lint pkg tools apps examples
 blood map --deps
 blood test --show-output
 blood test --release --show-output
@@ -196,19 +224,24 @@ blood build --release -o release/rome_scene3d_dev apps/scene3d/dev
   - `./release/rome_mini_game` — `WASD` حركة عبر القطاعات، ماوس + `LMB`/`Space` إطلاق، عجلة/`Q`/`E` تقريب، `ESC` خروج.
   - `./release/rome_scene3d` — `WASD`/`QE` حركة الكاميرا الحرة، ماوس (`Tab` قفل المؤشر)، `Space` ركل الصناديق (مع صوت `audio.sfx` مكاني)، `R` إعادة الإسقاط، `ESC` خروج.
   - `./release/rome_stress3d` — `Space` لمضاعفة الأجسام (`4k → ... → 4M+`)، `ESC` خروج.
+- **أمثلة المستهلكين (صفر `tools/*`، تشغيل مباشر):**
+  - `blood run --release examples/siege_3d` — لعبة مدفع حصار 3D مكتملة من 3 مراحل (`PBR` + مدفع `Parent → Child` + `Box3D` + صوت مكاني `pkg/audio` + واجهة `pkg/ui` HUD، `PresentMode.Fifo`).
+  - `blood run --release examples/pbr_showcase` — معرض مواد Forward PBR وعلاقات `Parent → Child`.
+  - `blood run --release examples/physics_audio_3d` — برج `Box3D` تفاعلي + قاذف + صوت `pkg/audio` مكاني (`PresentMode.Fifo`).
+  - `blood run --release examples/sandbox_2d` — `Entities` + `ChunkedTable` + `parallel` `f32x8.fma` + دوائر وسبرايتات في ممر واحد.
 - **تطوير ذاتي للوكيل بدون شاشة (`MCP` عبر `stdio`):**
   يتحدث `release/rome_mini_dev` (`9` أدوات) و`release/rome_demo_dev` (`10` أدوات) و`release/rome_scene3d_dev` (`4` أدوات) بروتوكول **`MCP`** القياسي عبر `stdio` ويعيد صوراً مضغوطة (`image/png` عبر `image.png_encode`) مع `structured` `PixelStats` JSON بلا `DISPLAY`/`WAYLAND_DISPLAY`.
 ```sh
 printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"probe","version":"0.1"}}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"capture_frame","arguments":{}}}\n' \
   | env -u DISPLAY -u WAYLAND_DISPLAY ./release/rome_mini_dev
 ```
-*(اختبار `mcp.process.connect` داخل `tools/mcp` يختبر `release/rome_*_dev` عند وجودها ويتخطّى بأمان بعد استنساخ جديد. حزم `pkg/core` و`pkg/sim` و`pkg/host` بلا أي تبعيات حزم Blood خارجية؛ بينما تخصّ `package.lock` الحزم الرسمية لكل من `pkg/render3d` (`math`) و`pkg/assets` (`image`) و`pkg/audio` (`math`/`audio`/`audio.sfx`) و`apps/mini/ship` (`image`) و`tools/*` (`mcp*`/`jsonrpc`/`image`).)*
+*(اختبار `mcp.process.connect` داخل `tools/mcp` يختبر `release/rome_*_dev` عند وجودها ويتخطّى بأمان بعد استنساخ جديد. حزم `pkg/core` و`pkg/sim` و`pkg/host` بلا أي تبعيات حزم Blood خارجية؛ بينما تخصّ `package.lock` الحزم الرسمية لكل من `pkg/render3d` (`math`) و`pkg/assets` (`image`) و`pkg/audio` (`math`/`audio`/`audio.sfx`) و`pkg/ui` (`text.font`) و`apps/mini/ship` (`image`) و`examples/*` (`math`/`image`) و`tools/*` (`mcp*`/`jsonrpc`/`image`).)*
 
 ---
 
 ## الحالة الحالية وما لم يُبنَ بعد
 
-- **مكتمل (`v0.1` ← `E.2`، اجتياز `161/161` اختباراً في `--release`، `0` ملاحظات `lint` على `pkg tools apps`):**
+- **مكتمل (`v0.1` ← `E.4`، اجتياز `170/170` اختباراً في `debug` مع Vulkan Sync Validation وفي `--release`، و`0` ملاحظات `lint` على `pkg tools apps examples`):**
   - `v0.1`: `pkg/core`, `pkg/sim` (`2d/`/`3d/`), `pkg/host`, `pkg/render2d`, `apps/demo`, `apps/mini`, `apps/stress`.
   - المرحلة `A` (`v0.2`): `tools/mcp` (`mcp`/`mcp.stdio`/`image.png_encode`/`image.diff`).
   - المرحلة `B` (`v0.3`): عقد `pkg/host` الدائم (`Bindless Set 0` + `BDA` + `PassDesc MRT`) + `SpriteRenderer2D` + `image.decode` في `apps/mini`.
@@ -216,8 +249,12 @@ printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion
   - المرحلة `D` (`v0.5`): `pkg/assets` محمّل `glTF 2.0 (.glb)` خالص (`std.json.Cursor` + `image.decode`)، `TEX_GEN_MIPS` + `8×` anisotropy، `FrameUniforms3D` عبر `16 B` `BDA`، وخريطة ظلال `2048×2048` (`3×3 PCF`).
   - المرحلة `E.1` (`87d01be`): `vendor` لـ `R3DIANCE/blood-physics v0.4.1` (`core` + `physics3`, `Box3D` MIT) على `Blood 0.0.27` ودمج الصناديق الساقطة/المتكدسة في `apps/scene3d` (مقيسة على `Ryzen 7 7800X3D`).
   - المرحلة `E.2`: `pkg/audio` (`audio`/`audio.sfx`, مازج ستيريو مكاني `16` صوتاً) + جسر `dlopen` `PulseAudio` غير حاجز في `pkg/host/audio` مرتبط بـ `physics3.events.hits`.
+  - المرحلة `E.3a` (`52b8a4e`, `0ca45b4`): `BUF_STATIC` بذاكرة `DEVICE_LOCAL` صرفة لـ `MegaBuffer3D`، تظليل `Forward Cook-Torrance GGX PBR` (`metallicRoughnessTexture`, `normalTexture`, `ACES` داخل `Instance3D` ذي `80 B` دون زيادة حجمه)، مصفوفات `Parent → Child` في `pkg/assets`، و`3` أمثلة مستهلكين بملف واحد في `examples/`.
+  - المرحلة `E.3b`: `pkg/ui` (`rome.ui`, `caps: []`) فوق `text.font` الرسمية و`SpriteRenderer2D` — مرسمة TrueType مضادة للتعرّج + خط `builtin_5x7` + `HudRenderer` بصفر تخصيص، نداء رسم واحد، صفر شيدر جديد، وصفر تعديل C.
+  - المرحلة `E.4`: `examples/siege_3d` — لعبة مدفع حصار 3D مكتملة من 3 مراحل تجمع `PBR` والظلال، مدفع `Parent → Child`، فيزياء `Box3D`، الصوت المكاني `pkg/audio`، وواجهة `pkg/ui` HUD بحالاتها الكاملة مع اختبار GPU + Sync Validation دائم.
 - **المتبقي من المرحلة `E` (راجع [ROADMAP.md](./ROADMAP.md)):**
-  - `PBR` (`metallic-roughness` + `normal maps`)، `text.font` للنصوص وHUD، علاقات `Parent → Child` (مثل مركبة `.Wheel`)، `Animation/Skinning`، `mmap`/`LRU`/`Slab`، `GPU Compute Culling`، و`DrawIndirect`.
+  - `E.5`: `Animation / Skinning` + `sub-allocator` للذاكرة داخل `pkg/host`.
+  - مؤجَّل لحين وجود مبرر قياسي: `mmap`/`LRU`/`Slab`، `GPU Compute Culling`، و`DrawIndirect`.
 
 ---
 

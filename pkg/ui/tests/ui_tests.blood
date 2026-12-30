@@ -1,0 +1,242 @@
+namespace rome.ui
+
+test "builtin_5x7 atlas bakes halo-free RGBA8 pixels, solid white rect block, and accurate glyph bitmaps" {
+    let data = FontAtlasData.builtin_5x7()
+    assert data.width == 128u32 && data.height == 128u32
+    assert data.glyphs.len() == GLYPH_COUNT
+    assert data.preferred_filter == rome.host.FILTER_NEAREST
+    assert data.pixels.len() == (128u64 * 128u64 * 4u64)
+
+    // Every single texel keeps RGB = (255, 255, 255) so bilinear filtering never creates dark halos.
+    for p in 0u64..(128u64 * 128u64) {
+        let base = p * 4u64
+        assert data.pixels[base] == 255u8
+        assert data.pixels[base + 1u64] == 255u8
+        assert data.pixels[base + 2u64] == 255u8
+    }
+
+    // Top-left 4x4 white block has alpha = 255 for solid HUD rectangles.
+    for y in 0u64..4u64 {
+        for x in 0u64..4u64 {
+            let a = data.pixels[(y * 128u64 + x) * 4u64 + 3u64]
+            assert a == 255u8
+        }
+    }
+
+    // Space is non-visible with non-zero horizontal advance.
+    let sp = data.glyphs[0u64]
+    assert !sp.visible && sp.advance == 6.0f32
+
+    // 'T' (ASCII 84 -> index 52) has a full 5px top bar and a centered 1px vertical stem at bottom.
+    let g_t = data.glyphs[(84u32 - FIRST_CHAR).to_u64()]
+    assert g_t.visible && g_t.width == 5.0f32 && g_t.height == 7.0f32
+    let tx0 = std.f32.floor(g_t.u0 * 128.0f32 + 0.5f32).to_u64()
+    let ty0 = std.f32.floor(g_t.v0 * 128.0f32 + 0.5f32).to_u64()
+    let top_sum: u64 = 0u64
+    let bot_sum: u64 = 0u64
+    for c in 0u64..5u64 {
+        top_sum += data.pixels[(ty0 * 128u64 + tx0 + c) * 4u64 + 3u64].to_u64()
+        bot_sum += data.pixels[((ty0 + 6u64) * 128u64 + tx0 + c) * 4u64 + 3u64].to_u64()
+    }
+    assert top_sum == 5u64 * 255u64
+    assert bot_sum == 255u64
+
+    // 'O' (ASCII 79 -> index 47) is hollow in the center pixel (col 2, row 3).
+    let g_o = data.glyphs[(79u32 - FIRST_CHAR).to_u64()]
+    let ox0 = std.f32.floor(g_o.u0 * 128.0f32 + 0.5f32).to_u64()
+    let oy0 = std.f32.floor(g_o.v0 * 128.0f32 + 0.5f32).to_u64()
+    assert data.pixels[((oy0 + 3u64) * 128u64 + ox0 + 2u64) * 4u64 + 3u64] == 0u8
+    assert data.pixels[((oy0 + 3u64) * 128u64 + ox0) * 4u64 + 3u64] == 255u8
+}
+
+test "FontAtlasData.from_ttf rejects malformed bytes and invalid sizes, and rasterizes real TTF with anti-aliasing" {
+    // Malformed bytes fail cleanly with UiError.InvalidFont.
+    let bad_ok = try {
+        let _ = FontAtlasData.from_ttf(b"NOT_A_VALID_TTF_FILE", 24.0f32)?
+        false
+    } catch {
+        UiError.InvalidFont { .. } => true,
+        UiError.InvalidSize => false,
+        UiError.AtlasOverflow => false,
+        UiError.Host { .. } => false,
+    }
+    assert bad_ok
+
+    // Out-of-range pixel sizes fail cleanly with UiError.InvalidSize.
+    let small_ok = try {
+        let _ = FontAtlasData.from_ttf(b"0000", 2.0f32)?
+        false
+    } catch {
+        UiError.InvalidSize => true,
+        UiError.InvalidFont { .. } => false,
+        UiError.AtlasOverflow => false,
+        UiError.Host { .. } => false,
+    }
+    assert small_ok
+
+    let huge_ok = try {
+        let _ = FontAtlasData.from_ttf(b"0000", 512.0f32)?
+        false
+    } catch {
+        UiError.InvalidSize => true,
+        UiError.InvalidFont { .. } => false,
+        UiError.AtlasOverflow => false,
+        UiError.Host { .. } => false,
+    }
+    assert huge_ok
+
+    // Real system TTF rasterization proof when a standard Linux TTF exists on disk.
+    provide { std.sys.Host } {
+        let font_paths: [str; 3] = [
+            "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+        let loaded = Vec.new<u8>()
+        for i in 0u64..3u64 {
+            let p = font_paths[i]
+            if std.sys.Fs.exists(p) ?? false {
+                let bytes_res = try {
+                    std.sys.Fs.read(p)?
+                } catch {
+                    std.sys.IoError { .. } => Vec.new<u8>(),
+                }
+                if bytes_res.len() > 0u64 {
+                    loaded = bytes_res
+                    break
+                }
+            }
+        }
+        if loaded.len() > 0u64 {
+            let atlas = FontAtlasData.from_ttf(loaded.view_of(), 32.0f32)?
+            assert atlas.width >= 256u32 && atlas.height >= 256u32
+            assert atlas.preferred_filter == rome.host.FILTER_LINEAR
+            assert atlas.glyphs.len() == GLYPH_COUNT
+            assert atlas.kern.len() == GLYPH_COUNT * GLYPH_COUNT
+            assert atlas.ascent > 10.0f32 && atlas.line_height >= atlas.ascent
+
+            // Verify halo-free RGB across the entire baked TTF atlas.
+            let total_px = atlas.width.to_u64() * atlas.height.to_u64()
+            for p in 0u64..total_px {
+                let off = p * 4u64
+                assert atlas.pixels[off] == 255u8
+                assert atlas.pixels[off + 1u64] == 255u8
+                assert atlas.pixels[off + 2u64] == 255u8
+            }
+
+            // Inspect 'O' for hollow center, solid ring, AND anti-aliased edge coverage (0 < a < 255).
+            let g_o = atlas.glyphs[(79u32 - FIRST_CHAR).to_u64()]
+            assert g_o.visible && g_o.width >= 10.0f32 && g_o.height >= 14.0f32
+            let ox0 = std.f32.floor(g_o.u0 * atlas.width.to_f32() + 0.5f32).to_u64()
+            let oy0 = std.f32.floor(g_o.v0 * atlas.height.to_f32() + 0.5f32).to_u64()
+            let ow = std.f32.floor(g_o.width + 0.5f32).to_u64()
+            let oh = std.f32.floor(g_o.height + 0.5f32).to_u64()
+            let stride = atlas.width.to_u64()
+
+            let center_a = atlas.pixels[((oy0 + oh / 2u64) * stride + (ox0 + ow / 2u64)) * 4u64 + 3u64]
+            assert center_a == 0u8
+
+            let solid_cnt: u64 = 0u64
+            let aa_cnt: u64 = 0u64
+            for ry in 0u64..oh {
+                for rx in 0u64..ow {
+                    let a = atlas.pixels[((oy0 + ry) * stride + (ox0 + rx)) * 4u64 + 3u64]
+                    if a >= 250u8 {
+                        solid_cnt += 1u64
+                    } else if a >= 16u8 && a <= 240u8 {
+                        aa_cnt += 1u64
+                    }
+                }
+            }
+            assert solid_cnt > 20u64
+            assert aa_cnt > 10u64
+
+            // Inspect 'T' top vs bottom row coverage to prove upright Y-down rasterization.
+            let g_t = atlas.glyphs[(84u32 - FIRST_CHAR).to_u64()]
+            let tx0 = std.f32.floor(g_t.u0 * atlas.width.to_f32() + 0.5f32).to_u64()
+            let ty0 = std.f32.floor(g_t.v0 * atlas.height.to_f32() + 0.5f32).to_u64()
+            let tw = std.f32.floor(g_t.width + 0.5f32).to_u64()
+            let th = std.f32.floor(g_t.height + 0.5f32).to_u64()
+            let t_top: u64 = 0u64
+            let t_bot: u64 = 0u64
+            for rx in 0u64..tw {
+                t_top += atlas.pixels[((ty0 + 1u64) * stride + tx0 + rx) * 4u64 + 3u64].to_u64()
+                t_bot += atlas.pixels[((ty0 + th - 2u64) * stride + tx0 + rx) * 4u64 + 3u64].to_u64()
+            }
+            assert t_top > t_bot * 2u64
+
+            // Verify descender ('g') extends below baseline (`offset_y + height > 0`).
+            let g_g = atlas.glyphs[(103u32 - FIRST_CHAR).to_u64()]
+            assert g_g.visible && (g_g.offset_y + g_g.height) > 1.0f32
+
+            // Verify larger pixel size (`64.0`) auto-scales atlas dimensions cleanly.
+            let atlas_lg = FontAtlasData.from_ttf(loaded.view_of(), 64.0f32)?
+            assert atlas_lg.width >= 512u32 && atlas_lg.glyphs.len() == GLYPH_COUNT
+        }
+    }
+}
+
+test "HudRenderer top-left pixel mapping, measure_text, dynamic [u8] buffer, and HeadlessGfx overlay pass" {
+    provide { rome.host.HeadlessGfx } {
+        let surf = rome.host.Gfx.open_offscreen_depth(1280u32, 720u32, true)?
+        let hud = HudRenderer.builtin(surf, 512u64)?
+        hud.begin(1280u32, 720u32)
+
+        // Top-left rect (0, 0, 100, 50) maps to SpriteRenderer2D center (-590, +335), half (50, 25).
+        let panel_col = pack_rgba(12u8, 18u8, 28u8, 210u8)
+        hud.draw_rect(0.0f32, 0.0f32, 100.0f32, 50.0f32, panel_col)
+        assert hud.queued_quads() == 1u64
+        assert std.f32.abs(std.f32.from_bits(hud.sprites.staging_words[0u64]) - (-590.0f32)) < 0.001f32
+        assert std.f32.abs(std.f32.from_bits(hud.sprites.staging_words[1u64]) - 335.0f32) < 0.001f32
+        assert std.f32.abs(std.f32.from_bits(hud.sprites.staging_words[2u64]) - 50.0f32) < 0.001f32
+        assert std.f32.abs(std.f32.from_bits(hud.sprites.staging_words[3u64]) - 25.0f32) < 0.001f32
+        assert hud.sprites.staging_words[10u64] == panel_col
+
+        // Outline pushes 4 edge rects.
+        hud.draw_rect_outline(10.0f32, 10.0f32, 100.0f32, 40.0f32, 2.0f32, pack_rgba(255u8, 255u8, 255u8, 255u8))
+        assert hud.queued_quads() == 5u64
+
+        // Multi-line measurement: "HI\nROME" at scale 2.0 -> width = 4*6*2 = 48, height = 2*9*2 = 36.
+        let bounds = hud.measure_text(2.0f32, "HI\nROME")
+        assert std.f32.abs(bounds.width - 48.0f32) < 0.001f32
+        assert std.f32.abs(bounds.height - 36.0f32) < 0.001f32
+
+        // Visible glyph queueing skips spaces and newlines ("A B\nC" -> 3 quads).
+        hud.draw_text(16.0f32, 16.0f32, 2.0f32, pack_rgba(255u8, 255u8, 255u8, 255u8), "A B\nC")
+        assert hud.queued_quads() == 8u64
+
+        // Drop-shadow text queues 2x visible glyphs ("OK" -> 4 quads).
+        hud.draw_text_shadow(
+            16.0f32,
+            60.0f32,
+            2.0f32,
+            pack_rgba(255u8, 255u8, 255u8, 255u8),
+            pack_rgba(0u8, 0u8, 0u8, 200u8),
+            "OK",
+        )
+        assert hud.queued_quads() == 12u64
+
+        // Dynamic zero-alloc `[u8]` buffer also works directly in `draw_text_centered`.
+        let dyn_buf = Vec.new<u8>()
+        dyn_buf.push_bytes(b"FPS: 120")
+        hud.draw_text_centered(640.0f32, 20.0f32, 2.0f32, pack_rgba(120u8, 255u8, 160u8, 255u8), dyn_buf.view_of())
+        // "FPS: 120" has 7 visible glyphs (space skipped).
+        assert hud.queued_quads() == 19u64
+
+        // Full multi-pass HeadlessGfx frame: 3D pass (cleared) followed by HUD overlay pass (load_flags = 0).
+        let st = rome.host.Gfx.begin_frame(surf)?
+        assert st == 0i32
+        let _ = rome.host.Gfx.begin_pass(
+            surf,
+            rome.host.ClearColor.rgba(0.1f32, 0.2f32, 0.3f32, 1.0f32),
+            0.0f32,
+            rome.host.CLEAR_COLOR | rome.host.CLEAR_DEPTH,
+        )?
+        rome.host.Gfx.end_pass(surf)
+        hud.render_overlay_pass(surf)?
+        let _ = rome.host.Gfx.end_frame(surf)?
+
+        hud.destroy(surf)
+        rome.host.Gfx.close(surf)
+    }
+}

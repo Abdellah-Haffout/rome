@@ -41,6 +41,13 @@ flowchart TB
         Scene3D["scene3d/{core,ship,dev} (10km 3D + glTF + Shadows)"]
     end
 
+    subgraph Examples["examples/* — أمثلة المستهلكين (ملف واحد، صفر tools/*)"]
+        ExPbr["pbr_showcase (PBR + Parent→Child)"]
+        ExPhys["physics_audio_3d (Box3D + Audio + PBR)"]
+        Ex2D["sandbox_2d (ECS + SIMD + Sprites)"]
+        ExSiege["siege_3d (لعبة 3D مكتملة: PBR + Box3D + Audio + UI)"]
+    end
+
     subgraph Tools["tools/* — إضافات تطوير اختيارية (تُزال 100% عند الشحن)"]
         Agent["tools/agent (rome.agent, caps: [])"]
         Mcp["tools/mcp (rome.mcp, caps: [.Stdio])"]
@@ -51,8 +58,9 @@ flowchart TB
         Sim["pkg/sim (rome.sim, caps: []) — فصل 2d/ و 3d/"]
         Host["pkg/host (rome.host — الوحيدة بـ ffi)"]
         R2D["pkg/render2d (caps: [])"]
-        R3D["pkg/render3d (caps: [])"]
-        Assets["pkg/assets (caps: [], image)"]
+        UI["pkg/ui (rome.ui, caps: [], text.font)"]
+        R3D["pkg/render3d (caps: [] — Forward PBR + Shadows)"]
+        Assets["pkg/assets (caps: [], image — glTF + PBR + Hierarchy)"]
         Audio["pkg/audio (caps: [], audio.sfx)"]
         Phys["third_party/blood-physics (physics3, MIT)"]
     end
@@ -77,15 +85,29 @@ flowchart TB
     Stress --> R2D
     Stress3D --> Core
     Stress3D --> R3D
+    ExPbr --> R3D
+    ExPbr --> Assets
+    ExPhys --> R3D
+    ExPhys --> Audio
+    ExPhys --> Phys
+    Ex2D --> Core
+    Ex2D --> R2D
+    ExSiege --> R3D
+    ExSiege --> Audio
+    ExSiege --> Phys
+    ExSiege --> UI
+    ExSiege --> Sim
     Mcp --> Agent
     Agent --> Core
+    UI --> R2D
+    UI --> Host
     R2D --> Host
     R3D --> Host
     Audio --> Host
     Sim --> Core
 ```
 
-*(صفر سهم من `pkg/*` أو `apps/*/ship` نحو `tools/*`.)*
+*(صفر سهم من `pkg/*` أو `examples/*` أو `apps/*/ship` نحو `tools/*`.)*
 
 ---
 
@@ -185,13 +207,42 @@ flowchart TB
 - [x] ربط `apps/scene3d/{ship,dev}` بأحداث `physics3.events.hits` (صوت ركل مع `Space`، وتشغيل `NullAudio` رأسياً في `dev` لقياس `audio_events`, `audio_active_voices`, `audio_peak`, `audio_mix_us`).
 - **بوابة العبور:** `ok: check` · `blood lint pkg tools apps`: `0` · `0` `VUID-`/`SYNC-HAZARD` على `audio` و`scene3d` · **`158/158`** اختباراً ناجحاً في `--release` · `MCP` (`tick 50`: `hits=10 / audio_ev=10 / voices=7 / mix_us=11 µs`؛ `tick 210`: `29/29 / voices=0 / mix_us=1 µs`). · أحجام `release/`: `rome_demo` `491K` (`+0 B`), `rome_stress` `192K` (`+0 B`), `rome_stress3d` `477K` (`+0 B`), `rome_scene3d` **`1.5M`** (`+~100 KB`), `rome_scene3d_dev` **`2.1M`** (`+~100 KB`).
 
-#### بنود المرحلة E المتبقية (مفتوحة)
+#### `E.3a` — `Forward PBR`، علاقات `Parent → Child`، تقوية النواة، وأمثلة المستهلكين (`examples/*`) ✅ مكتملة (`52b8a4e` · `0ca45b4`)
+- [x] **تقوية `pkg/*` و`BUF_STATIC` (`52b8a4e`):**
+  - `pkg/host`: إضافة راية **`BUF_STATIC`** (`VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT` صرفة تُرفَع عبر staging copy) وتفعيلها لـ `MegaBuffer3D` في `pkg/render3d` مع اختبار `Sync Validation`.
+  - `pkg/core`: تصفير `scratch_u64`/`scratch_f32` عند إعادة استخدام الكتل في `ChunkedTable`، وحماية فيضان `FrameArena.alloc_bytes` و`InputLog.push_tick`.
+  - `pkg/audio`: منحنى `soft_clip` مستمر `C1` شفاف ضمن `[-0.70, +0.70]`، إزالة التكرار عبر `mix_voice_into`، وإضافة `AudioMixer.reset()` بصفر تخصيص.
+  - `pkg/assets`: فحوص فيضان `checked_add_u64`/`checked_mul_u64`، فك تكرار صور `source` المشتركة، وترقية توليد المتجهات العمودية إلى `compute_area_weighted_normals_if_missing`.
+- [x] **`Forward PBR` + `Parent → Child` (`0ca45b4`):**
+  - `pkg/assets`: قراءة `metallicFactor`, `roughnessFactor`, `metallicRoughnessTexture`, `normalTexture`, `normalScale`، وعقد `GlbNode` (`matrix`, `children`, `scene_roots`, `local_matrix()`, وحساب `compute_world_matrices()` التكراري المقاوم للدورات).
+  - `pkg/render3d`: ترقية الشيدر إلى **`Cook-Torrance GGX PBR`** + `srgb_to_linear` + `normalTexture` عبر إطار cotangent (`dFdx/dFdy` مصحَّح لمحور `Y` في Vulkan) + إضاءة محيطية نصف كروية بـ Fresnel + **`ACES` filmic tonemapping** + ظلال `3×3 PCF` — الكل محزوم داخل الكلمتين `18..19` غير المستعملتين من `Instance3D` (بقاء `Instance3D = 80 B` و`Vertex3D = 32 B` بصفر زيادة عرض حزمة) عبر `PbrMaterial` و`push_instance_pbr`.
+- [x] **أمثلة المستهلكين المباشرة (`examples/*`، مجلد واحد / ملف واحد، صفر `tools/*`):**
+  - `examples/pbr_showcase`: معرض مواد PBR + هيكل `Parent → Child` دوّار + اختبار GPU فعلي يثبت انحراف إضاءة `normalTexture`.
+  - `examples/physics_audio_3d`: برج `Box3D` + قاذف كتل + صوت مكاني `pkg/audio` + `PBR` + `Frustum3D` (`PresentMode.Fifo`).
+  - `examples/sandbox_2d`: `Entities` + `ChunkedTable` + `SimClock` + `parallel` `f32x8.fma` + رسم `CircleRenderer2D` و`SpriteRenderer2D` في ممر واحد عبر `Bindless Set 0`.
+- **بوابة العبور:** `ok: check` · `blood lint pkg tools apps examples`: `0` · **`166/166`** اختباراً ناجحاً (`debug` مع `ROME_VK_VALIDATION=1 ROME_VK_SYNC_VALIDATION=1` و`0` `VUID-`/`SYNC-HAZARD`، و`--release`).
+
+#### `E.3b` — واجهة `HUD` والنصوص (`pkg/ui` فوق `text.font` الرسمية و`SpriteRenderer2D`) ✅ مكتملة
+- [x] **`pkg/ui` (`rome.ui`, `caps: []`، تبعيات: `rome.host` + `rome.render2d` + `text.font` الرسمية `[pure]`):**
+  - `pkg/ui/atlas.blood` (`FontAtlasData`, `FontAtlas`, `GlyphMetrics`, `TextBounds`): مرسمة مسح تحليلي مضادة للتعرّج (`analytical signed-area scanline rasterizer`) فوق `text.font.OutlineSink` (`move_to`/`line_to`/`quad_to`/`cubic_to`/`close`)، تحزم محارف `ASCII 32..126` + كتلة بيضاء `4×4` لمستطيلات HUD + جدول kerning ثنائي O(1) داخل خامة `RGBA8_SRGB` واحدة خالية من الهالات الداكنة `(255, 255, 255, alpha)` بتوسّع آلي (`256² → 2048²`)، إضافةً إلى خط بكسل مدمج **`builtin_5x7`** بلا أي ملفات خارجية.
+  - `pkg/ui/hud.blood` (`HudRenderer`): غلاف شاشة رقيق فوق `SpriteRenderer2D` بإحداثيات بكسل من الزاوية العلوية اليسرى (`begin`, `draw_rect`, `draw_rect_outline`, `draw_text`, `draw_text_shadow`, `draw_text_centered`, `measure_text`, `upload_queued`, `record_in_pass`, `render_overlay_pass` مع `load_flags = 0u32`) — **صفر شيدر جديد، صفر تعديل C في `pkg/host`، نداء رسم واحد مُثنّى لكل المستطيلات والنصوص، وصفر تخصيص في مسار الرسم الساخن** (يقبل `str` مباشرة أو شرائح `[u8]` ديناميكية معاد استخدامها).
+- **بوابة العبور:** `ok: check` · `blood lint pkg tools apps examples`: `0` · `blood map --deps`: `0` تبعيات ممنوعة و`0` دورات · **`169/169`** اختباراً ناجحاً (`debug` مع `ROME_VK_VALIDATION=1 ROME_VK_SYNC_VALIDATION=1` و`--release`) + تحقق GPU وبصري مباشر على `RX 9060 XT` (`AdwaitaSans-Regular.ttf` `32 px` مضاد للتعرّج + `builtin_5x7` فوق سطح `3D` ذي عمق في ممر مدمج وممر overlay مستقل بـ `0` `VUID-`/`SYNC-HAZARD`).
+
+#### `E.4` — لعبة `3D` صغيرة مكتملة في `examples/siege_3d` (`Siege 3D`) ✅ مكتملة
+- [x] **`examples/siege_3d/{package.blood, main.blood}`** (مجلد واحد / ملف واحد، صفر `tools/*`، صفر تعديل في `apps/*` أو `pkg/*`): لعبة مدفع حصار ثلاثية الأبعاد من `3` مراحل متصاعدة (`WATCHTOWER` ← `TWIN BASTION` ← `IRON CITADEL`) تجمع كل طبقات المحرك الحية معاً:
+  - **هيكل `Parent → Child → Grandchild` متحرك:** قاعدة مدفع تدور بالـ Yaw ← عجلات دوّارة + محور رفع Pitch ← سبطانة فولاذية ومغلاق نحاسي يرتدّان للخلف عند الإطلاق + مسار قذفي ثلاثي الأبعاد حيّ.
+  - **فيزياء `Box3D` (`physics3`):** قذائف فولاذية كروية (`physics3.sphere`) مع كرة UV ملساء تصطدم بجدران حجرية ذات خريطة `normalTexture` إجرائية وعوارض خشبية لإسقاط الأهداف الذهبية واحتساب النقاط ومكافأة الذخيرة المتبقية.
+  - **صوت مكاني (`pkg/audio`) + `Frustum3D` + `PresentMode.Fifo`:** صوت إطلاق المدفع، نغمات إسقاط الأهداف، وارتطامات الكتل الساقطة ستيريو مكانياً.
+  - **واجهة `pkg/ui` (`HudRenderer`) حية بصفر تخصيص:** تحمّل خط `.ttf` من النظام مع تراجع فوري لـ `builtin_5x7`؛ حالات `TITLE` / `PLAYING` / `STAGE_CLEAR` / `VICTORY` / `GAME_OVER`، شريط علوي (`Stage`, `Targets`, `Ammo`, `Score`, `FPS`) وشريط شحن القوة عبر مخزن `[u8]` مُعاد استخدامه.
+- **بوابة العبور:** `ok: check` · `blood lint pkg tools apps examples`: **`0`** · `blood map --deps`: `0` حواف ممنوعة · **`170/170`** اختباراً ناجحاً (`debug` مع `ROME_VK_VALIDATION=1 ROME_VK_SYNC_VALIDATION=1` و`0` `VUID-`/`SYNC-HAZARD`، و`--release`) + تحقق بصري مباشر للقطتي `Title` و`Playing` بدقة `1280×720` على `RX 9060 XT`.
+
+#### بنود المرحلة E المتبقية (مرتّبة بالأولوية العملية)
 > تُنفَّذ بأقصر مسار بيانات وبلا تجريدات زائدة عند وجود مستهلك حي:
-- **`PBR`** (`metallic-roughness` + `normal maps` في `pkg/assets` و`pkg/render3d`) و**`HUD`/نص** (`text.font` الرسمية).
-- **علاقات `Parent → Child`** (مثل مركبة `.Wheel` + هيكل/عجلات) و**`Animation / Skinning`**.
-- **`mmap` + `LRU` + `Slab`** (فقط عندما تتجاوز الأصول الفعلية التحميل المباشر في الذاكرة).
-- **`GPU Compute Culling` / `GPU ID-Buffer`** (عندما تتفوّق على `BVH` في CPU بالقياس).
-- **`Command Stream` / `DrawIndirect`** (عندما يبرّر عدد الـ `draw calls` ذلك بالقياس).
+- **`E.5` (الخطوة التالية):** **`Animation / Skinning`** (عظام `glTF` و`joint matrices` + تحريك شخصيات) + **`sub-allocator`** داخل `pkg/host` لتقليل استدعاءات `vkAllocateMemory` عند تعدد الخامات والأصول.
+- **مؤجَّل لحين وجود مبرر قياسي فعلي:**
+  - `mmap` + `LRU` + `Slab` (عندما تتجاوز الأصول الفعلية التحميل المباشر في الذاكرة).
+  - `GPU Compute Culling` / `GPU ID-Buffer` (عندما تتفوّق على `BVH`/`Frustum3D` في CPU بالقياس).
+  - `Command Stream` / `DrawIndirect` (عندما يبرّر عدد الـ `draw calls` ذلك بالقياس).
 
 ---
 

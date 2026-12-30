@@ -1,0 +1,314 @@
+namespace rome.ui
+
+// ============================================================================
+// Screen-Space HUD & Text Overlay Renderer (`pkg/ui`, `caps: []`)
+// Built directly over `rome.render2d.SpriteRenderer2D` + `FontAtlas`:
+//   - ZERO new shaders and ZERO C edits in `pkg/host`
+//   - ONE instanced draw call for all HUD rectangles and text glyphs
+//   - Works inside any existing 2D/3D render pass (`record_in_pass`) OR as a
+//     standalone multi-pass overlay (`render_overlay_pass` with `load_flags = 0`)
+//   - Zero heap allocations in `begin`, `draw_*`, `measure_text`, and submit!
+// ============================================================================
+
+/// Packs `(r, g, b, a)` bytes into the little-endian `u32` tint consumed by `SpriteRenderer2D`.
+@inline
+pub fn pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    rome.render2d.pack_rgba(r, g, b, a)
+}
+
+/// Screen-space HUD renderer with top-left pixel coordinates (`(0, 0)` top-left, `+X` right, `+Y` down).
+pub struct HudRenderer {
+    pub sprites: rome.render2d.SpriteRenderer2D,
+    pub atlas: FontAtlas,
+    pub sampler: rome.host.SamplerHandle,
+    pub fb_width: f32,
+    pub fb_height: f32,
+}
+
+/// Creates a `HudRenderer` from an existing GPU `FontAtlas`.
+pub fn HudRenderer.from_atlas(
+    surf: rome.host.SurfaceHandle,
+    move atlas: FontAtlas,
+    max_quads: u64,
+) -> HudRenderer needs { rome.host.Gfx } fails { rome.host.Error } {
+    let cap = if max_quads == 0u64 { 4096u64 } else { max_quads }
+    let sprites = rome.render2d.SpriteRenderer2D.create(surf, cap)?
+    let sampler = rome.host.Gfx.create_sampler(
+        surf,
+        atlas.preferred_filter,
+        rome.host.ADDR_CLAMP_EDGE,
+    )?
+    HudRenderer {
+        sprites,
+        atlas,
+        sampler,
+        fb_width: 1280.0f32,
+        fb_height: 720.0f32,
+    }
+}
+
+/// Parses and bakes an in-memory `.ttf` font and initializes a `HudRenderer`.
+pub fn HudRenderer.from_ttf(
+    surf: rome.host.SurfaceHandle,
+    ttf_bytes: [u8],
+    px_size: f32,
+    max_quads: u64,
+) -> HudRenderer needs { rome.host.Gfx } fails { UiError } {
+    let atlas = FontAtlas.from_ttf(surf, ttf_bytes, px_size)?
+    try {
+        HudRenderer.from_atlas(surf, move atlas, max_quads)?
+    } catch {
+        e => fail UiError.Host { err: e },
+    }
+}
+
+/// Initializes a `HudRenderer` using the zero-asset built-in `5x7` pixel font.
+pub fn HudRenderer.builtin(
+    surf: rome.host.SurfaceHandle,
+    max_quads: u64,
+) -> HudRenderer needs { rome.host.Gfx } fails { UiError } {
+    let atlas = FontAtlas.builtin_5x7(surf)?
+    try {
+        HudRenderer.from_atlas(surf, move atlas, max_quads)?
+    } catch {
+        e => fail UiError.Host { err: e },
+    }
+}
+
+/// Schedules deferred destruction of all GPU resources owned by `HudRenderer`.
+pub fn HudRenderer.destroy(mut hud: HudRenderer, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
+    hud.sprites.destroy(surf)
+    rome.host.Gfx.destroy_sampler(surf, hud.sampler)
+    hud.atlas.destroy(surf)
+    hud.sampler = rome.host.SamplerHandle { id: 0u32 }
+}
+
+/// Begins a new HUD frame for framebuffer `(fb_w, fb_h)` in pixels (`0 allocs`).
+@inline
+pub fn HudRenderer.begin(mut hud: HudRenderer, fb_w: u32, fb_h: u32) {
+    hud.fb_width = if fb_w > 0u32 { fb_w.to_f32() } else { 1.0f32 }
+    hud.fb_height = if fb_h > 0u32 { fb_h.to_f32() } else { 1.0f32 }
+    hud.sprites.clear()
+}
+
+/// Returns the number of HUD quads (rects + glyphs) currently queued for this frame.
+@inline
+pub fn HudRenderer.queued_quads(hud: HudRenderer) -> u64 {
+    hud.sprites.queued_count()
+}
+
+/// Internal pixel-space quad submission into `SpriteRenderer2D` (`0 allocs`).
+@inline
+priv fn HudRenderer.push_quad_px(
+    mut hud: HudRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    rgba: u32,
+) {
+    if w <= 0.0f32 || h <= 0.0f32 {
+        return
+    }
+    let half_w = w * 0.5f32
+    let half_h = h * 0.5f32
+    let cx = (x + half_w) - hud.fb_width * 0.5f32
+    let cy = hud.fb_height * 0.5f32 - (y + half_h)
+    hud.sprites.push(
+        cx,
+        cy,
+        half_w,
+        half_h,
+        u0,
+        v0,
+        u1,
+        v1,
+        hud.atlas.texture,
+        hud.sampler,
+        rgba,
+        0.0f32,
+    )
+}
+
+/// Draws a filled screen-space rectangle at top-left `(x, y)` with size `(w, h)` (`0 allocs`).
+@inline
+pub fn HudRenderer.draw_rect(
+    mut hud: HudRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    rgba: u32,
+) {
+    hud.push_quad_px(
+        x,
+        y,
+        w,
+        h,
+        hud.atlas.white_u,
+        hud.atlas.white_v,
+        hud.atlas.white_u,
+        hud.atlas.white_v,
+        rgba,
+    )
+}
+
+/// Draws a rectangular border of width `thickness` pixels around `(x, y, w, h)` (`0 allocs`).
+pub fn HudRenderer.draw_rect_outline(
+    mut hud: HudRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    thickness: f32,
+    rgba: u32,
+) {
+    if w <= 0.0f32 || h <= 0.0f32 || thickness <= 0.0f32 {
+        return
+    }
+    let t = thickness
+    let inner_h = h - 2.0f32 * t
+    hud.draw_rect(x, y, w, t, rgba)
+    hud.draw_rect(x, y + h - t, w, t, rgba)
+    if inner_h > 0.0f32 {
+        hud.draw_rect(x, y + t, t, inner_h, rgba)
+        hud.draw_rect(x + w - t, y + t, t, inner_h, rgba)
+    }
+}
+
+/// Measures single- or multi-line ASCII text using this HUD's font atlas (`0 allocs`).
+@inline
+pub fn HudRenderer.measure_text(hud: HudRenderer, scale: f32, text: [u8]) -> TextBounds {
+    hud.atlas.measure_text(scale, text)
+}
+
+/// Draws ASCII text starting at top-left `(x, y)` with scale multiplier `scale` (`0 allocs`).
+/// Accepts `str` literals (auto-borrowed to `[u8]`) as well as zero-alloc `[u8]` scratch buffers.
+pub fn HudRenderer.draw_text(
+    mut hud: HudRenderer,
+    x: f32,
+    y: f32,
+    scale: f32,
+    rgba: u32,
+    text: [u8],
+) {
+    if text.len() == 0u64 || scale <= 0.0f32 {
+        return
+    }
+    let space_adv = hud.atlas.glyph(32u8).advance * scale
+    let line_step = hud.atlas.line_height * scale
+    let pen_x = x
+    let baseline_y = y + hud.atlas.ascent * scale
+    let has_prev = false
+    let prev_idx: u64 = 0u64
+
+    for i in 0u64..text.len() {
+        let b = text[i]
+        if b == 10u8 {
+            pen_x = x
+            baseline_y = baseline_y + line_step
+            has_prev = false
+            continue
+        }
+        if b == 13u8 {
+            continue
+        }
+        if b == 9u8 {
+            pen_x = pen_x + space_adv * 4.0f32
+            has_prev = false
+            continue
+        }
+
+        let idx = ascii_glyph_index(b)
+        if has_prev {
+            pen_x = pen_x + hud.atlas.kern_px(prev_idx, idx) * scale
+        }
+        let g = hud.atlas.glyph(b)
+        if g.visible {
+            let gx = pen_x + g.offset_x * scale
+            let gy = baseline_y + g.offset_y * scale
+            hud.push_quad_px(
+                gx,
+                gy,
+                g.width * scale,
+                g.height * scale,
+                g.u0,
+                g.v0,
+                g.u1,
+                g.v1,
+                rgba,
+            )
+        }
+        pen_x = pen_x + g.advance * scale
+        prev_idx = idx
+        has_prev = true
+    }
+}
+
+/// Draws text with a subtle 1-pixel (scaled) drop shadow for contrast over bright 3D scenes (`0 allocs`).
+pub fn HudRenderer.draw_text_shadow(
+    mut hud: HudRenderer,
+    x: f32,
+    y: f32,
+    scale: f32,
+    rgba: u32,
+    shadow_rgba: u32,
+    text: [u8],
+) {
+    let shift = if scale >= 1.0f32 { scale } else { 1.0f32 }
+    hud.draw_text(x + shift, y + shift, scale, shadow_rgba, text)
+    hud.draw_text(x, y, scale, rgba, text)
+}
+
+/// Draws text horizontally centered around `center_x` at top `y` (`0 allocs`).
+pub fn HudRenderer.draw_text_centered(
+    mut hud: HudRenderer,
+    center_x: f32,
+    y: f32,
+    scale: f32,
+    rgba: u32,
+    text: [u8],
+) {
+    let bounds = hud.measure_text(scale, text)
+    hud.draw_text(center_x - bounds.width * 0.5f32, y, scale, rgba, text)
+}
+
+/// Uploads all queued HUD quads to the per-frame ReBAR buffer (call BEFORE `begin_pass`).
+pub fn HudRenderer.upload_queued(
+    hud: HudRenderer,
+    surf: rome.host.SurfaceHandle,
+) needs { rome.host.Gfx } fails { rome.host.Error } {
+    hud.sprites.upload_queued(surf)?
+}
+
+/// Records ONE instanced bindless draw call inside the currently active render pass.
+pub fn HudRenderer.record_in_pass(
+    hud: HudRenderer,
+    surf: rome.host.SurfaceHandle,
+) needs { rome.host.Gfx } {
+    if hud.sprites.queued_count() > 0u64 {
+        let inv_half_w = 2.0f32 / hud.fb_width
+        let inv_half_h = 2.0f32 / hud.fb_height
+        hud.sprites.record_in_pass(surf, inv_half_w, inv_half_h)
+    }
+}
+
+/// Uploads queued HUD quads and renders them in a dedicated overlay pass that preserves
+/// the existing 2D/3D framebuffer color (`load_flags = 0u32`, call between passes inside a frame).
+pub fn HudRenderer.render_overlay_pass(
+    hud: HudRenderer,
+    surf: rome.host.SurfaceHandle,
+) needs { rome.host.Gfx } fails { rome.host.Error } {
+    if hud.sprites.queued_count() == 0u64 {
+        return
+    }
+    hud.upload_queued(surf)?
+    let transparent = rome.host.ClearColor.rgba(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let _ = rome.host.Gfx.begin_pass(surf, transparent, 0.0f32, 0u32)?
+    hud.record_in_pass(surf)
+    rome.host.Gfx.end_pass(surf)
+}

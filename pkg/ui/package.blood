@@ -1,0 +1,11 @@
+Package {
+    name: "rome.ui"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "rome.host", caps: [] }
+        Dep { name: "rome.render2d", caps: [] }
+        Dep { name: "text.font", source: .Blood }
+    ]
+}

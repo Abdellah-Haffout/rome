@@ -25,6 +25,13 @@ flowchart TB
         Stress3D["stress3d/{core,ship} (4.2M 3D @ 29 FPS)"]
     end
 
+    subgraph Examples["examples/* — Consumer Examples (Single File, Zero tools/*)"]
+        ExPbr["pbr_showcase (PBR + Parent→Child)"]
+        ExPhys["physics_audio_3d (Box3D + Audio + PBR)"]
+        Ex2D["sandbox_2d (ECS + SIMD + Sprites)"]
+        ExSiege["siege_3d (Complete 3D Game: PBR + Box3D + Audio + UI)"]
+    end
+
     subgraph Tools["tools/* — Optional Dev Plugins (Dropped 100% on Ship)"]
         Agent["tools/agent (rome.agent, caps: [] — image.png_encode + image.diff)"]
         Mcp["tools/mcp (rome.mcp, caps: [.Stdio] — official mcp + mcp.stdio)"]
@@ -35,8 +42,9 @@ flowchart TB
         Sim["pkg/sim (rome.sim, caps: []) — strict 2d/ vs 3d/ split"]
         Host["pkg/host (rome.host — sole ffi: Vulkan 1.3 + GLFW + dlopen Audio)"]
         R2D["pkg/render2d (rome.render2d, caps: [] — Circles + Sprites)"]
-        R3D["pkg/render3d (rome.render3d, caps: [] — Reverse-Z + Shadows)"]
-        Assets["pkg/assets (rome.assets, caps: [] — glTF .glb + image)"]
+        UI["pkg/ui (rome.ui, caps: [] — text.font Atlas + HudRenderer)"]
+        R3D["pkg/render3d (rome.render3d, caps: [] — Forward PBR + ACES + Shadows)"]
+        Assets["pkg/assets (rome.assets, caps: [] — glTF .glb + PBR + Hierarchy)"]
         Audio["pkg/audio (rome.audio, caps: [] — audio.sfx spatial mixer)"]
         Phys["third_party/blood-physics (core + physics3, Box3D MIT)"]
     end
@@ -63,7 +71,21 @@ flowchart TB
     Stress --> R2D
     Stress3D --> Core
     Stress3D --> R3D
+    ExPbr --> R3D
+    ExPbr --> Assets
+    ExPhys --> R3D
+    ExPhys --> Audio
+    ExPhys --> Phys
+    Ex2D --> Core
+    Ex2D --> R2D
+    ExSiege --> R3D
+    ExSiege --> Audio
+    ExSiege --> Phys
+    ExSiege --> UI
+    ExSiege --> Sim
     Agent --> Core
+    UI --> R2D
+    UI --> Host
     R2D --> Host
     R3D --> Host
     Audio --> Host
@@ -72,23 +94,29 @@ flowchart TB
 
 ```text
 rome/
-├── workspace.blood              # members: ["pkg/*", "tools/*", "apps/**", "third_party/blood-physics/*"]
+├── workspace.blood              # members: ["pkg/*", "tools/*", "apps/**", "examples/*", "third_party/blood-physics/*"]
 ├── ROADMAP.md                   # Detailed roadmap, invariants, and phase log
 ├── README.md                    # Official README (English)
 ├── README.ar.md                 # Arabic translation
 ├── pkg/
 │   ├── core/                    # rome.core (caps: []) — storage/ · determinism/ · execution/ · tests/
 │   ├── sim/                     # rome.sim  (caps: []) — shared/ · 2d/ · 3d/ (incl. Frustum3D) · tests/
-│   ├── host/                    # rome.host (sole ffi) — platform/ · rhi/ · audio/ · c/ · tests/
+│   ├── host/                    # rome.host (sole ffi) — platform/ · rhi/ (incl. BUF_STATIC) · audio/ · c/ · tests/
 │   ├── render2d/                # rome.render2d (caps: []) — CircleRenderer2D · SpriteRenderer2D
-│   ├── render3d/                # rome.render3d (caps: []) — Camera3D · MegaBuffer3D · MeshRenderer3D (3×3 PCF)
-│   ├── assets/                  # rome.assets (caps: []) — pure-Blood glTF 2.0 (.glb) loader (`image.decode`)
+│   ├── ui/                      # rome.ui (caps: []) — text.font AA FontAtlas + builtin_5x7 + HudRenderer
+│   ├── render3d/                # rome.render3d (caps: []) — Camera3D · MegaBuffer3D · MeshRenderer3D (PBR + ACES + 3×3 PCF)
+│   ├── assets/                  # rome.assets (caps: []) — glTF 2.0 (.glb) loader (PBR, Parent→Child, smooth normals)
 │   └── audio/                   # rome.audio (caps: []) — 16-voice spatial stereo mixer (`audio.sfx` modal SFX)
 ├── third_party/
 │   └── blood-physics/           # Vendored R3DIANCE/blood-physics v0.4.1 (Box3D, MIT) — core/ + physics3/
 ├── tools/
 │   ├── agent/                   # rome.agent (caps: []) — semantic/ · interactive/ · tests/ (uses official `image`)
 │   └── mcp/                     # rome.mcp (caps: [.Stdio]) — official `mcp` + `mcp.stdio` server adapter
+├── examples/                    # Zero-tools/* single-file consumer examples
+│   ├── pbr_showcase/            # Forward PBR gallery + glTF Parent→Child + GPU normal-map test
+│   ├── physics_audio_3d/        # Box3D tower + launcher + spatial audio + PBR + Frustum3D
+│   ├── sandbox_2d/              # Entities + ChunkedTable + SIMD + single-pass Circles & Sprites
+│   └── siege_3d/                # Complete 3-stage 3D game (PBR, Parent→Child cannon, Box3D, Audio, pkg/ui HUD)
 └── apps/
     ├── demo/                    # {core/, ship/, dev/} — 16 km × 16 km open world (164,000 entities)
     ├── mini/                    # {core/, ship/, dev/} — sector-streaming playable mini-game (`image.decode` sprite)
@@ -97,7 +125,7 @@ rome/
     └── stress3d/                # {core/, ship/} — 3D AVX2 + 32 B BDA + 16T parallel gather stress app
 ```
 
-> Arrows mean "depends on." `blood map --deps` enforces **0 dependency cycles**, zero dependencies from `pkg/*` or `apps/*/ship` to `tools/*`, and clean separation between `2d/` and `3d/` in `pkg/sim`.
+> Arrows mean "depends on." `blood map --deps` enforces **0 dependency cycles**, zero dependencies from `pkg/*`, `examples/*`, or `apps/*/ship` to `tools/*`, and clean separation between `2d/` and `3d/` in `pkg/sim`.
 
 ---
 
@@ -161,7 +189,7 @@ rome/
 ### 1. Verification and Tests
 ```sh
 blood check --all-errors
-blood lint pkg tools apps
+blood lint pkg tools apps examples
 blood map --deps
 blood test --show-output
 blood test --release --show-output
@@ -196,19 +224,24 @@ blood build --release -o release/rome_scene3d_dev apps/scene3d/dev
   - `./release/rome_mini_game` — `WASD` move across sectors, mouse aim + `LMB`/`Space` shoot, Wheel/`Q`/`E` zoom, `ESC` quit.
   - `./release/rome_scene3d` — `WASD`/`QE` free-cam move, mouse look (`Tab` toggles cursor lock), `Space` kick crates (with spatial stereo `audio.sfx`!), `R` reset drop, `ESC` quit.
   - `./release/rome_stress3d` — `Space` doubles live 3D bodies (`4k → ... → 4M+`), `ESC` quit.
+- **Consumer examples (zero `tools/*`, run directly):**
+  - `blood run --release examples/siege_3d` — Playable 3-stage 3D cannon siege game (`PBR` + `Parent → Child` cannon + `Box3D` + spatial `pkg/audio` + `pkg/ui` HUD, `PresentMode.Fifo`).
+  - `blood run --release examples/pbr_showcase` — Forward PBR materials + `Parent → Child` hierarchy.
+  - `blood run --release examples/physics_audio_3d` — Interactive `Box3D` tower + launcher + spatial `pkg/audio` (`PresentMode.Fifo`).
+  - `blood run --release examples/sandbox_2d` — `Entities` + `ChunkedTable` + `parallel` `f32x8.fma` + single-pass `Circles` & `Sprites`.
 - **Autonomous headless dev (`MCP` over `stdio`):**
   `release/rome_mini_dev` (`9` tools), `release/rome_demo_dev` (`10` tools), and `release/rome_scene3d_dev` (`4` tools) speak standard **Model Context Protocol (`MCP`)** over `stdio`, returning compressed `image/png` frames (`image.png_encode`) alongside `structured` `PixelStats` JSON with zero `DISPLAY`/`WAYLAND_DISPLAY`.
 ```sh
 printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"probe","version":"0.1"}}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"capture_frame","arguments":{}}}\n' \
   | env -u DISPLAY -u WAYLAND_DISPLAY ./release/rome_mini_dev
 ```
-*(In `tools/mcp`, `mcp.process.connect` tests run against `release/rome_*_dev` when built and skip cleanly on a fresh clone. `pkg/core`, `pkg/sim`, and `pkg/host` have zero external Blood package dependencies; `package.lock` holds official packages for `pkg/render3d` (`math`), `pkg/assets` (`image`), `pkg/audio` (`math`/`audio`/`audio.sfx`), `apps/mini/ship` (`image`), and `tools/*` (`mcp*`/`jsonrpc`/`image`).)*
+*(In `tools/mcp`, `mcp.process.connect` tests run against `release/rome_*_dev` when built and skip cleanly on a fresh clone. `pkg/core`, `pkg/sim`, and `pkg/host` have zero external Blood package dependencies; `package.lock` holds official packages for `pkg/render3d` (`math`), `pkg/assets` (`image`), `pkg/audio` (`math`/`audio`/`audio.sfx`), `pkg/ui` (`text.font`), `apps/mini/ship` (`image`), `examples/*` (`math`/`image`), and `tools/*` (`mcp*`/`jsonrpc`/`image`).)*
 
 ---
 
 ## Current Status and Roadmap
 
-- **Completed (`v0.1` → `E.2`, `161/161` passing `--release` tests, `0` lint findings on `pkg tools apps`):**
+- **Completed (`v0.1` → `E.4`, `170/170` passing tests in debug+Vulkan Sync Validation and `--release`, `0` lint findings on `pkg tools apps examples`):**
   - `v0.1` (`pkg/core`, `pkg/sim` `2d/`/`3d/`, `pkg/host`, `pkg/render2d`, `apps/demo`, `apps/mini`, `apps/stress`).
   - Phase `A` (`v0.2`): `tools/mcp` (`mcp`/`mcp.stdio`/`image.png_encode`/`image.diff`).
   - Phase `B` (`v0.3`): permanent `pkg/host` contract (`Bindless Set 0`, `BDA`, `PassDesc MRT`), `SpriteRenderer2D`, `image.decode` sprite in `apps/mini`.
@@ -216,8 +249,12 @@ printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion
   - Phase `D` (`v0.5`): `pkg/assets` pure-Blood `glTF 2.0` (`.glb`) loader (`std.json.Cursor` + `image.decode`), `TEX_GEN_MIPS` + `8×` anisotropy, `16 B` BDA frame uniforms, `2048×2048` `3×3 PCF` directional shadow map.
   - Phase `E.1` (`87d01be`): vendored `R3DIANCE/blood-physics v0.4.1` (`core` + `physics3`, `Box3D` MIT) on `Blood 0.0.27`, live falling/stacking `.glb` crates in `apps/scene3d`, verified on `Ryzen 7 7800X3D`.
   - Phase `E.2`: `pkg/audio` (`audio`/`audio.sfx` modal synthesis, `16`-voice spatial stereo mixer) + lock-free `dlopen` `PulseAudio` bridge in `pkg/host/audio` wired to `physics3.events.hits`.
+  - Phase `E.3a` (`52b8a4e`, `0ca45b4`): `BUF_STATIC` pure `DEVICE_LOCAL` VRAM for `MegaBuffer3D`, Forward `Cook-Torrance GGX PBR` (`metallicRoughnessTexture`, `normalTexture`, `ACES` tonemapping packed into existing `80 B` `Instance3D`), glTF `Parent → Child` world matrices, smooth area-weighted normals, and 3 single-file consumer examples in `examples/`.
+  - Phase `E.3b`: `pkg/ui` (`rome.ui`, `caps: []`) over official `text.font` + `SpriteRenderer2D` — analytical anti-aliased TrueType atlas rasterizer, `builtin_5x7` fallback, and zero-alloc `HudRenderer` (single instanced draw call, zero new shaders, zero C edits).
+  - Phase `E.4`: `examples/siege_3d` — playable 3-stage 3D cannon siege game uniting `PBR` + shadows, articulated `Parent → Child` cannon, `Box3D` spheres & fortresses, spatial `pkg/audio`, and zero-alloc `pkg/ui` HUD (`Title`/`Playing`/`StageClear`/`Victory`/`GameOver`) with live GPU + Sync Validation test.
 - **Remaining in Phase `E` (see [ROADMAP.md](./ROADMAP.md)):**
-  - `PBR` (`metallic-roughness` + `normal maps`), `text.font` HUD, `Parent → Child` transforms (e.g. `.Wheel` vehicle), `Animation/Skinning`, `mmap`/`LRU`/`Slab`, `GPU Compute Culling`, `DrawIndirect`.
+  - `E.5`: `Animation / Skinning` + `pkg/host` memory sub-allocator.
+  - Deferred until justified by measurements: `mmap`/`LRU`/`Slab`, `GPU Compute Culling`, `DrawIndirect`.
 
 ---
 
