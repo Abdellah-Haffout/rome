@@ -1,0 +1,191 @@
+namespace rome.render2d
+
+// ============================================================================
+// Pure-Blood 2D Instanced Circle Renderer (`pkg/render2d`, `caps: []`)
+// Built 100% on top of `rome.host` generic Vulkan 1.3 RHI — ZERO C edits!
+// Single-staging-buffer design: callers push `(x, y, radius, rgba)` directly
+// into `staging_words: Vec<u32>` (eliminates intermediate `Vec<Instance2D>`!).
+// ============================================================================
+
+/// Default maximum instanced circles per frame (`262,144 * 16 B = 4 MiB`).
+pub const MAX_INSTANCES: u64 = 262144u64
+
+@inline
+pub fn pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
+/// 2D Floating-Origin camera (`f64` world center for sub-millimeter precision across 16+ km).
+@derive(Copy, Eq, Show)
+pub struct Camera2D {
+    pub x: f64,
+    pub y: f64,
+    pub half_height: f32,
+}
+
+/// Reusable 2D instanced SDF circle renderer (`staging_words` -> ReBAR memcpy, zero `Vec<Instance2D>` copy).
+pub struct CircleRenderer2D {
+    pub pipeline: rome.host.PipelineHandle,
+    pub inst_buf: rome.host.BufferHandle,
+    pub max_instances: u64,
+    pub queued: u64,
+    pub staging_words: Vec<u32>,
+}
+
+/// Allocates CPU staging only (for headless CPU tests/benchmarks before attaching a GPU surface).
+pub fn CircleRenderer2D.detached(max_instances: u64) -> CircleRenderer2D {
+    let cap: u64 = if max_instances == 0u64 { 1024u64 } else { max_instances }
+    CircleRenderer2D {
+        pipeline: rome.host.PipelineHandle { id: 0u32 },
+        inst_buf: rome.host.BufferHandle { id: 0u32 },
+        max_instances: cap,
+        queued: 0u64,
+        staging_words: Vec.filled<u32>(cap * 4u64, 0u32),
+    }
+}
+
+/// Attaches GPU pipeline and per-frame ReBAR buffer to a detached `CircleRenderer2D`.
+pub fn CircleRenderer2D.attach_gpu(
+    mut r: CircleRenderer2D,
+    surf: rome.host.SurfaceHandle,
+) needs { rome.host.Gfx } fails { rome.host.Error } {
+    let bindings: [rome.host.VertexBinding; 1] = [
+        rome.host.VertexBinding {
+            binding: 0u32,
+            stride: 16u32,
+            input_rate: rome.host.RATE_INSTANCE,
+        },
+    ]
+    let attrs: [rome.host.VertexAttr; 3] = [
+        rome.host.VertexAttr { location: 0u32, binding: 0u32, format: rome.host.FMT_VEC2, offset: 0u32 },
+        rome.host.VertexAttr { location: 1u32, binding: 0u32, format: rome.host.FMT_F32, offset: 8u32 },
+        rome.host.VertexAttr { location: 2u32, binding: 0u32, format: rome.host.FMT_U32, offset: 12u32 },
+    ]
+    let config = rome.host.PipelineConfig {
+        topology: rome.host.TOPO_TRIANGLES,
+        blend_mode: rome.host.BLEND_ALPHA,
+        cull_mode: rome.host.CULL_NONE,
+        depth_test: 0u32,
+        depth_write: 0u32,
+        depth_compare: rome.host.DEPTH_CMP_GREATER_OR_EQUAL,
+        front_face: rome.host.FRONT_FACE_CCW,
+        polygon_mode: rome.host.POLY_FILL,
+        push_constant_size: 16u32,
+    }
+    let pipeline = rome.host.Gfx.create_pipeline(
+        surf,
+        INST2D_VERT_SPV,
+        INST2D_FRAG_SPV,
+        bindings,
+        attrs,
+        config,
+    )?
+    let inst_buf = rome.host.Gfx.create_buffer(
+        surf,
+        r.max_instances * 16u64,
+        rome.host.BUF_VERTEX | rome.host.BUF_PER_FRAME,
+    )?
+    r.pipeline = pipeline
+    r.inst_buf = inst_buf
+}
+
+/// Convenience constructor: allocates staging and creates GPU resources immediately.
+pub fn CircleRenderer2D.create(
+    surf: rome.host.SurfaceHandle,
+    max_instances: u64,
+) -> CircleRenderer2D needs { rome.host.Gfx } fails { rome.host.Error } {
+    let r = CircleRenderer2D.detached(max_instances)
+    r.attach_gpu(surf)?
+    r
+}
+
+/// Schedules deferred destruction of GPU resources (zero `vkDeviceWaitIdle` stall!).
+pub fn CircleRenderer2D.destroy(mut r: CircleRenderer2D, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
+    rome.host.Gfx.destroy_pipeline(surf, r.pipeline)
+    rome.host.Gfx.destroy_buffer(surf, r.inst_buf)
+    r.pipeline = rome.host.PipelineHandle { id: 0u32 }
+    r.inst_buf = rome.host.BufferHandle { id: 0u32 }
+    r.queued = 0u64
+}
+
+/// Resets queued count to zero without releasing pre-allocated memory (`0 allocs / 0 copies`).
+@inline
+pub fn CircleRenderer2D.clear(mut r: CircleRenderer2D) {
+    r.queued = 0u64
+}
+
+/// Writes one circle directly into the contiguous GPU staging words (`0 allocs / 0 copies`).
+@inline
+pub fn CircleRenderer2D.push(mut r: CircleRenderer2D, x: f32, y: f32, radius: f32, rgba: u32) {
+    let q: u64 = r.queued
+    let base: u64 = q << 2u64
+    if q < r.max_instances && base + 4u64 <= r.staging_words.len() {
+        r.staging_words[base] = std.f32.to_bits(x)
+        r.staging_words[base + 1u64] = std.f32.to_bits(y)
+        r.staging_words[base + 2u64] = std.f32.to_bits(radius)
+        r.staging_words[base + 3u64] = rgba
+        r.queued = q + 1u64
+    }
+}
+
+/// Writes one circle directly into a raw pre-filled staging `Vec<u32>` (for disjoint `[access]` closures).
+@inline
+pub fn push_circle_word(
+    mut words: Vec<u32>,
+    mut queued: u64,
+    max_instances: u64,
+    x: f32,
+    y: f32,
+    radius: f32,
+    rgba: u32,
+) {
+    let base: u64 = queued << 2u64
+    if queued < max_instances && base + 4u64 <= words.len() {
+        words[base] = std.f32.to_bits(x)
+        words[base + 1u64] = std.f32.to_bits(y)
+        words[base + 2u64] = std.f32.to_bits(radius)
+        words[base + 3u64] = rgba
+        queued = queued.wrapping_add(1u64)
+    }
+}
+
+/// Number of queued circles in the staging buffer.
+@inline
+pub fn CircleRenderer2D.queued_count(r: CircleRenderer2D) -> u64 {
+    r.queued
+}
+
+/// Uploads queued staging words directly to ReBAR and submits one frame (present or RGBA8 readback).
+pub fn CircleRenderer2D.submit_queued(
+    r: CircleRenderer2D,
+    surf: rome.host.SurfaceHandle,
+    clear: rome.host.ClearColor,
+    inv_half_w: f32,
+    inv_half_h: f32,
+    min_world_r: f32,
+    mut out_rgba: [u8],
+) -> i32 needs { rome.host.Gfx } fails { rome.host.Error } {
+    let st = rome.host.Gfx.begin_frame(surf)?
+    if st != 0i32 {
+        return st
+    }
+    let count: u64 = r.queued
+    if count > 0u64 {
+        let words_view = r.staging_words.view_of()[0u64..(count << 2u64)]
+        let _ = rome.host.Gfx.upload_buffer_u32(surf, r.inst_buf, 0u64, words_view)?
+    }
+    let _ = rome.host.Gfx.begin_pass(surf, clear, 0.0f32, rome.host.CLEAR_COLOR)?
+    if count > 0u64 {
+        rome.host.Gfx.bind_pipeline(surf, r.pipeline)
+        let push_cam: [f32; 4] = [inv_half_w, inv_half_h, min_world_r, 0.0f32]
+        rome.host.Gfx.push_constants_f32(surf, 0u32, push_cam)
+        rome.host.Gfx.bind_vertex_buffer(surf, 0u32, r.inst_buf, 0u64)
+        rome.host.Gfx.draw(surf, 6u32, count.to_u32(), 0u32, 0u32)
+    }
+    rome.host.Gfx.end_pass(surf)
+    if out_rgba.len() > 0u64 {
+        rome.host.Gfx.end_frame_readback(surf, mut out_rgba)?
+    } else {
+        rome.host.Gfx.end_frame(surf)?
+    }
+}

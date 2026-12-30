@@ -9,6 +9,7 @@ pub service Gfx {
     fn open_offscreen(width: u32, height: u32) -> SurfaceHandle fails { Error }
     fn open_offscreen_depth(width: u32, height: u32, enable_depth: bool) -> SurfaceHandle fails { Error }
     fn close(handle: SurfaceHandle)
+    fn set_cursor_locked(handle: SurfaceHandle, locked: bool)
     fn poll(handle: SurfaceHandle) -> PollState
     fn gpu_info(handle: SurfaceHandle) -> GpuInfo
 
@@ -31,7 +32,7 @@ pub service Gfx {
     ) -> PipelineHandle fails { Error }
     fn destroy_pipeline(handle: SurfaceHandle, pipe: PipelineHandle)
 
-    // Generic RHI: Unified Frame / Pass / Draw
+    // Generic RHI: Unified Frame / Multi-Pass / Viewport / Scissor / Draw
     fn begin_frame(handle: SurfaceHandle) -> i32 fails { Error }
     fn begin_pass(
         handle: SurfaceHandle,
@@ -39,6 +40,16 @@ pub service Gfx {
         clear_depth: f32,
         clear_flags: u32,
     ) -> i32 fails { Error }
+    fn set_viewport(
+        handle: SurfaceHandle,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        min_depth: f32,
+        max_depth: f32,
+    )
+    fn set_scissor(handle: SurfaceHandle, x: i32, y: i32, width: u32, height: u32)
     fn bind_pipeline(handle: SurfaceHandle, pipe: PipelineHandle)
     fn push_constants_bytes(handle: SurfaceHandle, offset: u32, data: [u8])
     fn push_constants_f32(handle: SurfaceHandle, offset: u32, data: [f32])
@@ -69,7 +80,7 @@ pub fn clear_present(handle: SurfaceHandle, color: ClearColor) -> i32 needs { Gf
     if st != 0i32 {
         return st
     }
-    let _ = Gfx.begin_pass(handle, color, 1.0f32, CLEAR_COLOR)?
+    let _ = Gfx.begin_pass(handle, color, 0.0f32, CLEAR_COLOR)?
     Gfx.end_pass(handle)
     Gfx.end_frame(handle)?
 }
@@ -114,16 +125,24 @@ pub layer NativeGfx: Gfx needs { GfxSys } {
         }
     }
 
+    fn set_cursor_locked(handle: SurfaceHandle, locked: bool) {
+        if handle.raw != 0u64 {
+            let flag: u32 = if locked { 1u32 } else { 0u32 }
+            GfxSys.set_cursor_locked(handle.raw, flag)
+        }
+    }
+
     fn poll(handle: SurfaceHandle) -> PollState {
         let fb_w: u32 = 0u32
         let fb_h: u32 = 0u32
         let mx: f64 = 0.0f64
         let my: f64 = 0.0f64
+        let mdx: f64 = 0.0f64
+        let mdy: f64 = 0.0f64
         let ndc_x: f32 = 0.0f32
         let ndc_y: f32 = 0.0f32
         let sy: f64 = 0.0f64
         let mb: u32 = 0u32
-        let kb: u32 = 0u32
         let kw: [u64; 8] = [0u64; 8]
         let alive = GfxSys.poll_events(
             handle.raw,
@@ -131,11 +150,12 @@ pub layer NativeGfx: Gfx needs { GfxSys } {
             mut fb_h,
             mut mx,
             mut my,
+            mut mdx,
+            mut mdy,
             mut ndc_x,
             mut ndc_y,
             mut sy,
             mut mb,
-            mut kb,
             mut kw,
         )
         PollState {
@@ -144,11 +164,12 @@ pub layer NativeGfx: Gfx needs { GfxSys } {
             fb_height: fb_h,
             mouse_x: mx,
             mouse_y: my,
+            mouse_dx: mdx,
+            mouse_dy: mdy,
             mouse_ndc_x: ndc_x,
             mouse_ndc_y: ndc_y,
             scroll_y: sy,
             mouse_buttons: mb,
-            key_bits: kb,
             key_words: kw,
         }
     }
@@ -290,6 +311,22 @@ pub layer NativeGfx: Gfx needs { GfxSys } {
         rc
     }
 
+    fn set_viewport(
+        handle: SurfaceHandle,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        min_depth: f32,
+        max_depth: f32,
+    ) {
+        GfxSys.set_viewport(handle.raw, x, y, width, height, min_depth, max_depth)
+    }
+
+    fn set_scissor(handle: SurfaceHandle, x: i32, y: i32, width: u32, height: u32) {
+        GfxSys.set_scissor(handle.raw, x, y, width, height)
+    }
+
     fn bind_pipeline(handle: SurfaceHandle, pipe: PipelineHandle) {
         GfxSys.bind_pipeline(handle.raw, pipe.id)
     }
@@ -366,6 +403,7 @@ pub layer HeadlessGfx: Gfx {
     }
 
     fn close(_handle: SurfaceHandle) {}
+    fn set_cursor_locked(_handle: SurfaceHandle, _locked: bool) {}
 
     fn poll(handle: SurfaceHandle) -> PollState {
         let ps = PollState.empty_open(1280u32, 720u32)
@@ -419,6 +457,8 @@ pub layer HeadlessGfx: Gfx {
 
     fn begin_frame(_handle: SurfaceHandle) -> i32 fails { Error } { 0i32 }
     fn begin_pass(_handle: SurfaceHandle, _clear: ClearColor, _clear_depth: f32, _clear_flags: u32) -> i32 fails { Error } { 0i32 }
+    fn set_viewport(_handle: SurfaceHandle, _x: f32, _y: f32, _width: f32, _height: f32, _min_depth: f32, _max_depth: f32) {}
+    fn set_scissor(_handle: SurfaceHandle, _x: i32, _y: i32, _width: u32, _height: u32) {}
     fn bind_pipeline(_handle: SurfaceHandle, _pipe: PipelineHandle) {}
     fn push_constants_bytes(_handle: SurfaceHandle, _offset: u32, _data: [u8]) {}
     fn push_constants_f32(_handle: SurfaceHandle, _offset: u32, _data: [f32]) {}

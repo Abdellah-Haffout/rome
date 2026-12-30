@@ -6,8 +6,8 @@ priv fn guarded_mini_tick(mut w: rome.mini.core.MiniWorld, inp: rome.mini.core.P
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn guarded_mini_gather(w: rome.mini.core.MiniWorld, mut out: Vec<rome.host.Instance2D>) -> u64 {
-    gather_mini_instances(w, 0.5f32, 16.0f32 / 9.0f32, 32.0f32, 5.0f32, 0.0f32, mut out)
+priv fn guarded_mini_gather(w: rome.mini.core.MiniWorld, mut r2d: rome.render2d.CircleRenderer2D) -> u64 {
+    gather_mini_instances(w, 0.5f32, 16.0f32 / 9.0f32, 32.0f32, 5.0f32, 0.0f32, mut r2d)
 }
 
 test "mini edge case #1: spawn initializes prev_lx/prev_ly = lx/ly (zero teleport from origin)" {
@@ -89,7 +89,7 @@ test "mini edge case #3: swap_remove moves prev_lx/prev_ly atomically with swapp
 test "mini combat + sector crossing + streaming + zero-alloc steady tick & gather + InputLog bit-exact replay" {
     let w_live = rome.mini.core.MiniWorld.new(777u64)?
     let log = rome.core.InputLog.with_capacity(512u64, 16384u64)
-    let out = Vec.with_capacity<rome.host.Instance2D>(4096u64)
+    let out = rome.render2d.CircleRenderer2D.detached(4096u64)
     let pbuf: [u8; 12] = [0u8; 12]
 
     let _ = w_live.spawn_chaser(rome.sim.sector.Pos2D.new(0i32, 0i32, 46.0f32, 32.0f32), 2i32)
@@ -158,7 +158,7 @@ test "mini live Vulkan smoke: runs playable mini-game frames on GPU (skips headl
                 enable_depth: false,
             }
             let surf = rome.host.Gfx.open(config)?
-            let r2d = rome.host.CircleRenderer2D.create(surf, 4096u64)?
+            app.r2d.attach_gpu(surf)?
             let best_sim_us: u32 = 999999u32
             let best_gather_us: u32 = 999999u32
             let best_present_us: u32 = 999999u32
@@ -166,7 +166,7 @@ test "mini live Vulkan smoke: runs playable mini-game frames on GPU (skips headl
             for _f in 0u64..10u64 {
                 let ps = rome.host.Gfx.poll(surf)
                 if !ps.open { break }
-                let st = app.step_and_render(surf, mut r2d, ps, rome.mini.core.FIXED_DT_NS)?
+                let st = app.step_and_render(surf, ps, rome.mini.core.FIXED_DT_NS)?
                 last_vis = st.visible_instances
                 if st.sim_us < best_sim_us { best_sim_us = st.sim_us }
                 if st.gather_us < best_gather_us { best_gather_us = st.gather_us }
@@ -178,7 +178,7 @@ test "mini live Vulkan smoke: runs playable mini-game frames on GPU (skips headl
                 )
             }
             assert last_vis > 10u32
-            r2d.destroy(surf)
+            app.r2d.destroy(surf)
             rome.host.Gfx.close(surf)
         }
     }

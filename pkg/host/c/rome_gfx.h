@@ -9,23 +9,11 @@ extern "C" {
 #endif
 
 // ============================================================================
-// Platform Input & Surface Constants (Dimension-Agnostic, Zero Game Schema)
+// Pure Hardware Bridge Constants (Zero Game Keys, Zero 2D/3D Game Schema)
 // ============================================================================
 
-// Full keyboard bitset size: 8 * 64 = 512 keys (covers all GLFW_KEY_* 0..348).
+// Full keyboard raw bitset size: 8 * 64 = 512 keys (covers all GLFW_KEY_* 0..348).
 #define ROME_KEY_WORDS 8u
-
-// Legacy compact key bitflags populated alongside full 512-key bitset.
-#define ROME_KEY_W      (1u << 0)
-#define ROME_KEY_A      (1u << 1)
-#define ROME_KEY_S      (1u << 2)
-#define ROME_KEY_D      (1u << 3)
-#define ROME_KEY_SPACE  (1u << 4)
-#define ROME_KEY_ESC    (1u << 5)
-#define ROME_KEY_Q      (1u << 6)
-#define ROME_KEY_E      (1u << 7)
-#define ROME_KEY_PLUS   (1u << 8)
-#define ROME_KEY_MINUS  (1u << 9)
 
 // Mouse button bitflags.
 #define ROME_MOUSE_LEFT   (1u << 0)
@@ -36,10 +24,6 @@ extern "C" {
 #define ROME_PRESENT_FIFO      0u
 #define ROME_PRESENT_MAILBOX   1u
 #define ROME_PRESENT_IMMEDIATE 2u
-
-// ============================================================================
-// Generic Vulkan 1.3 RHI Constants & Flat C ABI Descriptors
-// ============================================================================
 
 // Buffer usage bitflags.
 #define ROME_BUF_VERTEX    (1u << 0)
@@ -75,6 +59,25 @@ extern "C" {
 #define ROME_CULL_BACK  1u
 #define ROME_CULL_FRONT 2u
 
+// Depth compare op (matches VkCompareOp values 0..7; Reverse-Z uses GREATER_OR_EQUAL = 6).
+#define ROME_DEPTH_CMP_NEVER            0u
+#define ROME_DEPTH_CMP_LESS             1u
+#define ROME_DEPTH_CMP_EQUAL            2u
+#define ROME_DEPTH_CMP_LESS_OR_EQUAL    3u
+#define ROME_DEPTH_CMP_GREATER          4u
+#define ROME_DEPTH_CMP_NOT_EQUAL        5u
+#define ROME_DEPTH_CMP_GREATER_OR_EQUAL 6u
+#define ROME_DEPTH_CMP_ALWAYS           7u
+
+// Front face winding (default engine contract: Right-Handed +Y Up + Y-flip in P -> CCW).
+#define ROME_FRONT_FACE_CCW 0u
+#define ROME_FRONT_FACE_CW  1u
+
+// Rasterizer polygon mode.
+#define ROME_POLY_FILL  0u
+#define ROME_POLY_LINE  1u
+#define ROME_POLY_POINT 2u
+
 // Pass clear flags.
 #define ROME_CLEAR_COLOR (1u << 0)
 #define ROME_CLEAR_DEPTH (1u << 1)
@@ -104,11 +107,14 @@ typedef struct RomePipelineConfig {
     uint32_t cull_mode;
     uint32_t depth_test;
     uint32_t depth_write;
+    uint32_t depth_compare;
+    uint32_t front_face;
+    uint32_t polygon_mode;
     uint32_t push_constant_size;
 } RomePipelineConfig;
 
 // ============================================================================
-// Surface Lifecycle, Input & Hardware Inspection
+// Surface Lifecycle, Raw Input & Hardware Inspection
 // ============================================================================
 
 int32_t rome_gfx_has_display(void);
@@ -130,17 +136,20 @@ uint64_t rome_gfx_open_offscreen(
 
 void rome_gfx_close(uint64_t handle);
 
+void rome_gfx_set_cursor_locked(uint64_t handle, uint32_t locked);
+
 int32_t rome_gfx_poll_events(
     uint64_t handle,
     uint32_t *out_fb_w,
     uint32_t *out_fb_h,
     double *out_mouse_x,
     double *out_mouse_y,
+    double *out_mouse_dx,
+    double *out_mouse_dy,
     float *out_mouse_ndc_x,
     float *out_mouse_ndc_y,
     double *out_scroll_y,
     uint32_t *out_mouse_buttons,
-    uint32_t *out_key_bits,
     uint64_t *out_key_words,
     size_t out_key_words_len
 );
@@ -158,7 +167,7 @@ uint64_t rome_gfx_device_info(
 uint64_t rome_gfx_probe_soa_ptr(const float *xs, const float *ys, uint64_t count);
 
 // ============================================================================
-// Generic Vulkan 1.3 RHI (Buffers, Dynamic Pipelines, Passes & Draw)
+// Generic Vulkan 1.3 RHI (Buffers, Dynamic Pipelines, Passes, Deferred Free)
 // ============================================================================
 
 uint32_t rome_gfx_create_buffer(uint64_t handle, uint64_t byte_size, uint32_t usage_flags);
@@ -196,6 +205,24 @@ int32_t rome_gfx_begin_pass(
     float clear_a,
     float clear_depth,
     uint32_t clear_flags
+);
+
+void rome_gfx_set_viewport(
+    uint64_t handle,
+    float x,
+    float y,
+    float width,
+    float height,
+    float min_depth,
+    float max_depth
+);
+
+void rome_gfx_set_scissor(
+    uint64_t handle,
+    int32_t x,
+    int32_t y,
+    uint32_t width,
+    uint32_t height
 );
 
 void rome_gfx_bind_pipeline(uint64_t handle, uint32_t pipe_id);

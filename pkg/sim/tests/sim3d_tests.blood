@@ -14,7 +14,7 @@ priv struct TestWorld3D {
     pts: TestPt3D.SoA,
 }
 
-impl rome.sim.grid3d.Spatial3DView for TestWorld3D {
+impl rome.sim.Spatial3DView for TestWorld3D {
     fn bounds_3d(w: Self, loc: rome.core.Location) -> Bounds3D {
         let v = w.pts.view_of()
         let row = loc.row.to_u64()

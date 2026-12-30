@@ -362,75 +362,158 @@ pub fn encode_rgba_png(rgba: [u8], width: u32, height: u32, mut out: Vec<u8>) ->
 }
 
 // ============================================================================
-// VirtualInput — Headless Mouse/Key/Scroll Simulation (Matches `rome.host` Bits)
+// VirtualInput — Headless 512-key + Mouse Delta + Cursor Lock Simulation
+// (`tools/agent`, `caps: []` — mirrors `rome.host.PollState` with ZERO dep!)
 // ============================================================================
 
-pub const VKEY_W: u32 = 1u32 << 0u32
-pub const VKEY_A: u32 = 1u32 << 1u32
-pub const VKEY_S: u32 = 1u32 << 2u32
-pub const VKEY_D: u32 = 1u32 << 3u32
-pub const VKEY_SPACE: u32 = 1u32 << 4u32
-pub const VKEY_ESC: u32 = 1u32 << 5u32
-pub const VKEY_Q: u32 = 1u32 << 6u32
-pub const VKEY_E: u32 = 1u32 << 7u32
-pub const VKEY_PLUS: u32 = 1u32 << 8u32
-pub const VKEY_MINUS: u32 = 1u32 << 9u32
+pub const VKEY_CODE_SPACE: u32 = 32u32
+pub const VKEY_CODE_MINUS: u32 = 45u32
+pub const VKEY_CODE_0: u32 = 48u32
+pub const VKEY_CODE_1: u32 = 49u32
+pub const VKEY_CODE_2: u32 = 50u32
+pub const VKEY_CODE_3: u32 = 51u32
+pub const VKEY_CODE_4: u32 = 52u32
+pub const VKEY_CODE_5: u32 = 53u32
+pub const VKEY_CODE_6: u32 = 54u32
+pub const VKEY_CODE_7: u32 = 55u32
+pub const VKEY_CODE_8: u32 = 56u32
+pub const VKEY_CODE_9: u32 = 57u32
+pub const VKEY_CODE_EQUAL: u32 = 61u32
+pub const VKEY_CODE_A: u32 = 65u32
+pub const VKEY_CODE_B: u32 = 66u32
+pub const VKEY_CODE_C: u32 = 67u32
+pub const VKEY_CODE_D: u32 = 68u32
+pub const VKEY_CODE_E: u32 = 69u32
+pub const VKEY_CODE_F: u32 = 70u32
+pub const VKEY_CODE_G: u32 = 71u32
+pub const VKEY_CODE_H: u32 = 72u32
+pub const VKEY_CODE_I: u32 = 73u32
+pub const VKEY_CODE_J: u32 = 74u32
+pub const VKEY_CODE_K: u32 = 75u32
+pub const VKEY_CODE_L: u32 = 76u32
+pub const VKEY_CODE_M: u32 = 77u32
+pub const VKEY_CODE_N: u32 = 78u32
+pub const VKEY_CODE_O: u32 = 79u32
+pub const VKEY_CODE_P: u32 = 80u32
+pub const VKEY_CODE_Q: u32 = 81u32
+pub const VKEY_CODE_R: u32 = 82u32
+pub const VKEY_CODE_S: u32 = 83u32
+pub const VKEY_CODE_T: u32 = 84u32
+pub const VKEY_CODE_U: u32 = 85u32
+pub const VKEY_CODE_V: u32 = 86u32
+pub const VKEY_CODE_W: u32 = 87u32
+pub const VKEY_CODE_X: u32 = 88u32
+pub const VKEY_CODE_Y: u32 = 89u32
+pub const VKEY_CODE_Z: u32 = 90u32
+pub const VKEY_CODE_ESCAPE: u32 = 256u32
+pub const VKEY_CODE_ENTER: u32 = 257u32
+pub const VKEY_CODE_TAB: u32 = 258u32
+pub const VKEY_CODE_BACKSPACE: u32 = 259u32
+pub const VKEY_CODE_RIGHT: u32 = 262u32
+pub const VKEY_CODE_LEFT: u32 = 263u32
+pub const VKEY_CODE_DOWN: u32 = 264u32
+pub const VKEY_CODE_UP: u32 = 265u32
+pub const VKEY_CODE_LEFT_SHIFT: u32 = 340u32
+pub const VKEY_CODE_LEFT_CTRL: u32 = 341u32
+pub const VKEY_CODE_LEFT_ALT: u32 = 342u32
 
 pub const VMOUSE_LEFT: u32 = 1u32 << 0u32
 pub const VMOUSE_RIGHT: u32 = 1u32 << 1u32
 pub const VMOUSE_MIDDLE: u32 = 1u32 << 2u32
 
-/// Agent-injected raw input state converted directly into `PollState` / `InputLog` in dev wrappers.
-@derive(Copy, Eq, Show, std.Json)
+/// Agent-injected raw input state mirroring `rome.host.PollState` (512 keys + mouse delta + lock).
+/// Uses `Vec<u64>` (8 words) on the cold JSON edge so `@derive(std.Json)` works natively in Blood `0.0.26`.
+@derive(Eq, Show, std.Json)
 pub struct VirtualInput {
-    pub key_bits: u32,
+    pub key_words: Vec<u64>,
     pub mouse_ndc_x: f32,
     pub mouse_ndc_y: f32,
+    pub mouse_dx: f64,
+    pub mouse_dy: f64,
+    pub cursor_locked: bool,
     pub mouse_buttons: u32,
     pub scroll_y: f64,
 }
 
 pub fn VirtualInput.idle() -> VirtualInput {
     VirtualInput {
-        key_bits: 0u32,
+        key_words: Vec.filled<u64>(8u64, 0u64),
         mouse_ndc_x: 0.0f32,
         mouse_ndc_y: 0.0f32,
+        mouse_dx: 0.0f64,
+        mouse_dy: 0.0f64,
+        cursor_locked: false,
         mouse_buttons: 0u32,
         scroll_y: 0.0f64,
     }
 }
 
-priv fn match_key_token(tok: str) -> u32 {
-    if tok == "W" || tok == "w" {
-        VKEY_W
-    } else if tok == "A" || tok == "a" {
-        VKEY_A
-    } else if tok == "S" || tok == "s" {
-        VKEY_S
-    } else if tok == "D" || tok == "d" {
-        VKEY_D
-    } else if tok == "SPACE" || tok == "space" {
-        VKEY_SPACE
-    } else if tok == "ESC" || tok == "esc" {
-        VKEY_ESC
-    } else if tok == "Q" || tok == "q" {
-        VKEY_Q
-    } else if tok == "E" || tok == "e" {
-        VKEY_E
-    } else if tok == "PLUS" || tok == "plus" || tok == "+" {
-        VKEY_PLUS
-    } else if tok == "MINUS" || tok == "minus" || tok == "-" {
-        VKEY_MINUS
-    } else {
-        0u32
+@inline
+pub fn VirtualInput.is_key_down(vi: VirtualInput, key_code: u32) -> bool {
+    if key_code >= 512u32 {
+        return false
+    }
+    let word: u64 = (key_code >> 6u32).to_u64()
+    if word >= vi.key_words.len() {
+        return false
+    }
+    let bit: u64 = (key_code & 63u32).to_u64()
+    (vi.key_words[word] & (1u64 << bit)) != 0u64
+}
+
+@inline
+pub fn VirtualInput.set_key_down(mut vi: VirtualInput, key_code: u32) {
+    if key_code < 512u32 {
+        let word: u64 = (key_code >> 6u32).to_u64()
+        if word < vi.key_words.len() {
+            let bit: u64 = (key_code & 63u32).to_u64()
+            vi.key_words[word] = vi.key_words[word] | (1u64 << bit)
+        }
     }
 }
 
-/// Parses comma- or space-separated key names (e.g. `"W,D,SPACE"`) into a `VKEY_*` bitmask.
-pub fn parse_key_bits(names: str) -> u32 {
+priv fn match_key_code(tok: str) -> Option<u32> {
+    if tok == "W" || tok == "w" { .Some(VKEY_CODE_W) }
+    else if tok == "A" || tok == "a" { .Some(VKEY_CODE_A) }
+    else if tok == "S" || tok == "s" { .Some(VKEY_CODE_S) }
+    else if tok == "D" || tok == "d" { .Some(VKEY_CODE_D) }
+    else if tok == "Q" || tok == "q" { .Some(VKEY_CODE_Q) }
+    else if tok == "E" || tok == "e" { .Some(VKEY_CODE_E) }
+    else if tok == "R" || tok == "r" { .Some(VKEY_CODE_R) }
+    else if tok == "F" || tok == "f" { .Some(VKEY_CODE_F) }
+    else if tok == "C" || tok == "c" { .Some(VKEY_CODE_C) }
+    else if tok == "Z" || tok == "z" { .Some(VKEY_CODE_Z) }
+    else if tok == "SPACE" || tok == "space" { .Some(VKEY_CODE_SPACE) }
+    else if tok == "ESC" || tok == "esc" { .Some(VKEY_CODE_ESCAPE) }
+    else if tok == "ENTER" || tok == "enter" { .Some(VKEY_CODE_ENTER) }
+    else if tok == "TAB" || tok == "tab" { .Some(VKEY_CODE_TAB) }
+    else if tok == "SHIFT" || tok == "shift" || tok == "LSHIFT" { .Some(VKEY_CODE_LEFT_SHIFT) }
+    else if tok == "CTRL" || tok == "ctrl" || tok == "LCTRL" { .Some(VKEY_CODE_LEFT_CTRL) }
+    else if tok == "ALT" || tok == "alt" || tok == "LALT" { .Some(VKEY_CODE_LEFT_ALT) }
+    else if tok == "UP" || tok == "up" { .Some(VKEY_CODE_UP) }
+    else if tok == "DOWN" || tok == "down" { .Some(VKEY_CODE_DOWN) }
+    else if tok == "LEFT" || tok == "left" { .Some(VKEY_CODE_LEFT) }
+    else if tok == "RIGHT" || tok == "right" { .Some(VKEY_CODE_RIGHT) }
+    else if tok == "PLUS" || tok == "plus" || tok == "+" || tok == "=" { .Some(VKEY_CODE_EQUAL) }
+    else if tok == "MINUS" || tok == "minus" || tok == "-" { .Some(VKEY_CODE_MINUS) }
+    else if tok == "0" { .Some(VKEY_CODE_0) }
+    else if tok == "1" { .Some(VKEY_CODE_1) }
+    else if tok == "2" { .Some(VKEY_CODE_2) }
+    else if tok == "3" { .Some(VKEY_CODE_3) }
+    else if tok == "4" { .Some(VKEY_CODE_4) }
+    else if tok == "5" { .Some(VKEY_CODE_5) }
+    else if tok == "6" { .Some(VKEY_CODE_6) }
+    else if tok == "7" { .Some(VKEY_CODE_7) }
+    else if tok == "8" { .Some(VKEY_CODE_8) }
+    else if tok == "9" { .Some(VKEY_CODE_9) }
+    else { .None }
+}
+
+/// Parses comma- or space-separated key names (e.g. `"W,D,SPACE,SHIFT"`) into an 8-word 512-key bitset.
+pub fn parse_key_words(names: str) -> Vec<u64> {
+    let words: Vec<u64> = Vec.filled<u64>(8u64, 0u64)
     let raw: [u8] = names
     let n: u64 = raw.len()
-    let bits: u32 = 0u32
     let start: u64 = 0u64
     let i: u64 = 0u64
     while i <= n {
@@ -438,13 +521,19 @@ pub fn parse_key_bits(names: str) -> u32 {
         if is_sep {
             if i > start {
                 let tok = std.text.from_utf8_lossy(raw[start..i])
-                bits = bits | match_key_token(tok)
+                if match_key_code(tok) is .Some(code) {
+                    if code < 512u32 {
+                        let w: u64 = (code >> 6u32).to_u64()
+                        let b: u64 = (code & 63u32).to_u64()
+                        words[w] = words[w] | (1u64 << b)
+                    }
+                }
             }
             start = i + 1u64
         }
         i = i + 1u64
     }
-    bits
+    words
 }
 
 // ============================================================================

@@ -261,16 +261,24 @@ test "visual CRC-32, Adler-32, PixelStats, pure-Blood PNG encoder, VirtualInput,
     assert pv[n - 8u64] == 73u8 && pv[n - 7u64] == 69u8 && pv[n - 6u64] == 78u8 && pv[n - 5u64] == 68u8
     assert pv[n - 4u64] == 0xAEu8 && pv[n - 3u64] == 0x42u8 && pv[n - 2u64] == 0x60u8 && pv[n - 1u64] == 0x82u8
 
-    // 4) VirtualInput key parser + JSON round-trip + DebugOverlay ring builder
-    let kb = parse_key_bits("W,D,SPACE,+")
-    assert kb == (VKEY_W | VKEY_D | VKEY_SPACE | VKEY_PLUS)
+    // 4) VirtualInput 512-key parser + mouse delta + JSON round-trip + DebugOverlay ring builder
+    let kw = parse_key_words("W,D,SPACE,SHIFT,+")
     let vi = VirtualInput {
-        key_bits: kb,
+        key_words: kw,
         mouse_ndc_x: 0.5f32,
         mouse_ndc_y: -0.25f32,
+        mouse_dx: 12.5f64,
+        mouse_dy: -3.25f64,
+        cursor_locked: true,
         mouse_buttons: VMOUSE_LEFT,
         scroll_y: 1.0f64,
     }
+    assert vi.is_key_down(VKEY_CODE_W)
+    assert vi.is_key_down(VKEY_CODE_D)
+    assert vi.is_key_down(VKEY_CODE_SPACE)
+    assert vi.is_key_down(VKEY_CODE_LEFT_SHIFT)
+    assert vi.is_key_down(VKEY_CODE_EQUAL)
+    assert !vi.is_key_down(VKEY_CODE_ESCAPE)
     let vj = std.json.encode(vi)
     let vi2: VirtualInput = std.json.decode(vj)?
     assert vi2 == vi

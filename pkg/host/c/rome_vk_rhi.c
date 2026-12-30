@@ -4,6 +4,82 @@
 #include <string.h>
 
 // ============================================================================
+// Deferred Free Queue (Zero `vkDeviceWaitIdle` during gameplay streaming!)
+// ============================================================================
+
+static void destroy_deferred_item(RomeGfxContext *ctx, const RomeDeferredItem *item) {
+    switch (item->kind) {
+        case ROME_DEF_BUFFER:
+            vkDestroyBuffer(ctx->device, (VkBuffer)(uintptr_t)item->vk_handle, NULL);
+            break;
+        case ROME_DEF_MEMORY: {
+            VkDeviceMemory mem = (VkDeviceMemory)(uintptr_t)item->vk_handle;
+            if (item->mapped != NULL) {
+                vkUnmapMemory(ctx->device, mem);
+            }
+            vkFreeMemory(ctx->device, mem, NULL);
+            break;
+        }
+        case ROME_DEF_PIPELINE:
+            vkDestroyPipeline(ctx->device, (VkPipeline)(uintptr_t)item->vk_handle, NULL);
+            break;
+        case ROME_DEF_PIPE_LAYOUT:
+            vkDestroyPipelineLayout(ctx->device, (VkPipelineLayout)(uintptr_t)item->vk_handle, NULL);
+            break;
+        default:
+            break;
+    }
+}
+
+static uint64_t safe_retired_epoch(const RomeGfxContext *ctx) {
+    uint64_t safe = ctx->frame_epoch;
+    for (uint32_t i = 0; i < ROME_MAX_FRAMES_IN_FLIGHT; ++i) {
+        if (ctx->slot_busy[i]) {
+            uint64_t prev = ctx->slot_epoch[i] > 0u ? (ctx->slot_epoch[i] - 1u) : 0u;
+            if (prev < safe) safe = prev;
+        }
+    }
+    return safe;
+}
+
+void rome_rhi_flush_deferred(RomeGfxContext *ctx, int force_all) {
+    if (!ctx || ctx->device == VK_NULL_HANDLE || ctx->deferred_count == 0u) return;
+    uint64_t safe = force_all ? UINT64_MAX : safe_retired_epoch(ctx);
+    uint32_t write_i = 0u;
+    for (uint32_t i = 0; i < ctx->deferred_count; ++i) {
+        if (ctx->deferred[i].retire_epoch <= safe) {
+            destroy_deferred_item(ctx, &ctx->deferred[i]);
+        } else {
+            ctx->deferred[write_i++] = ctx->deferred[i];
+        }
+    }
+    ctx->deferred_count = write_i;
+}
+
+static void enqueue_deferred(RomeGfxContext *ctx, uint32_t kind, uint64_t vk_handle, void *mapped) {
+    if (vk_handle == 0u) return;
+    if (ctx->deferred_count >= ROME_DEFERRED_FREE_CAP) {
+        rome_rhi_flush_deferred(ctx, 0);
+        if (ctx->deferred_count >= ROME_DEFERRED_FREE_CAP) {
+            // Emergency drain: wait only on busy slot fences (still avoids global device idle).
+            for (uint32_t i = 0; i < ROME_MAX_FRAMES_IN_FLIGHT; ++i) {
+                if (ctx->slot_busy[i]) {
+                    vkWaitForFences(ctx->device, 1u, &ctx->in_flight[i], VK_TRUE, UINT64_MAX);
+                    ctx->slot_busy[i] = 0;
+                }
+            }
+            rome_rhi_flush_deferred(ctx, 1);
+        }
+    }
+    uint64_t retire = ctx->frame_epoch + (ctx->frame_in_progress ? 1u : 0u);
+    RomeDeferredItem *slot = &ctx->deferred[ctx->deferred_count++];
+    slot->retire_epoch = retire;
+    slot->kind = kind;
+    slot->vk_handle = vk_handle;
+    slot->mapped = mapped;
+}
+
+// ============================================================================
 // Generic Buffers (Static + Per-Frame Persistent ReBAR Streaming)
 // ============================================================================
 
@@ -16,7 +92,7 @@ static VkBufferUsageFlags map_buffer_usage(uint32_t flags) {
     return u;
 }
 
-static void free_buffer_slot(RomeGfxContext *ctx, RomeBufferSlot *slot) {
+static void free_buffer_slot_immediate(RomeGfxContext *ctx, RomeBufferSlot *slot) {
     if (!slot->alive) return;
     uint32_t copies = (slot->usage_flags & ROME_BUF_PER_FRAME) ? ROME_MAX_FRAMES_IN_FLIGHT : 1u;
     for (uint32_t i = 0; i < copies; ++i) {
@@ -31,6 +107,20 @@ static void free_buffer_slot(RomeGfxContext *ctx, RomeBufferSlot *slot) {
         if (slot->mems[i] != VK_NULL_HANDLE) {
             vkFreeMemory(ctx->device, slot->mems[i], NULL);
             slot->mems[i] = VK_NULL_HANDLE;
+        }
+    }
+    memset(slot, 0, sizeof(*slot));
+}
+
+static void defer_buffer_slot(RomeGfxContext *ctx, RomeBufferSlot *slot) {
+    if (!slot->alive) return;
+    uint32_t copies = (slot->usage_flags & ROME_BUF_PER_FRAME) ? ROME_MAX_FRAMES_IN_FLIGHT : 1u;
+    for (uint32_t i = 0; i < copies; ++i) {
+        if (slot->bufs[i] != VK_NULL_HANDLE) {
+            enqueue_deferred(ctx, ROME_DEF_BUFFER, (uint64_t)(uintptr_t)slot->bufs[i], NULL);
+        }
+        if (slot->mems[i] != VK_NULL_HANDLE) {
+            enqueue_deferred(ctx, ROME_DEF_MEMORY, (uint64_t)(uintptr_t)slot->mems[i], slot->mapped[i]);
         }
     }
     memset(slot, 0, sizeof(*slot));
@@ -67,14 +157,14 @@ uint32_t rome_gfx_create_buffer(uint64_t handle, uint64_t byte_size, uint32_t us
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
         if (vkCreateBuffer(ctx->device, &bci, NULL, &slot->bufs[i]) != VK_SUCCESS) {
-            free_buffer_slot(ctx, slot);
+            free_buffer_slot_immediate(ctx, slot);
             return 0u;
         }
 
         VkMemoryRequirements mr;
         vkGetBufferMemoryRequirements(ctx->device, slot->bufs[i], &mr);
 
-        // Prefer ReBAR (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT) for zero-copy streaming!
+        // Prefer ReBAR (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT) for zero-copy streaming.
         int mt = rome_vk_find_memory_type(
             ctx->phys_device,
             mr.memoryTypeBits,
@@ -90,7 +180,7 @@ uint32_t rome_gfx_create_buffer(uint64_t handle, uint64_t byte_size, uint32_t us
             );
         }
         if (mt < 0) {
-            free_buffer_slot(ctx, slot);
+            free_buffer_slot_immediate(ctx, slot);
             return 0u;
         }
 
@@ -102,7 +192,7 @@ uint32_t rome_gfx_create_buffer(uint64_t handle, uint64_t byte_size, uint32_t us
         if (vkAllocateMemory(ctx->device, &mai, NULL, &slot->mems[i]) != VK_SUCCESS ||
             vkBindBufferMemory(ctx->device, slot->bufs[i], slot->mems[i], 0u) != VK_SUCCESS ||
             vkMapMemory(ctx->device, slot->mems[i], 0u, (VkDeviceSize)byte_size, 0u, &slot->mapped[i]) != VK_SUCCESS) {
-            free_buffer_slot(ctx, slot);
+            free_buffer_slot_immediate(ctx, slot);
             return 0u;
         }
     }
@@ -133,6 +223,7 @@ int32_t rome_gfx_upload_buffer_raw(
             if (vkWaitForFences(ctx->device, 1u, &ctx->in_flight[copy_idx], VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
                 return -3;
             }
+            ctx->slot_busy[copy_idx] = 0;
         }
     }
     if (slot->mapped[copy_idx] == NULL) return -1;
@@ -144,15 +235,12 @@ void rome_gfx_destroy_buffer(uint64_t handle, uint32_t buf_id) {
     if (handle == 0 || buf_id == 0u || buf_id > ROME_MAX_BUFFERS) return;
     RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
     RomeBufferSlot *slot = &ctx->buffers[buf_id - 1u];
-    if (!slot->alive) return;
-    if (ctx->device != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(ctx->device);
-        free_buffer_slot(ctx, slot);
-    }
+    if (!slot->alive || ctx->device == VK_NULL_HANDLE) return;
+    defer_buffer_slot(ctx, slot);
 }
 
 // ============================================================================
-// Generic Vulkan 1.3 Dynamic-Rendering Pipelines (Any SPIR-V from Blood!)
+// Generic Vulkan 1.3 Dynamic-Rendering Pipelines (Full Blood Control!)
 // ============================================================================
 
 static VkFormat map_attr_format(uint32_t fmt) {
@@ -184,13 +272,47 @@ static VkCullModeFlags map_cull(uint32_t cull) {
     }
 }
 
-static void free_pipeline_slot(RomeGfxContext *ctx, RomePipelineSlot *slot) {
+static VkCompareOp map_depth_compare(uint32_t cmp) {
+    switch (cmp) {
+        case ROME_DEPTH_CMP_NEVER:            return VK_COMPARE_OP_NEVER;
+        case ROME_DEPTH_CMP_LESS:             return VK_COMPARE_OP_LESS;
+        case ROME_DEPTH_CMP_EQUAL:            return VK_COMPARE_OP_EQUAL;
+        case ROME_DEPTH_CMP_LESS_OR_EQUAL:    return VK_COMPARE_OP_LESS_OR_EQUAL;
+        case ROME_DEPTH_CMP_GREATER:          return VK_COMPARE_OP_GREATER;
+        case ROME_DEPTH_CMP_NOT_EQUAL:        return VK_COMPARE_OP_NOT_EQUAL;
+        case ROME_DEPTH_CMP_GREATER_OR_EQUAL: return VK_COMPARE_OP_GREATER_OR_EQUAL;
+        case ROME_DEPTH_CMP_ALWAYS:           return VK_COMPARE_OP_ALWAYS;
+        default:                              return VK_COMPARE_OP_GREATER_OR_EQUAL;
+    }
+}
+
+static VkPolygonMode map_polygon_mode(const RomeGfxContext *ctx, uint32_t pm) {
+    if (!ctx->supports_non_solid_fill) return VK_POLYGON_MODE_FILL;
+    switch (pm) {
+        case ROME_POLY_LINE:  return VK_POLYGON_MODE_LINE;
+        case ROME_POLY_POINT: return VK_POLYGON_MODE_POINT;
+        default:              return VK_POLYGON_MODE_FILL;
+    }
+}
+
+static void free_pipeline_slot_immediate(RomeGfxContext *ctx, RomePipelineSlot *slot) {
     if (!slot->alive) return;
     if (slot->pipeline != VK_NULL_HANDLE) {
         vkDestroyPipeline(ctx->device, slot->pipeline, NULL);
     }
     if (slot->layout != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(ctx->device, slot->layout, NULL);
+    }
+    memset(slot, 0, sizeof(*slot));
+}
+
+static void defer_pipeline_slot(RomeGfxContext *ctx, RomePipelineSlot *slot) {
+    if (!slot->alive) return;
+    if (slot->pipeline != VK_NULL_HANDLE) {
+        enqueue_deferred(ctx, ROME_DEF_PIPELINE, (uint64_t)(uintptr_t)slot->pipeline, NULL);
+    }
+    if (slot->layout != VK_NULL_HANDLE) {
+        enqueue_deferred(ctx, ROME_DEF_PIPE_LAYOUT, (uint64_t)(uintptr_t)slot->layout, NULL);
     }
     memset(slot, 0, sizeof(*slot));
 }
@@ -226,7 +348,6 @@ uint32_t rome_gfx_create_pipeline(
     }
     if (idx >= ROME_MAX_PIPELINES) return 0u;
 
-    // Copy SPIR-V into 4-byte-aligned buffers for strict C alignment safety.
     uint32_t *v_words = (uint32_t *)malloc(vert_spv_len);
     uint32_t *f_words = (uint32_t *)malloc(frag_spv_len);
     if (!v_words || !f_words) {
@@ -335,9 +456,11 @@ uint32_t rome_gfx_create_pipeline(
     VkPipelineRasterizationStateCreateInfo rs;
     memset(&rs, 0, sizeof(rs));
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.polygonMode = map_polygon_mode(ctx, config->polygon_mode);
     rs.cullMode = map_cull(config->cull_mode);
-    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.frontFace = (config->front_face == ROME_FRONT_FACE_CW)
+        ? VK_FRONT_FACE_CLOCKWISE
+        : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rs.lineWidth = 1.0f;
 
     VkPipelineMultisampleStateCreateInfo ms;
@@ -352,7 +475,7 @@ uint32_t rome_gfx_create_pipeline(
                     (config->depth_test != 0u || config->depth_write != 0u);
     ds.depthTestEnable = (use_depth && config->depth_test != 0u) ? VK_TRUE : VK_FALSE;
     ds.depthWriteEnable = (use_depth && config->depth_write != 0u) ? VK_TRUE : VK_FALSE;
-    ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    ds.depthCompareOp = map_depth_compare(config->depth_compare);
 
     VkPipelineColorBlendAttachmentState cba;
     memset(&cba, 0, sizeof(cba));
@@ -411,7 +534,7 @@ uint32_t rome_gfx_create_pipeline(
     gpci.pColorBlendState = &cb;
     gpci.pDynamicState = &dyn;
     gpci.layout = slot->layout;
-    gpci.renderPass = VK_NULL_HANDLE; // Vulkan 1.3 Dynamic Rendering!
+    gpci.renderPass = VK_NULL_HANDLE;
 
     VkResult pr = vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1u, &gpci, NULL, &slot->pipeline);
     vkDestroyShaderModule(ctx->device, vert_mod, NULL);
@@ -433,25 +556,23 @@ void rome_gfx_destroy_pipeline(uint64_t handle, uint32_t pipe_id) {
     if (handle == 0 || pipe_id == 0u || pipe_id > ROME_MAX_PIPELINES) return;
     RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
     RomePipelineSlot *slot = &ctx->pipelines[pipe_id - 1u];
-    if (!slot->alive) return;
-    if (ctx->device != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(ctx->device);
-        free_pipeline_slot(ctx, slot);
-    }
+    if (!slot->alive || ctx->device == VK_NULL_HANDLE) return;
+    defer_pipeline_slot(ctx, slot);
 }
 
 void rome_rhi_destroy_all_resources(RomeGfxContext *ctx) {
     if (!ctx || ctx->device == VK_NULL_HANDLE) return;
+    rome_rhi_flush_deferred(ctx, 1);
     for (uint32_t i = 0; i < ROME_MAX_PIPELINES; ++i) {
-        free_pipeline_slot(ctx, &ctx->pipelines[i]);
+        free_pipeline_slot_immediate(ctx, &ctx->pipelines[i]);
     }
     for (uint32_t i = 0; i < ROME_MAX_BUFFERS; ++i) {
-        free_buffer_slot(ctx, &ctx->buffers[i]);
+        free_buffer_slot_immediate(ctx, &ctx->buffers[i]);
     }
 }
 
 // ============================================================================
-// Unified Frame / Dynamic Rendering Pass / Draw / Present-or-Readback
+// Unified Frame / Dynamic Rendering Multi-Pass / Viewport / Scissor / Draw
 // ============================================================================
 
 static void transition_image(
@@ -486,6 +607,7 @@ int32_t rome_gfx_begin_frame(uint64_t handle) {
     RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
     if (ctx->frame_in_progress) return -1;
 
+    uint32_t fi = ctx->current_frame;
     if (!ctx->is_offscreen) {
         if (ctx->window == NULL) return -1;
         int fbw = 0, fbh = 0;
@@ -494,14 +616,16 @@ int32_t rome_gfx_begin_frame(uint64_t handle) {
         if (ctx->framebuffer_resized || ctx->swapchain == VK_NULL_HANDLE) {
             if (!rome_vk_recreate_swapchain(ctx)) return 1;
         }
-    } else if (ctx->off_image == VK_NULL_HANDLE) {
+    } else if (ctx->off_images[fi] == VK_NULL_HANDLE) {
         return -1;
     }
 
-    uint32_t fi = ctx->current_frame;
     if (vkWaitForFences(ctx->device, 1u, &ctx->in_flight[fi], VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
         return -2;
     }
+    ctx->slot_busy[fi] = 0;
+    // Reclaim any resources whose GPU frame epoch has now safely completed.
+    rome_rhi_flush_deferred(ctx, 0);
 
     if (!ctx->is_offscreen) {
         uint32_t image_index = 0u;
@@ -556,11 +680,18 @@ int32_t rome_gfx_begin_pass(
     RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
     if (!ctx->frame_in_progress || ctx->pass_in_progress) return -1;
 
-    VkCommandBuffer cb = ctx->command_buffers[ctx->current_frame];
-    VkImage color_img = ctx->is_offscreen ? ctx->off_image : ctx->images[ctx->acquired_image_index];
-    VkImageView color_view = ctx->is_offscreen ? ctx->off_image_view : ctx->image_views[ctx->acquired_image_index];
+    uint32_t fi = ctx->current_frame;
+    VkCommandBuffer cb = ctx->command_buffers[fi];
+    VkImage color_img = ctx->is_offscreen ? ctx->off_images[fi] : ctx->images[ctx->acquired_image_index];
+    VkImageView color_view = ctx->is_offscreen ? ctx->off_image_views[fi] : ctx->image_views[ctx->acquired_image_index];
+    VkImage depth_img = ctx->depth_images[fi];
+    VkImageView depth_view = ctx->depth_views[fi];
     uint32_t w = ctx->is_offscreen ? ctx->off_width : ctx->swapchain_extent.width;
     uint32_t h = ctx->is_offscreen ? ctx->off_height : ctx->swapchain_extent.height;
+
+    VkAccessFlags color_dst_access = (clear_flags & ROME_CLEAR_COLOR)
+        ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+        : (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 
     if (!ctx->color_transitioned) {
         transition_image(
@@ -572,24 +703,53 @@ int32_t rome_gfx_begin_pass(
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             0u,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+            color_dst_access
         );
         ctx->color_transitioned = 1;
-    }
-
-    if (ctx->depth_image != VK_NULL_HANDLE && !ctx->depth_transitioned) {
+    } else {
+        // Explicit barrier between consecutive passes inside the same frame (no WAW/RAW hazard!).
         transition_image(
             cb,
-            ctx->depth_image,
-            VK_IMAGE_ASPECT_DEPTH_BIT,
-            VK_IMAGE_LAYOUT_UNDEFINED,
-            VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-            0u,
-            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+            color_img,
+            VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            color_dst_access
         );
-        ctx->depth_transitioned = 1;
+    }
+
+    if (depth_img != VK_NULL_HANDLE) {
+        VkPipelineStageFlags d_stages =
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        if (!ctx->depth_transitioned) {
+            transition_image(
+                cb,
+                depth_img,
+                VK_IMAGE_ASPECT_DEPTH_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                d_stages,
+                0u,
+                d_stages,
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+            );
+            ctx->depth_transitioned = 1;
+        } else {
+            transition_image(
+                cb,
+                depth_img,
+                VK_IMAGE_ASPECT_DEPTH_BIT,
+                VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                d_stages,
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                d_stages,
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+            );
+        }
     }
 
     VkRenderingAttachmentInfo color_att;
@@ -606,10 +766,10 @@ int32_t rome_gfx_begin_pass(
 
     VkRenderingAttachmentInfo depth_att;
     memset(&depth_att, 0, sizeof(depth_att));
-    int has_depth = (ctx->depth_view != VK_NULL_HANDLE);
+    int has_depth = (depth_view != VK_NULL_HANDLE);
     if (has_depth) {
         depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        depth_att.imageView = ctx->depth_view;
+        depth_att.imageView = depth_view;
         depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
         depth_att.loadOp = (clear_flags & ROME_CLEAR_DEPTH) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -630,6 +790,7 @@ int32_t rome_gfx_begin_pass(
 
     vkCmdBeginRendering(cb, &ri);
 
+    // Default full-target positive viewport & scissor (overrideable via set_viewport/set_scissor).
     VkViewport vp;
     vp.x = 0.0f;
     vp.y = 0.0f;
@@ -649,6 +810,46 @@ int32_t rome_gfx_begin_pass(
     ctx->pass_in_progress = 1;
     ctx->bound_pipe_id = 0u;
     return 0;
+}
+
+void rome_gfx_set_viewport(
+    uint64_t handle,
+    float x,
+    float y,
+    float width,
+    float height,
+    float min_depth,
+    float max_depth
+) {
+    if (handle == 0) return;
+    RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
+    if (!ctx->pass_in_progress) return;
+    VkViewport vp;
+    vp.x = x;
+    vp.y = y;
+    vp.width = width;
+    vp.height = height;
+    vp.minDepth = min_depth;
+    vp.maxDepth = max_depth;
+    vkCmdSetViewport(ctx->command_buffers[ctx->current_frame], 0u, 1u, &vp);
+}
+
+void rome_gfx_set_scissor(
+    uint64_t handle,
+    int32_t x,
+    int32_t y,
+    uint32_t width,
+    uint32_t height
+) {
+    if (handle == 0) return;
+    RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
+    if (!ctx->pass_in_progress) return;
+    VkRect2D sc;
+    sc.offset.x = x;
+    sc.offset.y = y;
+    sc.extent.width = width;
+    sc.extent.height = height;
+    vkCmdSetScissor(ctx->command_buffers[ctx->current_frame], 0u, 1u, &sc);
 }
 
 void rome_gfx_bind_pipeline(uint64_t handle, uint32_t pipe_id) {
@@ -778,6 +979,8 @@ int32_t rome_gfx_end_frame(uint64_t handle, uint8_t *out_rgba, size_t out_rgba_l
                         ctx->readback_size > 0u &&
                         (VkDeviceSize)out_rgba_len >= ctx->readback_size;
 
+    uint64_t next_epoch = ctx->frame_epoch + 1u;
+
     if (ctx->is_offscreen) {
         VkImageLayout old_lay = ctx->color_transitioned
             ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
@@ -786,7 +989,7 @@ int32_t rome_gfx_end_frame(uint64_t handle, uint8_t *out_rgba, size_t out_rgba_l
         if (want_readback) {
             transition_image(
                 cb,
-                ctx->off_image,
+                ctx->off_images[fi],
                 VK_IMAGE_ASPECT_COLOR_BIT,
                 old_lay,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -805,7 +1008,7 @@ int32_t rome_gfx_end_frame(uint64_t handle, uint8_t *out_rgba, size_t out_rgba_l
             region.imageExtent.depth = 1u;
             vkCmdCopyImageToBuffer(
                 cb,
-                ctx->off_image,
+                ctx->off_images[fi],
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 ctx->readback_buf,
                 1u,
@@ -848,13 +1051,18 @@ int32_t rome_gfx_end_frame(uint64_t handle, uint8_t *out_rgba, size_t out_rgba_l
             ctx->frame_in_progress = 0;
             return -6;
         }
+        ctx->frame_epoch = next_epoch;
+        ctx->slot_epoch[fi] = next_epoch;
+        ctx->slot_busy[fi] = 1;
 
         if (want_readback) {
             if (vkWaitForFences(ctx->device, 1u, &ctx->in_flight[fi], VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
                 ctx->frame_in_progress = 0;
                 return -7;
             }
+            ctx->slot_busy[fi] = 0;
             memcpy(out_rgba, ctx->readback_mapped, (size_t)ctx->readback_size);
+            rome_rhi_flush_deferred(ctx, 0);
         }
     } else {
         uint32_t img_idx = ctx->acquired_image_index;
@@ -896,6 +1104,9 @@ int32_t rome_gfx_end_frame(uint64_t handle, uint8_t *out_rgba, size_t out_rgba_l
             ctx->frame_in_progress = 0;
             return -6;
         }
+        ctx->frame_epoch = next_epoch;
+        ctx->slot_epoch[fi] = next_epoch;
+        ctx->slot_busy[fi] = 1;
 
         VkPresentInfoKHR pres;
         memset(&pres, 0, sizeof(pres));

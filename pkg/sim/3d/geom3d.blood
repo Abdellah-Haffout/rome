@@ -33,6 +33,11 @@ pub enum Bounds3D {
     Aabb { min_x: f32, min_y: f32, min_z: f32, max_x: f32, max_y: f32, max_z: f32 },
 }
 
+/// Focused role-split spatial view contract implemented by 3D game worlds for ray picking.
+pub trait Spatial3DView {
+    fn bounds_3d(w: Self, loc: rome.core.Location) -> Bounds3D;
+}
+
 /// Exact 3D ray pick hit with entity `Location`, distance, world hit position, and unit normal.
 @derive(Copy, Eq, Show)
 pub struct PickHit3D {

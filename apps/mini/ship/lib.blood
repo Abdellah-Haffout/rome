@@ -1,18 +1,31 @@
 namespace rome.mini
 
 // ============================================================================
-// Pure Shipping Playable Host (`apps/mini_game` — ZERO `tools/*` Linked!)
+// Pure Shipping Playable Host (`apps/mini/ship` — ZERO `tools/*` Linked!)
 // Shares 100% of simulation & visual culling with `rome.mini.core`.
+// Writes directly to `rome.render2d.CircleRenderer2D` (zero `Vec<Instance2D>` copy!).
 // ============================================================================
 
 priv const MINI_CAM_MIN_H: f32 = 18.0f32
 priv const MINI_CAM_MAX_H: f32 = 76.0f32
 priv const MAX_SUBSTEPS: u32 = 4u32
 
+/// App-owned telemetry (kept strictly outside pure-bridge `pkg/host`!).
+@derive(Copy, Eq, Show)
+pub struct MiniFrameStats {
+    pub frame_index: u64,
+    pub sim_ticks: u32,
+    pub visible_instances: u32,
+    pub sim_us: u32,
+    pub gather_us: u32,
+    pub present_us: u32,
+    pub frame_us: u32,
+}
+
 pub struct MiniApp {
     pub world: rome.mini.core.MiniWorld,
     pub input_log: rome.core.InputLog,
-    pub instances: Vec<rome.host.Instance2D>,
+    pub r2d: rome.render2d.CircleRenderer2D,
     pub cam_half_h: f32,
     pub accum_ns: u64,
     pub frame_index: u64,
@@ -24,7 +37,7 @@ pub fn MiniApp.new(seed: u64) -> MiniApp fails { rome.core.TableError } {
     MiniApp {
         world: rome.mini.core.MiniWorld.new(seed)?,
         input_log: rome.core.InputLog.with_capacity(36000u64, 1048576u64),
-        instances: Vec.with_capacity<rome.host.Instance2D>(4096u64),
+        r2d: rome.render2d.CircleRenderer2D.detached(4096u64),
         cam_half_h: 32.0f32,
         accum_ns: 0u64,
         frame_index: 0u64,
@@ -33,7 +46,7 @@ pub fn MiniApp.new(seed: u64) -> MiniApp fails { rome.core.TableError } {
     }
 }
 
-/// Converts raw `PollState` (including HiDPI-safe `mouse_ndc_x/y`) into a `PlayerInput`.
+/// Converts raw `PollState` (512-key bitset + HiDPI-safe `mouse_ndc_x/y`) into a `PlayerInput`.
 pub fn poll_to_player_input(
     ps: rome.host.PollState,
     half_w: f32,
@@ -41,15 +54,15 @@ pub fn poll_to_player_input(
 ) -> (rome.mini.core.PlayerInput, f32, f32) {
     let mx: i8 = 0i8
     let my: i8 = 0i8
-    if (ps.key_bits & rome.host.KEY_D) != 0u32 { mx = mx + 1i8 }
-    if (ps.key_bits & rome.host.KEY_A) != 0u32 { mx = mx - 1i8 }
-    if (ps.key_bits & rome.host.KEY_W) != 0u32 { my = my + 1i8 }
-    if (ps.key_bits & rome.host.KEY_S) != 0u32 { my = my - 1i8 }
+    if ps.is_key_down(rome.host.KEY_CODE_D) { mx = mx + 1i8 }
+    if ps.is_key_down(rome.host.KEY_CODE_A) { mx = mx - 1i8 }
+    if ps.is_key_down(rome.host.KEY_CODE_W) { my = my + 1i8 }
+    if ps.is_key_down(rome.host.KEY_CODE_S) { my = my - 1i8 }
 
     let aim_rel_x: f32 = ps.mouse_ndc_x * half_w
     let aim_rel_y: f32 = ps.mouse_ndc_y * half_h
     let fire: bool = (ps.mouse_buttons & rome.host.MOUSE_LEFT) != 0u32
-        || (ps.key_bits & rome.host.KEY_SPACE) != 0u32
+        || ps.is_key_down(rome.host.KEY_CODE_SPACE)
     (
         rome.mini.core.PlayerInput { move_x: mx, move_y: my, fire, aim_x: aim_rel_x, aim_y: aim_rel_y },
         aim_rel_x,
@@ -57,7 +70,7 @@ pub fn poll_to_player_input(
     )
 }
 
-/// Gathers all smoothly interpolated game instances (`0 allocs / 0 copies`) via `rome.mini.core`.
+/// Gathers smoothly interpolated game visuals directly into `r2d.staging_words` (`0 allocs / 0 copies`).
 @inline(never)
 pub fn gather_mini_instances(
     w: rome.mini.core.MiniWorld,
@@ -66,24 +79,21 @@ pub fn gather_mini_instances(
     half_h: f32,
     reticle_x: f32,
     reticle_y: f32,
-    mut out: Vec<rome.host.Instance2D>,
+    mut r2d: rome.render2d.CircleRenderer2D,
 ) -> u64 {
-    out.clear()
+    r2d.clear()
     rome.mini.core.for_each_mini_visual(w, alpha, aspect, half_h, reticle_x, reticle_y) { x, y, radius, rgba =>
-        if out.len() < 4096u64 {
-            out.push(rome.host.Instance2D { x, y, radius, rgba })
-        }
+        r2d.push(x, y, radius, rgba)
     }
-    out.len()
+    r2d.queued_count()
 }
 
 pub fn MiniApp.step_and_render(
     mut app: MiniApp,
     surf: rome.host.SurfaceHandle,
-    mut r2d: rome.host.CircleRenderer2D,
     ps: rome.host.PollState,
     dt_frame_ns: u64,
-) -> rome.host.FrameStats needs { rome.host.Gfx } fails { rome.host.Error } {
+) -> MiniFrameStats needs { rome.host.Gfx } fails { rome.host.Error } {
     let t0: u64 = std.perf.now_ns()
     let clamped_ns: u64 = if dt_frame_ns > 50000000u64 { 50000000u64 } else { dt_frame_ns }
     let dt_s: f32 = clamped_ns.to_f32() * 0.000000001f32
@@ -93,8 +103,18 @@ pub fn MiniApp.step_and_render(
         let f: f32 = std.f32.min(std.f32.max(1.0f32 - ps.scroll_y.to_f32() * 0.12f32, 0.7f32), 1.4f32)
         h = h * f
     }
-    if (ps.key_bits & (rome.host.KEY_Q | rome.host.KEY_MINUS)) != 0u32 { h = h * (1.0f32 + 1.2f32 * dt_s) }
-    if (ps.key_bits & (rome.host.KEY_E | rome.host.KEY_PLUS)) != 0u32 { h = h * std.f32.max(1.0f32 - 1.2f32 * dt_s, 0.5f32) }
+    if ps.is_key_down(rome.host.KEY_CODE_Q)
+        || ps.is_key_down(rome.host.KEY_CODE_MINUS)
+        || ps.is_key_down(rome.host.KEY_CODE_KP_SUBTRACT)
+    {
+        h = h * (1.0f32 + 1.2f32 * dt_s)
+    }
+    if ps.is_key_down(rome.host.KEY_CODE_E)
+        || ps.is_key_down(rome.host.KEY_CODE_EQUAL)
+        || ps.is_key_down(rome.host.KEY_CODE_KP_ADD)
+    {
+        h = h * std.f32.max(1.0f32 - 1.2f32 * dt_s, 0.5f32)
+    }
     app.cam_half_h = std.f32.min(std.f32.max(h, MINI_CAM_MIN_H), MINI_CAM_MAX_H)
 
     let fb_w: f32 = if ps.fb_width > 0u32 { ps.fb_width.to_f32() } else { 1280.0f32 }
@@ -134,26 +154,27 @@ pub fn MiniApp.step_and_render(
     let alpha: f32 = std.f32.min(std.f32.max(app.accum_ns.to_f32() / rome.mini.core.FIXED_DT_NS.to_f32(), 0.0f32), 1.0f32)
     let t_g0: u64 = std.perf.now_ns()
     let vis_count: u64 = gather_mini_instances(
-        app.world, alpha, aspect, app.cam_half_h, app.reticle_rel_x, app.reticle_rel_y, mut app.instances,
+        app.world, alpha, aspect, app.cam_half_h, app.reticle_rel_x, app.reticle_rel_y, mut app.r2d,
     )
     let gather_us: u32 = ((std.perf.now_ns() - t_g0) / 1000u64).to_u32()
 
     let min_world_r: f32 = (app.cam_half_h * 2.0f32 / fb_h) * 1.2f32
     let t_p0: u64 = std.perf.now_ns()
-    let _rc = r2d.render_instances(
+    let empty_rb: [u8; 0] = []
+    let _rc = app.r2d.submit_queued(
         surf,
         rome.host.ClearColor.rgba(0.032f32, 0.045f32, 0.068f32, 1.0f32),
         1.0f32 / half_w,
         1.0f32 / app.cam_half_h,
         min_world_r,
-        app.instances.view_of(),
+        mut empty_rb,
     )?
     let present_us: u32 = ((std.perf.now_ns() - t_p0) / 1000u64).to_u32()
     let frame_us: u32 = ((std.perf.now_ns() - t0) / 1000u64).to_u32()
 
     let idx: u64 = app.frame_index
     app.frame_index = app.frame_index.wrapping_add(1u64)
-    rome.host.FrameStats {
+    MiniFrameStats {
         frame_index: idx,
         sim_ticks,
         visible_instances: vis_count.to_u32(),
@@ -161,11 +182,10 @@ pub fn MiniApp.step_and_render(
         gather_us,
         present_us,
         frame_us,
-        cull_used_linear: false,
     }
 }
 
-/// Standalone playable open-world mini-game (`apps/mini_game` — ZERO `tools/*`).
+/// Standalone playable open-world mini-game (`apps/mini/ship` — ZERO `tools/*`).
 /// Controls: `WASD` move across sectors | Mouse aim + Left-Click/`Space` shoot | Wheel/`Q`/`E` zoom | `ESC` quit.
 pub fn main() -> u8 {
     let ok: bool = provide { std.sys.SystemStdio, rome.host.GfxSys } {
@@ -180,21 +200,21 @@ pub fn main() -> u8 {
                     enable_depth: false,
                 }
                 let surf = rome.host.Gfx.open(config)?
-                let r2d = rome.host.CircleRenderer2D.create(surf, 4096u64)?
+                app.r2d.attach_gpu(surf)?
                 let prev_ns: u64 = std.perf.now_ns()
                 let report_ns: u64 = prev_ns
                 let frames_in_sec: u64 = 0u64
 
                 loop {
                     let ps = rome.host.Gfx.poll(surf)
-                    if !ps.open || (ps.key_bits & rome.host.KEY_ESC) != 0u32 {
+                    if !ps.open || ps.is_key_down(rome.host.KEY_CODE_ESCAPE) {
                         break
                     }
                     let now_ns: u64 = std.perf.now_ns()
                     let dt_ns: u64 = now_ns.wrapping_sub(prev_ns)
                     prev_ns = now_ns
 
-                    let stats = app.step_and_render(surf, mut r2d, ps, dt_ns)?
+                    let stats = app.step_and_render(surf, ps, dt_ns)?
                     frames_in_sec = frames_in_sec.wrapping_add(1u64)
 
                     if now_ns.wrapping_sub(report_ns) >= 1000000000u64 {
@@ -205,7 +225,7 @@ pub fn main() -> u8 {
                         report_ns = now_ns
                     }
                 }
-                r2d.destroy(surf)
+                app.r2d.destroy(surf)
                 rome.host.Gfx.close(surf)
                 std.sys.Stdio.eprintln(
                     "MINI_EXIT ticks=${app.world.clock.tick} kills=${app.world.kills} crossings=${app.world.sector_crossings} input_ticks=${app.input_log.len()} world_hash=${app.world.world_hash()}",

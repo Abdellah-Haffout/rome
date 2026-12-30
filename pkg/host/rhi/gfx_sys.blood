@@ -1,8 +1,8 @@
 namespace rome.host
 
 // ============================================================================
-// Low-Level C11 FFI Binding (`sole allow_ffi` boundary in `Rome`)
-// 100% Generic Platform + Vulkan 1.3 RHI — ZERO 2D/3D/Game knowledge in C!
+// Low-Level C11 FFI Binding (`sole ffi` boundary in `Rome`)
+// 100% Pure Bridge: Platform + Vulkan 1.3 RHI — ZERO 2D/3D/Game logic!
 // ============================================================================
 
 pub extern service GfxSys {
@@ -16,17 +16,19 @@ pub extern service GfxSys {
     ) -> u64 = "rome_gfx_open"
     fn open_offscreen(width: u32, height: u32, enable_depth: u32) -> u64 = "rome_gfx_open_offscreen"
     fn close(handle: u64) = "rome_gfx_close"
+    fn set_cursor_locked(handle: u64, locked: u32) = "rome_gfx_set_cursor_locked"
     fn poll_events(
         handle: u64,
         mut out_fb_w: u32,
         mut out_fb_h: u32,
         mut out_mouse_x: f64,
         mut out_mouse_y: f64,
+        mut out_mouse_dx: f64,
+        mut out_mouse_dy: f64,
         mut out_mouse_ndc_x: f32,
         mut out_mouse_ndc_y: f32,
         mut out_scroll_y: f64,
         mut out_mouse_buttons: u32,
-        mut out_key_bits: u32,
         mut out_key_words: [u64],
     ) -> i32 = "rome_gfx_poll_events"
     fn device_info(
@@ -82,7 +84,7 @@ pub extern service GfxSys {
     ) -> u32 = "rome_gfx_create_pipeline"
     fn destroy_pipeline(handle: u64, pipe_id: u32) = "rome_gfx_destroy_pipeline"
 
-    // Generic RHI: Unified Frame / Dynamic Rendering Pass / Draw
+    // Generic RHI: Unified Frame / Multi-Pass / Viewport / Scissor / Draw
     fn begin_frame(handle: u64) -> i32 = "rome_gfx_begin_frame"
     fn begin_pass(
         handle: u64,
@@ -93,6 +95,22 @@ pub extern service GfxSys {
         clear_depth: f32,
         clear_flags: u32,
     ) -> i32 = "rome_gfx_begin_pass"
+    fn set_viewport(
+        handle: u64,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        min_depth: f32,
+        max_depth: f32,
+    ) = "rome_gfx_set_viewport"
+    fn set_scissor(
+        handle: u64,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) = "rome_gfx_set_scissor"
     fn bind_pipeline(handle: u64, pipe_id: u32) = "rome_gfx_bind_pipeline"
     fn push_constants_bytes(
         handle: u64,

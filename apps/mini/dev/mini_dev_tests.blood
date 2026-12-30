@@ -22,13 +22,13 @@ test "mini_dev headless Offscreen Vulkan agent loop: VirtualInput, DebugOverlay,
         provide { rome.host.NativeGfx } {
             let session = Session.new(0x524F4D45u64, 320u32, 180u32)?
             let surf = rome.host.Gfx.open_offscreen(320u32, 180u32)?
-            let r2d = rome.host.CircleRenderer2D.create(surf, 8192u64)?
+            session.r2d.attach_gpu(surf)?
             std.sys.Stdio.Capture.feed_text(reqs)
             handled = rome.agent.serve_stdio_ndjson() { req =>
-                session.handle_rpc(surf, mut r2d, req)
+                session.handle_rpc(surf, req)
             }?
             out_text = std.sys.Stdio.Capture.stdout_text()?
-            r2d.destroy(surf)
+            session.r2d.destroy(surf)
             rome.host.Gfx.close(surf)
         }
     }

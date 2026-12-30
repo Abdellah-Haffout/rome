@@ -169,13 +169,13 @@ test "phase4.4 demo_dev DDA ray pick, 2D pick_point, and Offscreen Vulkan captur
         provide { rome.host.NativeGfx } {
             let session = AgentSession.new_scaled(4u32, 200u32, 2048u32)?
             let surf = rome.host.Gfx.open_offscreen(session.off_width, session.off_height)?
-            let r2d = rome.host.CircleRenderer2D.create(surf, rome.host.MAX_INSTANCES)?
+            session.r2d.attach_gpu(surf)?
             std.sys.Stdio.Capture.feed_text(reqs)
             handled = rome.agent.serve_stdio_ndjson() { req =>
-                session.handle_rpc_gfx(surf, mut r2d, req)
+                session.handle_rpc_gfx(surf, req)
             }?
             out_text = std.sys.Stdio.Capture.stdout_text()?
-            r2d.destroy(surf)
+            session.r2d.destroy(surf)
             rome.host.Gfx.close(surf)
         }
     }

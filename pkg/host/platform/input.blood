@@ -1,21 +1,9 @@
 namespace rome.host
 
 // ============================================================================
-// Platform Raw Input (`512`-key full bitset + mouse + legacy compact flags)
-// Any game in Blood can read any keyboard key with ZERO C edits!
+// Pure Raw Platform Input (`512`-key full bitset + mouse + raw delta)
+// Zero game-specific key constants (`KEY_W..MINUS` belong in game code!).
 // ============================================================================
-
-/// Compact bitflags populated alongside `key_words` for fast 10-key checks & `InputLog` parity.
-pub const KEY_W: u32 = 1u32 << 0u32
-pub const KEY_A: u32 = 1u32 << 1u32
-pub const KEY_S: u32 = 1u32 << 2u32
-pub const KEY_D: u32 = 1u32 << 3u32
-pub const KEY_SPACE: u32 = 1u32 << 4u32
-pub const KEY_ESC: u32 = 1u32 << 5u32
-pub const KEY_Q: u32 = 1u32 << 6u32
-pub const KEY_E: u32 = 1u32 << 7u32
-pub const KEY_PLUS: u32 = 1u32 << 8u32
-pub const KEY_MINUS: u32 = 1u32 << 9u32
 
 pub const MOUSE_LEFT: u32 = 1u32 << 0u32
 pub const MOUSE_RIGHT: u32 = 1u32 << 1u32
@@ -81,6 +69,8 @@ pub const KEY_CODE_F9: u32 = 298u32
 pub const KEY_CODE_F10: u32 = 299u32
 pub const KEY_CODE_F11: u32 = 300u32
 pub const KEY_CODE_F12: u32 = 301u32
+pub const KEY_CODE_KP_ADD: u32 = 334u32
+pub const KEY_CODE_KP_SUBTRACT: u32 = 333u32
 pub const KEY_CODE_LEFT_SHIFT: u32 = 340u32
 pub const KEY_CODE_LEFT_CTRL: u32 = 341u32
 pub const KEY_CODE_LEFT_ALT: u32 = 342u32
@@ -88,7 +78,8 @@ pub const KEY_CODE_RIGHT_SHIFT: u32 = 344u32
 pub const KEY_CODE_RIGHT_CTRL: u32 = 345u32
 pub const KEY_CODE_RIGHT_ALT: u32 = 346u32
 
-/// Raw OS window & input snapshot returned each frame (transparent surface for games & `tools/*`).
+/// Raw OS window & input snapshot returned each frame.
+/// `mouse_dx/dy` are raw per-frame deltas (guaranteed `0.0` on frame 0 and on cursor lock toggle).
 /// `mouse_ndc_x/y` are HiDPI-safe normalized window coords in `[-1, +1]` (+X right, +Y up).
 /// `key_words` holds all 512 raw key bits (`is_key_down(KEY_CODE_*)`).
 @derive(Eq, Show)
@@ -98,11 +89,12 @@ pub struct PollState {
     pub fb_height: u32,
     pub mouse_x: f64,
     pub mouse_y: f64,
+    pub mouse_dx: f64,
+    pub mouse_dy: f64,
     pub mouse_ndc_x: f32,
     pub mouse_ndc_y: f32,
     pub scroll_y: f64,
     pub mouse_buttons: u32,
-    pub key_bits: u32,
     pub key_words: [u64; 8],
 }
 
@@ -113,11 +105,12 @@ pub fn PollState.empty_open(fb_width: u32, fb_height: u32) -> PollState {
         fb_height,
         mouse_x: (fb_width / 2u32).to_f64(),
         mouse_y: (fb_height / 2u32).to_f64(),
+        mouse_dx: 0.0f64,
+        mouse_dy: 0.0f64,
         mouse_ndc_x: 0.0f32,
         mouse_ndc_y: 0.0f32,
         scroll_y: 0.0f64,
         mouse_buttons: 0u32,
-        key_bits: 0u32,
         key_words: [0u64; 8],
     }
 }

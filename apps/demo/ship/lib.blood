@@ -1,9 +1,9 @@
 namespace demo.app
 
 // ============================================================================
-// Pure Shipping Application (`apps/demo` — ZERO `tools/*` Dependency!)
+// Pure Shipping Application (`apps/demo/ship` — ZERO `tools/*` Dependency!)
 // Fixed-timestep simulation + Floating Origin + Adaptive Frustum/Linear Culling
-// + Zero-Alloc `@ptr` Vulkan Instancing (`164,000` Open-World Entities).
+// + Direct single-staging write into `rome.render2d.CircleRenderer2D` (zero `Vec<Instance2D>` copy!).
 // ============================================================================
 
 pub const FIXED_DT_NS: u64 = 16666667u64
@@ -15,11 +15,24 @@ pub const CAM_MIN_HALF_H: f32 = 24.0f32
 pub const CAM_MAX_HALF_H: f32 = 9500.0f32
 pub const FRUSTUM_MARGIN: f32 = 48.0f32
 
+/// App-owned simulation/render telemetry (never leaked into `pkg/host`!).
+@derive(Copy, Eq, Show)
+pub struct DemoFrameStats {
+    pub frame_index: u64,
+    pub sim_ticks: u32,
+    pub visible_instances: u32,
+    pub sim_us: u32,
+    pub gather_us: u32,
+    pub present_us: u32,
+    pub frame_us: u32,
+    pub cull_used_linear: bool,
+}
+
 pub struct DemoApp {
     pub world: demo.game.OpenWorld,
     pub clock: rome.core.SimClock,
-    pub camera: rome.host.Camera2D,
-    pub visible_instances: Vec<rome.host.Instance2D>,
+    pub camera: rome.render2d.Camera2D,
+    pub r2d: rome.render2d.CircleRenderer2D,
     pub accum_ns: u64,
     pub frame_index: u64,
     pub paused: bool,
@@ -49,12 +62,12 @@ pub fn DemoApp.new_scaled(
     DemoApp {
         world,
         clock: rome.core.SimClock.fixed(FIXED_DT_NS),
-        camera: rome.host.Camera2D {
+        camera: rome.render2d.Camera2D {
             x: -8064.0f64,
             y: -8064.0f64,
             half_height: 240.0f32,
         },
-        visible_instances: Vec.with_capacity<rome.host.Instance2D>(rome.host.MAX_INSTANCES),
+        r2d: rome.render2d.CircleRenderer2D.detached(rome.render2d.MAX_INSTANCES),
         accum_ns: 0u64,
         frame_index: 0u64,
         paused: false,
@@ -64,23 +77,23 @@ pub fn DemoApp.new_scaled(
 
 /// Applies raw camera pan (`WASD`), zoom (`scroll_y`, `Q`/`E`, `+/-`), and pause toggle (`Space`).
 pub fn DemoApp.update_camera(mut app: DemoApp, ps: rome.host.PollState, dt_s: f32) {
-    let space_down: bool = (ps.key_bits & rome.host.KEY_SPACE) != 0u32
+    let space_down: bool = ps.is_key_down(rome.host.KEY_CODE_SPACE)
     if space_down && !app.space_was_down {
         app.paused = !app.paused
     }
     app.space_was_down = space_down
 
     let pan_step: f64 = app.camera.half_height.to_f64() * 1.4f64 * dt_s.to_f64()
-    if (ps.key_bits & rome.host.KEY_W) != 0u32 {
+    if ps.is_key_down(rome.host.KEY_CODE_W) {
         app.camera.y = app.camera.y + pan_step
     }
-    if (ps.key_bits & rome.host.KEY_S) != 0u32 {
+    if ps.is_key_down(rome.host.KEY_CODE_S) {
         app.camera.y = app.camera.y - pan_step
     }
-    if (ps.key_bits & rome.host.KEY_D) != 0u32 {
+    if ps.is_key_down(rome.host.KEY_CODE_D) {
         app.camera.x = app.camera.x + pan_step
     }
-    if (ps.key_bits & rome.host.KEY_A) != 0u32 {
+    if ps.is_key_down(rome.host.KEY_CODE_A) {
         app.camera.x = app.camera.x - pan_step
     }
 
@@ -89,27 +102,32 @@ pub fn DemoApp.update_camera(mut app: DemoApp, ps: rome.host.PollState, dt_s: f3
         let factor: f32 = std.f32.min(std.f32.max(1.0f32 - ps.scroll_y.to_f32() * 0.14f32, 0.60f32), 1.65f32)
         h = h * factor
     }
-    if (ps.key_bits & (rome.host.KEY_Q | rome.host.KEY_MINUS)) != 0u32 {
+    if ps.is_key_down(rome.host.KEY_CODE_Q)
+        || ps.is_key_down(rome.host.KEY_CODE_MINUS)
+        || ps.is_key_down(rome.host.KEY_CODE_KP_SUBTRACT)
+    {
         h = h * (1.0f32 + 1.4f32 * dt_s)
     }
-    if (ps.key_bits & (rome.host.KEY_E | rome.host.KEY_PLUS)) != 0u32 {
+    if ps.is_key_down(rome.host.KEY_CODE_E)
+        || ps.is_key_down(rome.host.KEY_CODE_EQUAL)
+        || ps.is_key_down(rome.host.KEY_CODE_KP_ADD)
+    {
         h = h * std.f32.max(1.0f32 - 1.4f32 * dt_s, 0.5f32)
     }
     app.camera.half_height = std.f32.min(std.f32.max(h, CAM_MIN_HALF_H), CAM_MAX_HALF_H)
 }
 
-/// Disjoint read/write kernel so Blood's `[access]` checker proves `world` (read-only) and
-/// `out` (`mut`) never alias with zero overhead; delegates to shared `demo.game.for_each_open_world_visual`.
+/// Disjoint read/write kernel writing directly into `r2d.staging_words` (`0` intermediate `Vec<Instance2D>`!).
 @inline(never)
 pub fn gather_open_world_instances(
     world: demo.game.OpenWorld,
-    camera: rome.host.Camera2D,
+    camera: rome.render2d.Camera2D,
     paused: bool,
     aspect: f32,
     alpha: f32,
-    mut out: Vec<rome.host.Instance2D>,
+    mut r2d: rome.render2d.CircleRenderer2D,
 ) -> (u64, bool) {
-    out.clear()
+    r2d.clear()
     let use_linear: bool = demo.game.for_each_open_world_visual(
         world,
         camera.x,
@@ -120,14 +138,12 @@ pub fn gather_open_world_instances(
         alpha,
         FIXED_DT_S,
     ) { x, y, radius, rgba =>
-        if out.len() < rome.host.MAX_INSTANCES {
-            out.push(rome.host.Instance2D { x, y, radius, rgba })
-        }
+        r2d.push(x, y, radius, rgba)
     }
-    (out.len(), use_linear)
+    (r2d.queued_count(), use_linear)
 }
 
-/// Packs visible static (TLAS/BLAS frustum cull) and dynamic entities into `app.visible_instances`
+/// Packs visible static (TLAS/BLAS frustum cull) and dynamic entities directly into `app.r2d`
 /// using Floating Origin (`f64` camera subtraction) with **0 heap allocs and 0 buffer copies**.
 @inline(never)
 pub fn DemoApp.gather_visible_instances(
@@ -141,19 +157,18 @@ pub fn DemoApp.gather_visible_instances(
         app.paused,
         aspect,
         alpha,
-        mut app.visible_instances,
+        mut app.r2d,
     )
 }
 
 /// Runs one complete shipping frame: camera update, `Fixed`-timestep simulation substeps,
-/// zero-alloc frustum/linear instance gather, and direct `@ptr` Vulkan instanced present.
+/// direct staging gather, and ReBAR Vulkan 1.3 instanced present.
 pub fn DemoApp.step_and_render(
     mut app: DemoApp,
     surf: rome.host.SurfaceHandle,
-    mut r2d: rome.host.CircleRenderer2D,
     ps: rome.host.PollState,
     dt_frame_ns: u64,
-) -> rome.host.FrameStats needs { rome.host.Gfx, std.tasks.Tasks } fails { rome.host.Error } {
+) -> DemoFrameStats needs { rome.host.Gfx, std.tasks.Tasks } fails { rome.host.Error } {
     let t_frame0: u64 = std.perf.now_ns()
     let clamped_ns: u64 = if dt_frame_ns > 50000000u64 { 50000000u64 } else { dt_frame_ns }
     let dt_cam_s: f32 = clamped_ns.to_f32() * 0.000000001f32
@@ -188,24 +203,24 @@ pub fn DemoApp.step_and_render(
 
     let half_h: f32 = app.camera.half_height
     let half_w: f32 = half_h * aspect
-    // Guarantee >= 1.5 px radius even when zoomed all the way out to 16 km.
     let min_world_r: f32 = (half_h * 2.0f32 / fb_h) * 1.5f32
 
     let t_p0: u64 = std.perf.now_ns()
-    let _rc = r2d.render_instances(
+    let empty_rb: [u8; 0] = []
+    let _rc = app.r2d.submit_queued(
         surf,
         rome.host.ClearColor.rgba(0.035f32, 0.050f32, 0.080f32, 1.0f32),
         1.0f32 / half_w,
         1.0f32 / half_h,
         min_world_r,
-        app.visible_instances.view_of(),
+        mut empty_rb,
     )?
     let present_us: u32 = ((std.perf.now_ns() - t_p0) / 1000u64).to_u32()
     let frame_us: u32 = ((std.perf.now_ns() - t_frame0) / 1000u64).to_u32()
 
     let idx: u64 = app.frame_index
     app.frame_index = app.frame_index.wrapping_add(1u64)
-    rome.host.FrameStats {
+    DemoFrameStats {
         frame_index: idx,
         sim_ticks,
         visible_instances: vis_count.to_u32(),
@@ -217,7 +232,7 @@ pub fn DemoApp.step_and_render(
     }
 }
 
-/// Pure shipping `Rome` open-world entrypoint (`apps/demo` — ZERO `tools/*` linked!).
+/// Pure shipping `Rome` open-world entrypoint (`apps/demo/ship` — ZERO `tools/*` linked!).
 /// Controls: `WASD` pan, Mouse Wheel / `Q`/`E` / `+`/`-` zoom, `Space` pause, `ESC` quit.
 pub fn main() -> u8 {
     let ok: bool = provide { std.sys.SystemStdio, std.tasks.PoolTasks, rome.host.GfxSys } {
@@ -232,7 +247,7 @@ pub fn main() -> u8 {
                     enable_depth: false,
                 }
                 let surf = rome.host.Gfx.open(config)?
-                let r2d = rome.host.CircleRenderer2D.create(surf, rome.host.MAX_INSTANCES)?
+                app.r2d.attach_gpu(surf)?
                 let info = rome.host.Gfx.gpu_info(surf)
                 std.sys.Stdio.eprintln(
                     "ROME_DEMO gpu=${info.device_name} discrete=${info.is_discrete} entities=${app.world.entities.live_count()}",
@@ -243,14 +258,14 @@ pub fn main() -> u8 {
                 let frames_in_sec: u64 = 0u64
                 loop {
                     let ps = rome.host.Gfx.poll(surf)
-                    if !ps.open || (ps.key_bits & rome.host.KEY_ESC) != 0u32 {
+                    if !ps.open || ps.is_key_down(rome.host.KEY_CODE_ESCAPE) {
                         break
                     }
                     let now_ns: u64 = std.perf.now_ns()
                     let dt_ns: u64 = now_ns.wrapping_sub(prev_ns)
                     prev_ns = now_ns
 
-                    let stats = app.step_and_render(surf, mut r2d, ps, dt_ns)?
+                    let stats = app.step_and_render(surf, ps, dt_ns)?
                     frames_in_sec = frames_in_sec.wrapping_add(1u64)
 
                     if now_ns.wrapping_sub(report_ns) >= 1000000000u64 {
@@ -262,7 +277,7 @@ pub fn main() -> u8 {
                         report_ns = now_ns
                     }
                 }
-                r2d.destroy(surf)
+                app.r2d.destroy(surf)
                 rome.host.Gfx.close(surf)
                 true
             } catch {

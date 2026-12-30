@@ -316,7 +316,7 @@ impl rome.core.WorldAccess for DemoWorld {
     }
 }
 
-impl rome.sim.grid2d.Spatial2DView for DemoWorld {
+impl rome.sim.Spatial2DView for DemoWorld {
     fn bounds_2d(w: Self, loc: rome.core.Location) -> rome.sim.Bounds2D {
         let r: u64 = loc.row.to_u64()
         match loc.table {

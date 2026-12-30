@@ -1,12 +1,15 @@
 namespace rome.host
 
-test "host HeadlessGfx and 512-key PollState run cleanly with zero FFI and zero window" {
+test "host HeadlessGfx, 512-key PollState, mouse_dx/dy, and set_cursor_locked work with zero FFI" {
     provide { HeadlessGfx } {
         let config = WindowConfig.default_720p("Rome Headless")
         let surf = Gfx.open(config)?
         assert surf.raw == 1u64
+        Gfx.set_cursor_locked(surf, true)
+        Gfx.set_cursor_locked(surf, false)
         let ps = Gfx.poll(surf)
         assert ps.open && ps.fb_width == 1280u32 && ps.fb_height == 720u32
+        assert ps.mouse_dx == 0.0f64 && ps.mouse_dy == 0.0f64
         assert !ps.is_key_down(KEY_CODE_R)
         assert !ps.is_key_down(KEY_CODE_LEFT_SHIFT)
         ps.set_key_down(KEY_CODE_R)
@@ -19,23 +22,6 @@ test "host HeadlessGfx and 512-key PollState run cleanly with zero FFI and zero 
 
         let rc = clear_present(surf, ClearColor.rgba(0.08f32, 0.10f32, 0.14f32, 1.0f32))?
         assert rc == 0i32
-
-        let r2d = CircleRenderer2D.create(surf, 64u64)?
-        let insts: [Instance2D; 2] = [
-            Instance2D { x: 0.0f32, y: 0.0f32, radius: 10.0f32, rgba: pack_rgba(255u8, 180u8, 64u8, 255u8) },
-            Instance2D { x: 25.0f32, y: -15.0f32, radius: 4.0f32, rgba: pack_rgba(80u8, 200u8, 255u8, 255u8) },
-        ]
-        let rc2 = r2d.render_instances(
-            surf,
-            ClearColor.rgba(0.05f32, 0.07f32, 0.11f32, 1.0f32),
-            0.01f32,
-            0.01f32,
-            0.5f32,
-            insts,
-        )?
-        assert rc2 == 0i32
-        r2d.destroy(surf)
-
         let info = Gfx.gpu_info(surf)
         assert info.device_name == "HeadlessGfx"
         Gfx.close(surf)
@@ -67,7 +53,7 @@ test "host FFI @ptr SoA float slice crosses Blood->C with 0 allocs, 0 copies, an
     assert copies == 0u64
 }
 
-test "host live Vulkan 1.3 + GLFW smoke: skips headlessly if no display, otherwise presents 5 clean frames" {
+test "host live Vulkan 1.3 + GLFW smoke: skips headlessly if no display, otherwise presents 5 frames with Reverse-Z depth" {
     provide { GfxSys } {
         if !has_display() {
             provide { std.sys.SystemStdio } {
@@ -79,9 +65,9 @@ test "host live Vulkan 1.3 + GLFW smoke: skips headlessly if no display, otherwi
             let config = WindowConfig {
                 width: 640u32,
                 height: 360u32,
-                title: "Rome Vulkan 1.3 Dynamic RHI Smoke",
+                title: "Rome Pure Bridge Vulkan 1.3 Smoke",
                 present_mode: .Mailbox,
-                enable_depth: false,
+                enable_depth: true,
             }
             let surf = Gfx.open(config)?
             assert surf.raw != 0u64
@@ -93,41 +79,35 @@ test "host live Vulkan 1.3 + GLFW smoke: skips headlessly if no display, otherwi
             }
             assert !info.device_name.is_empty()
             assert info.api_version != 0u32
-
-            let r2d = CircleRenderer2D.create(surf, 128u64)?
-            let insts: Vec<Instance2D> = Vec.with_capacity<Instance2D>(64u64)
-            for i in 0u64..64u64 {
-                let ang: f32 = (i.to_f32() / 64.0f32) * 6.2831853f32
-                insts.push(Instance2D {
-                    x: std.f32.cos(ang) * 40.0f32,
-                    y: std.f32.sin(ang) * 24.0f32,
-                    radius: 2.5f32,
-                    rgba: pack_rgba(90u8, 210u8, 255u8, 240u8),
-                })
-            }
             for f in 0u64..5u64 {
                 let ps = Gfx.poll(surf)
                 if !ps.open {
                     break
                 }
-                let shade: f32 = 0.04f32 + (f.to_f32() * 0.01f32)
-                let rc = r2d.render_instances(
-                    surf,
-                    ClearColor.rgba(shade, 0.06f32, 0.10f32, 1.0f32),
-                    1.0f32 / 80.0f32,
-                    1.0f32 / 45.0f32,
-                    0.25f32,
-                    insts.view_of(),
-                )?
-                assert rc >= 0i32
+                assert ps.mouse_dx == 0.0f64 || f > 0u64
+                assert ps.mouse_dy == 0.0f64 || f > 0u64
+                let st = Gfx.begin_frame(surf)?
+                if st == 0i32 {
+                    let shade: f32 = 0.04f32 + (f.to_f32() * 0.02f32)
+                    let _ = Gfx.begin_pass(
+                        surf,
+                        ClearColor.rgba(shade, 0.08f32, 0.14f32, 1.0f32),
+                        0.0f32,
+                        CLEAR_COLOR | CLEAR_DEPTH,
+                    )?
+                    Gfx.set_viewport(surf, 0.0f32, 0.0f32, ps.fb_width.to_f32(), ps.fb_height.to_f32(), 0.0f32, 1.0f32)
+                    Gfx.set_scissor(surf, 0i32, 0i32, ps.fb_width, ps.fb_height)
+                    Gfx.end_pass(surf)
+                    let rc = Gfx.end_frame(surf)?
+                    assert rc >= 0i32
+                }
             }
-            r2d.destroy(surf)
             Gfx.close(surf)
         }
     }
 }
 
-test "host headless Offscreen Vulkan 1.3 RHI renders Blood-driven 2D circles with ZERO GLFW and reads back RGBA8" {
+test "host headless Offscreen + Depth + Multi-pass + Deferred Free passes Vulkan Synchronization Validation" {
     provide { GfxSys } {
         provide { NativeGfx } {
             let w: u32 = 320u32
@@ -137,64 +117,59 @@ test "host headless Offscreen Vulkan 1.3 RHI renders Blood-driven 2D circles wit
             let info = Gfx.gpu_info(surf)
             assert !info.device_name.is_empty()
 
-            let r2d = CircleRenderer2D.create(surf, 64u64)?
-            let insts: [Instance2D; 2] = [
-                Instance2D { x: 0.0f32, y: 0.0f32, radius: 12.0f32, rgba: pack_rgba(64u8, 230u8, 120u8, 255u8) },
-                Instance2D { x: 25.0f32, y: 0.0f32, radius: 8.0f32, rgba: pack_rgba(255u8, 90u8, 80u8, 255u8) },
-            ]
             let byte_len: u64 = w.to_u64() * h.to_u64() * 4u64
             let rgba: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
-
-            // 1) Render with empty readback slice (0 readback cost).
             let empty_rb: [u8; 0] = []
-            let t0 = std.perf.now_ns()
-            let rc0 = r2d.render_offscreen_rgba(
-                surf,
-                ClearColor.rgba(0.02f32, 0.03f32, 0.05f32, 1.0f32),
-                1.0f32 / 64.0f32,
-                1.0f32 / 36.0f32,
-                0.25f32,
-                insts,
-                mut empty_rb,
-            )?
-            assert rc0 == 0i32
 
-            // 2) Render + GPU->CPU RGBA8 readback.
-            let t1 = std.perf.now_ns()
-            let rc1 = r2d.render_offscreen_rgba(
-                surf,
-                ClearColor.rgba(0.02f32, 0.03f32, 0.05f32, 1.0f32),
-                1.0f32 / 64.0f32,
-                1.0f32 / 36.0f32,
-                0.25f32,
-                insts,
-                mut rgba.slice_mut(0u64, byte_len),
-            )?
-            let rb_us: u64 = (std.perf.now_ns() - t1) / 1000u64
-            let draw_us: u64 = (t1 - t0) / 1000u64
-            assert rc1 == 0i32
+            // 1) Allocate & destroy a per-frame buffer across consecutive non-readback frames
+            //    to stress double-buffered off_images[fi]/depth_images[fi] and Deferred Free!
+            let tmp_buf = Gfx.create_buffer(surf, 1024u64, BUF_VERTEX | BUF_PER_FRAME)?
+            let payload: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+            let _ = Gfx.upload_buffer_f32(surf, tmp_buf, 0u64, payload)?
 
-            // Center pixel (160, 90) MUST hit the bright green circle; corner (0, 0) MUST be dark background!
-            let raw = rgba.view_of()
-            let corner_r = raw[0u64]
-            let corner_g = raw[1u64]
-            let center_off: u64 = (90u64 * w.to_u64() + 160u64) * 4u64
-            let center_r = raw[center_off]
-            let center_g = raw[center_off + 1u64]
-            let center_b = raw[center_off + 2u64]
-            let center_a = raw[center_off + 3u64]
+            for f in 0u64..4u64 {
+                let st = Gfx.begin_frame(surf)?
+                assert st == 0i32
+                // Pass 1: clear color & Reverse-Z depth to 0.0.
+                let _ = Gfx.begin_pass(
+                    surf,
+                    ClearColor.rgba(0.05f32 + f.to_f32() * 0.05f32, 0.25f32, 0.12f32, 1.0f32),
+                    0.0f32,
+                    CLEAR_COLOR | CLEAR_DEPTH,
+                )?
+                Gfx.set_viewport(surf, 0.0f32, 0.0f32, w.to_f32(), h.to_f32(), 0.0f32, 1.0f32)
+                Gfx.set_scissor(surf, 0i32, 0i32, w, h)
+                Gfx.end_pass(surf)
 
-            provide { std.sys.SystemStdio } {
-                std.sys.Stdio.eprintln(
-                    "STEP4_4B_OFFSCREEN gpu=${info.device_name} draw_us=${draw_us} readback_us=${rb_us} corner=(${corner_r},${corner_g}) center=(${center_r},${center_g},${center_b},${center_a})",
-                )
+                // Pass 2 (same frame!): load prior color & depth (tests automatic multi-pass barrier!).
+                let _ = Gfx.begin_pass(
+                    surf,
+                    ClearColor.rgba(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+                    0.0f32,
+                    0u32,
+                )?
+                Gfx.set_viewport(surf, 0.0f32, 0.0f32, (w / 2u32).to_f32(), (h / 2u32).to_f32(), 0.0f32, 1.0f32)
+                Gfx.set_scissor(surf, 0i32, 0i32, w / 2u32, h / 2u32)
+                Gfx.end_pass(surf)
+
+                if f == 1u64 {
+                    // Destroy while frames are in flight -> must use Deferred Free (no vkDeviceWaitIdle!).
+                    Gfx.destroy_buffer(surf, tmp_buf)
+                }
+
+                if f == 3u64 {
+                    let rc = Gfx.end_frame_readback(surf, mut rgba.slice_mut(0u64, byte_len))?
+                    assert rc == 0i32
+                } else {
+                    let rc = Gfx.end_frame_readback(surf, mut empty_rb)?
+                    assert rc == 0i32
+                }
             }
-            assert corner_g < 80u8
-            assert center_g > 150u8
-            assert center_g > center_r && center_g > center_b
-            assert center_a == 255u8
 
-            r2d.destroy(surf)
+            let raw = rgba.view_of()
+            assert raw[0u64] > 0u8
+            assert raw[1u64] > raw[0u64] && raw[1u64] > raw[2u64]
+            assert raw[3u64] == 255u8
             Gfx.close(surf)
         }
     }

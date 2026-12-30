@@ -23,11 +23,6 @@ pub struct Entry3D {
     pub loc: rome.core.Location,
 }
 
-/// Focused role-split spatial view contract implemented by 3D game worlds for ray picking.
-pub trait Spatial3DView {
-    fn bounds_3d(w: Self, loc: rome.core.Location) -> rome.sim.Bounds3D;
-}
-
 /// Pre-allocated Flat CSR 3D Spatial Grid (`0 allocs` inside `tick`, deterministic order without cell sorting).
 pub struct Grid3D {
     pub config: Config,
@@ -453,7 +448,7 @@ pub fn Grid3D.count_in_radius(
     hits
 }
 
-priv fn test_cell_pick_3d<W: Spatial3DView>(
+priv fn test_cell_pick_3d<W: rome.sim.Spatial3DView>(
     g: Grid3D,
     w: W,
     ray: rome.sim.Ray3D,
@@ -467,7 +462,7 @@ priv fn test_cell_pick_3d<W: Spatial3DView>(
     let n: u64 = entries.len()
     for k in 0u64..n {
         let loc: rome.core.Location = entries[k].loc
-        let bounds: rome.sim.Bounds3D = Spatial3DView.bounds_3d(w, loc)
+        let bounds: rome.sim.Bounds3D = rome.sim.Spatial3DView.bounds_3d(w, loc)
         if rome.sim.intersect_ray_bounds_3d(ray, bounds, loc, best_t) is .Some(hit) {
             if hit.dist < best_t {
                 best_t = hit.dist
@@ -479,7 +474,7 @@ priv fn test_cell_pick_3d<W: Spatial3DView>(
 }
 
 /// 3D DDA ray-march pick (`O(local)` cells along the ray, zero allocations).
-pub fn Grid3D.pick_at<W: Spatial3DView>(
+pub fn Grid3D.pick_at<W: rome.sim.Spatial3DView>(
     g: Grid3D,
     w: W,
     ray: rome.sim.Ray3D,

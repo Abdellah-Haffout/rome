@@ -31,23 +31,25 @@ flowchart TB
     subgraph Engine["pkg/* — المحرك الخالص المشحون مع اللعبة (نقاء عتادي + سطح شفاف)"]
         Core["pkg/core (rome.core, caps: [] — النواة المغلقة)\n• الذاكرة والهوية: Entities (12B + restore_raw), Table, ChunkedTable, DoubleBuffer, FrameArena\n• الزمن والحتمية: SimClock (dt_ns), InputLog, CounterRng, WorldHasher, CommandQueue, HardwareBudget\n• التوازي الشرطي (parallel.blood, ~60 سطراً): عتبة عمل + work-stealing + اختزال بترتيب الشريحة\n• سطح شفاف: slots_view, chunks_view, DirtyBits, InputLog views, PerfProbe"]
         Sim["pkg/sim (rome.sim, caps: [] — إضافات مكانية نقية بلا خيوط)\n• grid2d/3d (CSR محدود) · sector (عالم مفتوح + Floating Origin + LOD)\n• hash2d/3d (CSR Spatial Hash لا نهائي + dropped_count) · bvh (TLAS/BLAS + pick_at + Frustum Cull)\n• سطح شفاف: استعلامات قراءة حتمية مفتوحة لأي أداة"]
-        Host["pkg/host (rome.host — الوحيدة بـ allow_ffi: true)\n• طبقة C مقسّمة فوق Vulkan 1.3 Dynamic Rendering + GLFW (rome_vk_{device,swapchain,offscreen,rhi}.c):\n  1) Windowed (GLFW + Swapchain + 512-key Raw Input) و Offscreen (Vulkan خالص بلا GLFW)\n  2) RHI عام (Buffers ReBAR + Dynamic Pipelines من أي SPIR-V في Blood + Depth اختياري)\n• رسّامو الألعاب (pkg/host/2d/CircleRenderer2D وغيرها) تُكتب في Blood بلا تعديل C"]
+        Host["pkg/host (rome.host — الوحيدة بـ ffi: Vulkan 1.3 + GLFW — جسر عتادي صرف!)\n• منصة: نافذة GLFW + إدخال خام (512 مفتاح key_words + mouse_dx/dy + cursor_lock)\n• RHI عام: Buffers ReBAR + Dynamic Pipelines + Depth مضاعف + Multi-pass barriers + Deferred Free\n• صفر رسّامي 2D/3D، صفر شيدرز، صفر FrameStats، صفر مفاتيح لعبة داخل C"]
+        R2D["pkg/render2d (rome.render2d — حزمة رسم اختيارية فوق RHI)\n• CircleRenderer2D + shaders/2d/ — صفر تعديل على pkg/host"]
     end
 
     Game --> Core
     Game --> Sim
     Ship --> Game
     Ship --> Host
+    Ship --> R2D
     Dev --> Game
     Dev --> Host
+    Dev --> R2D
     Dev --> Agent
+    R2D --> Host
     Agent --> Core
     ThirdParty --> Core
     ThirdParty --> Sim
     ThirdParty --> Host
     Sim --> Core
-    Host --> Core
-    Host --> Sim
 ```
 
 ### هيكل المجلدات الرسمي (`workspace.blood`: `members: ["pkg/*", "tools/*", "apps/**"]`)
@@ -61,7 +63,8 @@ rome/
 ├── pkg/                 # === المحرك الخالص المشحون مع اللعبة (صفر أدوات تطوير أو طرف ثالث) ===
 │   ├── core/            # rome.core  (caps: [] — storage/ · determinism/ · execution/ · tests/)
 │   ├── sim/             # rome.sim   (caps: [] — shared/ · 2d/ · 3d/ · tests/ — فصل تام بين 2D و3D)
-│   └── host/            # rome.host  (الوحيدة بـ allow_ffi: true — platform/ · rhi/ · 2d/ · c/ · shaders/2d/ · tests/)
+│   ├── host/            # rome.host     (الوحيدة بـ ffi — جسر صرف: platform/ · rhi/ · c/ · tests/)
+│   └── render2d/        # rome.render2d (رسم 2D اختياري فوق RHI: renderer2d · shaders2d · shaders/2d/)
 ├── tools/               # === أدوات التطوير والطرف الثالث (تُبنى فوق pkg/* وتُنزع عند الشحن) ===
 │   └── agent/           # rome.agent (caps: [] — semantic/ · interactive/ · tests/)
 └── apps/                # === الألعاب (نمط موحّد: core/ منطق نقي · ship/ شحن بلا tools/* · dev/ تطوير للوكيل) ===
@@ -79,7 +82,7 @@ rome/
 | :--- | :--- | :--- |
 | **`pkg/core`** | `Entities.slots_view()` / `free_head()` / `restore_raw()`، `Table.cols` و`ChunkedTable.chunks_view()`، `DirtyBits` / `ChunkDirty` و`spawned`/`despawned`، `SimClock` و`InputLog`، `WorldHasher`، `PerfProbe` / `HardwareBudget`، وبنى `pub struct` القابلة للعكس وقت الترجمة عبر `std.meta` (`@deriver`). | أي سلاسل نصية أو `JSON` أو كود وكيل أو محرر أو مخطط لعبة. |
 | **`pkg/sim`** | استعلامات قراءة نقية (`pick_at`، `for_each_in_radius`، `for_each_in_aabb`، `count_in_aabb`، `root_bounds`، `bucket_stats`، تحويلات `Sector`). | أي خيوط (`Tasks`) أو `FFI` أو تبعية على `tools/*`. |
-| **`pkg/host`** | وضع `Windowed` (`GLFW + Swapchain`) ووضع `Offscreen` (`Vulkan` خالص بلا GLFW/X11/Wayland بمشاركة نفس `VkPipeline` و`SRGB` مع قراءة `RGBA8` خام عند الطلب فقط)، وبيانات إطار ومدخلات خام (`PollState`, `FrameStats`, `Camera2D`) دون فرض سياسة لعبة (مثل `ESC`). | أي تبعية على `tools/*`، أو ترميز `PNG`/فيديو، أو كود وكيل، أو لوحات محرر. |
+| **`pkg/host`** | جسر عتادي صرف: `Windowed` (`GLFW + Swapchain`) و`Offscreen` (`Vulkan` خالص بلا GLFW/X11/Wayland بمضاعفة صور `color/depth` لكل `frame-in-flight` + قراءة `RGBA8` عند الطلب فقط)، `RHI` عام (`Buffers ReBAR`, `Dynamic Pipelines`, `Deferred Free`, حواجز `Multi-pass` آلية، `viewport/scissor`)، وإدخال خام (`key_words: [u64; 8]`، `mouse_dx/dy`، `set_cursor_locked`). | أي رسّامي `2D/3D` أو شيدرز، أي `FrameStats`/إحصاءات محاكاة، أي مفاتيح لعبة (`KEY_W..MINUS`)، أي تبعية على `tools/*` أو `PNG`. |
 
 ---
 
@@ -153,6 +156,28 @@ rome/
 - [x] `blood check --all-errors`، `blood lint` (`0` ملاحظات)، و`blood map --deps` يثبت عزل `pkg/host` التام عن `tools/*`.
 - [x] إثبات `@ptr` صفر-نسخ (`0 allocs / 0 copies`) وتطابق بتّي IEEE-754 بين شرائح `Blood` و`c/rome_gfx.c`.
 - [x] نجاح `HeadlessGfx` واختبار `Vulkan + GLFW` المحصّن (`render_finished[image_index]`, `PresentMode.Mailbox`, `ROME_VK_VALIDATION=1`) وإقفال أول `git commit` نظيف.
+
+---
+
+## الثوابت المشتركة وعقد الجسر الصرف (مُثبّتة قبل خطوات التوسّع)
+
+- **نظام الإحداثيات وقاعدة عكس `Y` الوحيدة:** `Right-Handed, +Y Up, -Z Forward` (مطابق لمعيار `glTF`). يُعكَس المحور `Y` مرة واحدة فقط داخل مصفوفة الإسقاط (`P[1][1] = -P[1][1]`) مع `Viewport` موجب الارتفاع (`y = 0, height = +h`) وترتيب وجوه أمامية **`CCW`** (`front_face` قابل للضبط عبر `PipelineConfig`).
+- **العمق للـ `3D` (`Reverse-Z`):** عمق `D32_SFLOAT`، قيمة مسح العمق **`0.0`**، واختبار **`GreaterOrEqual`** (`depth_compare` قابل للضبط في `PipelineConfig` لدعم `2D`/`3D`/الظلال).
+- **عقد `pkg/host` كجسر صرف وضوابط التوسّع:**
+  - `pkg/host` لا يحتوي رسّامي `2D/3D` ولا شيدرز ولا `FrameStats` ولا أسماء مفاتيح لعبة داخل C؛ يُوسَّع على دفعات نادرة فقط عند وجود مستهلك حي.
+  - تزامن `RenderTarget` بسيط وآلي داخل C (`ATTACHMENT ↔ SHADER_READ`) — بلا `Render Graph` عام مبكراً.
+  - حماية حدود `Blood ↔ GLSL` بمضاعفات **`16 B`** وتجنّب `vec3` في `std430`.
+  - قبول مسار `staging → memcpy → ReBAR` حالياً كخيار آمن وسريع، وتأجيل `Command Stream` / `DrawIndirect` حتى وجود مئات الـ `draw calls` فعلياً.
+
+---
+
+## خطة الخطوات التدريجية (بعد `v0.1` — كل خطوة فوق سابقتها)
+
+1. **الخطوة 1 (تطهير `pkg/host` وإغلاق الثغرات):** إخراج `2d/` إلى `pkg/render2d`، إخراج `FrameStats` ومفاتيح اللعبة `ROME_KEY_W..MINUS`، إزالة نسخة `Vec<Instance2D>` الوسيطة، مضاعفة `depth_image`/`off_image` بعدد `ROME_MAX_FRAMES_IN_FLIGHT = 2`، حواجز `begin_pass` المتعددة، `Deferred Free` بدل `vkDeviceWaitIdle`، تحكم كامل في `depth_compare`/`front_face`/`polygon_mode` و`set_viewport`/`set_scissor`، `mouse_dx/dy` + `set_cursor_locked` + مواءمة `VirtualInput`، ونقل `Spatial2DView`/`Spatial3DView` من `grid` إلى `geom` في `pkg/sim`.
+2. **الخطوة 2 (`Textures + Bindless + RenderTargets`):** إضافة `rome_vk_texture.c` فوق نفس `Vulkan 1.3` وتوسيع `pkg/render2d` (`Textured Quads/Sprites/Rects/Lines`) عند وجود مستهلك حي.
+3. **الخطوة 3 (قياس `pkg/sim/3d` + تأسيس `pkg/render3d`):** `Frustum3D` + `seen[16]` في `hash3d` + بنشمارك `3D` + `Camera3D` (`Floating Origin` + `Reverse-Z`) + `Mega-Buffer` + مشهد `3D` حي يختبره الوكيل عبر `Offscreen`.
+4. **الخطوة 4 (`pkg/assets` + `Shadow Map`):** تحميل `glTF` (`.glb`) وخامات حقيقية + بث قطاعات غير حاجب (`mmap` + `LRU` + `Slab Allocator`) + `Shadow Map`.
+5. **الخطوة 5 (عند الحاجة الفعلية من لعبة):** `pkg/physics3d`، `pkg/audio`، `Animation/Skinning`.
 
 ---
 

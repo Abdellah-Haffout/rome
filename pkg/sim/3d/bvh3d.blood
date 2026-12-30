@@ -410,7 +410,7 @@ pub fn Bvh3D.for_each_in_aabb(
 }
 
 /// Ordered nearest-first 3D ray pick (`O(log N)` over multi-kilometer rays, `0 allocs`).
-pub fn Bvh3D.pick_at_bounded<W: rome.sim.grid3d.Spatial3DView>(
+pub fn Bvh3D.pick_at_bounded<W: rome.sim.Spatial3DView>(
     b: Bvh3D,
     w: W,
     ray: rome.sim.Ray3D,
@@ -469,7 +469,7 @@ pub fn Bvh3D.pick_at_bounded<W: rome.sim.grid3d.Spatial3DView>(
                         it.min_x, it.min_y, it.min_z, it.max_x, it.max_y, it.max_z, best_t,
                     )
                     if it_t >= 0.0f32 && it_t <= best_t {
-                        let shape = rome.sim.grid3d.Spatial3DView.bounds_3d(w, it.loc)
+                        let shape = rome.sim.Spatial3DView.bounds_3d(w, it.loc)
                         if rome.sim.intersect_ray_bounds_3d(ray, shape, it.loc, best_t) is .Some(hit) {
                             if hit.dist < best_t {
                                 best_t = hit.dist
@@ -515,7 +515,7 @@ pub fn Bvh3D.pick_at_bounded<W: rome.sim.grid3d.Spatial3DView>(
     best
 }
 
-pub fn Bvh3D.pick_at<W: rome.sim.grid3d.Spatial3DView>(
+pub fn Bvh3D.pick_at<W: rome.sim.Spatial3DView>(
     b: Bvh3D,
     w: W,
     ray: rome.sim.Ray3D,
@@ -545,7 +545,7 @@ pub fn Tlas3D.rebuild_from_sectors(mut tlas: Tlas3D, sectors: [Bvh3D]) {
     tlas.top.finish_build()
 }
 
-pub fn Tlas3D.pick_at<W: rome.sim.grid3d.Spatial3DView>(
+pub fn Tlas3D.pick_at<W: rome.sim.Spatial3DView>(
     tlas: Tlas3D,
     sectors: [Bvh3D],
     w: W,

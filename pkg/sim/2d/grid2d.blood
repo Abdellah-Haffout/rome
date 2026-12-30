@@ -21,11 +21,6 @@ pub struct Entry2D {
     pub loc: rome.core.Location,
 }
 
-/// Focused role-split spatial view contract implemented by 2D game worlds for ray picking.
-pub trait Spatial2DView {
-    fn bounds_2d(w: Self, loc: rome.core.Location) -> rome.sim.Bounds2D;
-}
-
 /// Pre-allocated Flat CSR 2D Spatial Grid (`0 allocs` inside `tick`, deterministic order without cell sorting).
 /// Pass 1 (`count_points`) caches cell indices into `scratch_cells` so Pass 2 (`scatter_table`)
 /// performs zero float arithmetic and scatters 16-byte `Entry2D` values in one write stream.
@@ -416,7 +411,7 @@ pub fn Grid2D.count_in_radius(
     hits
 }
 
-priv fn test_cell_pick_2d<W: Spatial2DView>(
+priv fn test_cell_pick_2d<W: rome.sim.Spatial2DView>(
     g: Grid2D,
     w: W,
     ray: rome.sim.Ray2D,
@@ -430,7 +425,7 @@ priv fn test_cell_pick_2d<W: Spatial2DView>(
     let n: u64 = entries.len()
     for k in 0u64..n {
         let loc: rome.core.Location = entries[k].loc
-        let bounds: rome.sim.Bounds2D = Spatial2DView.bounds_2d(w, loc)
+        let bounds: rome.sim.Bounds2D = rome.sim.Spatial2DView.bounds_2d(w, loc)
         if rome.sim.intersect_ray_bounds_2d(ray, bounds, loc, best_t) is .Some(hit) {
             if hit.dist < best_t {
                 best_t = hit.dist
@@ -444,7 +439,7 @@ priv fn test_cell_pick_2d<W: Spatial2DView>(
 /// 2D DDA ray-march pick (`O(local)` cells along the ray, zero allocations).
 /// Evaluates the 1-cell border when `max_entity_radius > 0` so objects overhanging a cell edge
 /// are never missed; stops early once `best_t` precedes the next cell boundary.
-pub fn Grid2D.pick_at<W: Spatial2DView>(
+pub fn Grid2D.pick_at<W: rome.sim.Spatial2DView>(
     g: Grid2D,
     w: W,
     ray: rome.sim.Ray2D,

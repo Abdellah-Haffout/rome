@@ -7,6 +7,7 @@ Package {
         Dep { name: "rome.core", caps: [] }
         Dep { name: "rome.sim", caps: [] }
         Dep { name: "rome.host", caps: [], allow_ffi: true }
+        Dep { name: "rome.render2d", caps: [] }
         Dep { name: "demo.game", caps: [] }
         Dep { name: "rome.agent", caps: [] }
     ]

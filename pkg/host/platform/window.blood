@@ -1,21 +1,8 @@
 namespace rome.host
 
 // ============================================================================
-// Platform Surface, Window, Device & Frame Telemetry Types (Dimension-Agnostic)
+// Pure Platform Surface, Window & Device Types (Zero Game/Sim Telemetry!)
 // ============================================================================
-
-/// Transparent read-only per-frame telemetry exposed by games & consumable by `tools/*`.
-@derive(Copy, Eq, Show)
-pub struct FrameStats {
-    pub frame_index: u64,
-    pub sim_ticks: u32,
-    pub visible_instances: u32,
-    pub sim_us: u32,
-    pub gather_us: u32,
-    pub present_us: u32,
-    pub frame_us: u32,
-    pub cull_used_linear: bool,
-}
 
 @derive(Copy, Eq, Show)
 pub enum Error {

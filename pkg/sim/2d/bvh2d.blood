@@ -422,7 +422,7 @@ pub fn Bvh2D.count_in_aabb(
 
 /// Ordered nearest-first 2D ray pick (`O(log N)` even over multi-kilometer rays, `0 allocs`).
 /// Tests leaf AABBs first and invokes `Spatial2DView.bounds_2d` only on struck leaves.
-pub fn Bvh2D.pick_at_bounded<W: rome.sim.grid2d.Spatial2DView>(
+pub fn Bvh2D.pick_at_bounded<W: rome.sim.Spatial2DView>(
     b: Bvh2D,
     w: W,
     ray: rome.sim.Ray2D,
@@ -478,7 +478,7 @@ pub fn Bvh2D.pick_at_bounded<W: rome.sim.grid2d.Spatial2DView>(
                         it.min_x, it.min_y, it.max_x, it.max_y, best_t,
                     )
                     if it_t >= 0.0f32 && it_t <= best_t {
-                        let shape = rome.sim.grid2d.Spatial2DView.bounds_2d(w, it.loc)
+                        let shape = rome.sim.Spatial2DView.bounds_2d(w, it.loc)
                         if rome.sim.intersect_ray_bounds_2d(ray, shape, it.loc, best_t) is .Some(hit) {
                             if hit.dist < best_t {
                                 best_t = hit.dist
@@ -518,7 +518,7 @@ pub fn Bvh2D.pick_at_bounded<W: rome.sim.grid2d.Spatial2DView>(
     best
 }
 
-pub fn Bvh2D.pick_at<W: rome.sim.grid2d.Spatial2DView>(
+pub fn Bvh2D.pick_at<W: rome.sim.Spatial2DView>(
     b: Bvh2D,
     w: W,
     ray: rome.sim.Ray2D,
@@ -657,7 +657,7 @@ pub fn Tlas2D.for_each_in_aabb(
 }
 
 /// Two-level nearest-first 2D ray pick across multi-sector open worlds (`0 allocs`).
-pub fn Tlas2D.pick_at<W: rome.sim.grid2d.Spatial2DView>(
+pub fn Tlas2D.pick_at<W: rome.sim.Spatial2DView>(
     tlas: Tlas2D,
     sectors: [Bvh2D],
     w: W,

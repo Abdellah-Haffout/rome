@@ -236,6 +236,10 @@ int rome_vk_recreate_swapchain(RomeGfxContext *ctx) {
     if (fbw <= 0 || fbh <= 0) return 0;
 
     vkDeviceWaitIdle(ctx->device);
+    for (uint32_t i = 0; i < ROME_MAX_FRAMES_IN_FLIGHT; ++i) {
+        ctx->slot_busy[i] = 0;
+    }
+    rome_rhi_flush_deferred(ctx, 1);
     rome_vk_destroy_swapchain_resources(ctx);
     ctx->framebuffer_resized = 0;
     return rome_vk_create_swapchain_resources(ctx);
@@ -290,6 +294,8 @@ uint64_t rome_gfx_open(
     ctx->enable_depth = enable_depth != 0u ? 1 : 0;
     ctx->window = win;
     ctx->preferred_present_mode = present_mode;
+    // Zero mouse delta on the very first poll frame (prevents initial jump).
+    ctx->mouse_delta_reset = 1;
 
     glfwSetWindowUserPointer(win, ctx);
     glfwSetFramebufferSizeCallback(win, rome_fb_resize_cb);
@@ -322,7 +328,23 @@ uint64_t rome_gfx_open(
     return (uint64_t)(uintptr_t)ctx;
 }
 
-// All standard GLFW keyboard codes to scan into the 512-key raw bitset (zero game hardcoding!).
+void rome_gfx_set_cursor_locked(uint64_t handle, uint32_t locked) {
+    if (handle == 0) return;
+    RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
+    if (ctx->is_offscreen || ctx->window == NULL) return;
+    int want = locked != 0u ? 1 : 0;
+    if (want == ctx->cursor_locked) return;
+
+    glfwSetInputMode(ctx->window, GLFW_CURSOR, want ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+    if (glfwRawMouseMotionSupported()) {
+        glfwSetInputMode(ctx->window, GLFW_RAW_MOUSE_MOTION, want ? GLFW_TRUE : GLFW_FALSE);
+    }
+    ctx->cursor_locked = want;
+    // Reset delta on lock/unlock transition so camera never snaps.
+    ctx->mouse_delta_reset = 1;
+}
+
+// All standard GLFW keyboard codes scanned into the raw 512-key bitset (zero game hardcoding!).
 static const int ROME_SCAN_KEYS[] = {
     GLFW_KEY_SPACE, GLFW_KEY_APOSTROPHE, GLFW_KEY_COMMA, GLFW_KEY_MINUS, GLFW_KEY_PERIOD, GLFW_KEY_SLASH,
     GLFW_KEY_0, GLFW_KEY_1, GLFW_KEY_2, GLFW_KEY_3, GLFW_KEY_4, GLFW_KEY_5, GLFW_KEY_6, GLFW_KEY_7, GLFW_KEY_8, GLFW_KEY_9,
@@ -350,11 +372,12 @@ int32_t rome_gfx_poll_events(
     uint32_t *out_fb_h,
     double *out_mouse_x,
     double *out_mouse_y,
+    double *out_mouse_dx,
+    double *out_mouse_dy,
     float *out_mouse_ndc_x,
     float *out_mouse_ndc_y,
     double *out_scroll_y,
     uint32_t *out_mouse_buttons,
-    uint32_t *out_key_bits,
     uint64_t *out_key_words,
     size_t out_key_words_len
 ) {
@@ -368,11 +391,12 @@ int32_t rome_gfx_poll_events(
         *out_fb_h = ctx->off_height;
         *out_mouse_x = 0.0;
         *out_mouse_y = 0.0;
+        *out_mouse_dx = 0.0;
+        *out_mouse_dy = 0.0;
         *out_mouse_ndc_x = 0.0f;
         *out_mouse_ndc_y = 0.0f;
         *out_scroll_y = 0.0;
         *out_mouse_buttons = 0u;
-        *out_key_bits = 0u;
         return 1;
     }
 
@@ -390,6 +414,17 @@ int32_t rome_gfx_poll_events(
     glfwGetCursorPos(ctx->window, &mx, &my);
     *out_mouse_x = mx;
     *out_mouse_y = my;
+    if (ctx->mouse_delta_reset) {
+        *out_mouse_dx = 0.0;
+        *out_mouse_dy = 0.0;
+        ctx->mouse_delta_reset = 0;
+    } else {
+        *out_mouse_dx = mx - ctx->last_mouse_x;
+        *out_mouse_dy = my - ctx->last_mouse_y;
+    }
+    ctx->last_mouse_x = mx;
+    ctx->last_mouse_y = my;
+
     if (win_w > 0 && win_h > 0) {
         *out_mouse_ndc_x = (float)((mx / (double)win_w) * 2.0 - 1.0);
         *out_mouse_ndc_y = (float)(1.0 - (my / (double)win_h) * 2.0);
@@ -406,7 +441,7 @@ int32_t rome_gfx_poll_events(
     if (glfwGetMouseButton(ctx->window, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS) mb |= ROME_MOUSE_MIDDLE;
     *out_mouse_buttons = mb;
 
-    // Populate full 512-key raw bitset (every standard GLFW key available in Blood with 0 C edits!).
+    // Pure raw 512-key bitset — ZERO game-specific key hardcoding in C!
     if (out_key_words != NULL && out_key_words_len >= ROME_KEY_WORDS) {
         size_t n_keys = sizeof(ROME_SCAN_KEYS) / sizeof(ROME_SCAN_KEYS[0]);
         for (size_t i = 0; i < n_keys; ++i) {
@@ -417,26 +452,6 @@ int32_t rome_gfx_poll_events(
             }
         }
     }
-
-    // Legacy compact bitmask for fast 10-key checks & InputLog parity.
-    uint32_t kb = 0u;
-    if (glfwGetKey(ctx->window, GLFW_KEY_W) == GLFW_PRESS) kb |= ROME_KEY_W;
-    if (glfwGetKey(ctx->window, GLFW_KEY_A) == GLFW_PRESS) kb |= ROME_KEY_A;
-    if (glfwGetKey(ctx->window, GLFW_KEY_S) == GLFW_PRESS) kb |= ROME_KEY_S;
-    if (glfwGetKey(ctx->window, GLFW_KEY_D) == GLFW_PRESS) kb |= ROME_KEY_D;
-    if (glfwGetKey(ctx->window, GLFW_KEY_SPACE) == GLFW_PRESS) kb |= ROME_KEY_SPACE;
-    if (glfwGetKey(ctx->window, GLFW_KEY_ESCAPE) == GLFW_PRESS) kb |= ROME_KEY_ESC;
-    if (glfwGetKey(ctx->window, GLFW_KEY_Q) == GLFW_PRESS) kb |= ROME_KEY_Q;
-    if (glfwGetKey(ctx->window, GLFW_KEY_E) == GLFW_PRESS) kb |= ROME_KEY_E;
-    if (glfwGetKey(ctx->window, GLFW_KEY_EQUAL) == GLFW_PRESS ||
-        glfwGetKey(ctx->window, GLFW_KEY_KP_ADD) == GLFW_PRESS) {
-        kb |= ROME_KEY_PLUS;
-    }
-    if (glfwGetKey(ctx->window, GLFW_KEY_MINUS) == GLFW_PRESS ||
-        glfwGetKey(ctx->window, GLFW_KEY_KP_SUBTRACT) == GLFW_PRESS) {
-        kb |= ROME_KEY_MINUS;
-    }
-    *out_key_bits = kb;
 
     return glfwWindowShouldClose(ctx->window) ? 0 : 1;
 }

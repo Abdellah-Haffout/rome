@@ -22,6 +22,25 @@ int rome_vk_has_instance_layer(const char *layer_name) {
     return found;
 }
 
+int rome_vk_has_instance_ext(const char *ext_name) {
+    uint32_t count = 0;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &count, NULL) != VK_SUCCESS || count == 0) {
+        return 0;
+    }
+    VkExtensionProperties *exts = (VkExtensionProperties *)calloc(count, sizeof(*exts));
+    if (!exts) return 0;
+    vkEnumerateInstanceExtensionProperties(NULL, &count, exts);
+    int found = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (strcmp(exts[i].extensionName, ext_name) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    free(exts);
+    return found;
+}
+
 int rome_vk_find_memory_type(
     VkPhysicalDevice phys,
     uint32_t type_filter,
@@ -57,18 +76,50 @@ int rome_vk_create_instance(
     int enable_val = (want_val != NULL && strcmp(want_val, "1") == 0 &&
                       rome_vk_has_instance_layer(val_layers[0]));
 
+    const char *want_sync = getenv("ROME_VK_SYNC_VALIDATION");
+    int enable_sync_feat = enable_val &&
+                           (want_sync == NULL || strcmp(want_sync, "0") != 0) &&
+                           rome_vk_has_instance_ext(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+
+    uint32_t total_exts = extra_ext_count + (enable_sync_feat ? 1u : 0u);
+    const char **all_exts = NULL;
+    if (total_exts > 0u) {
+        all_exts = (const char **)calloc(total_exts, sizeof(const char *));
+        if (!all_exts) return 0;
+        for (uint32_t i = 0; i < extra_ext_count; ++i) {
+            all_exts[i] = extra_exts[i];
+        }
+        if (enable_sync_feat) {
+            all_exts[extra_ext_count] = VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME;
+        }
+    }
+
+    VkValidationFeatureEnableEXT sync_enables[1] = {
+        VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT,
+    };
+    VkValidationFeaturesEXT val_feats;
+    memset(&val_feats, 0, sizeof(val_feats));
+    val_feats.sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT;
+    val_feats.enabledValidationFeatureCount = 1u;
+    val_feats.pEnabledValidationFeatures = sync_enables;
+
     VkInstanceCreateInfo ici;
     memset(&ici, 0, sizeof(ici));
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
-    ici.enabledExtensionCount = extra_ext_count;
-    ici.ppEnabledExtensionNames = extra_exts;
+    ici.enabledExtensionCount = total_exts;
+    ici.ppEnabledExtensionNames = all_exts;
     if (enable_val) {
         ici.enabledLayerCount = 1u;
         ici.ppEnabledLayerNames = val_layers;
+        if (enable_sync_feat) {
+            ici.pNext = &val_feats;
+        }
     }
 
-    return vkCreateInstance(&ici, NULL, &ctx->instance) == VK_SUCCESS;
+    VkResult res = vkCreateInstance(&ici, NULL, &ctx->instance);
+    free(all_exts);
+    return res == VK_SUCCESS;
 }
 
 static int device_has_swapchain_ext(VkPhysicalDevice dev) {
@@ -244,6 +295,15 @@ int rome_vk_create_logical_device_and_sync(RomeGfxContext *ctx) {
         q_count++;
     }
 
+    VkPhysicalDeviceFeatures avail_feats;
+    vkGetPhysicalDeviceFeatures(ctx->phys_device, &avail_feats);
+    VkPhysicalDeviceFeatures enable_feats;
+    memset(&enable_feats, 0, sizeof(enable_feats));
+    if (avail_feats.fillModeNonSolid) {
+        enable_feats.fillModeNonSolid = VK_TRUE;
+        ctx->supports_non_solid_fill = 1;
+    }
+
     VkPhysicalDeviceVulkan13Features v13;
     memset(&v13, 0, sizeof(v13));
     v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
@@ -257,6 +317,7 @@ int rome_vk_create_logical_device_and_sync(RomeGfxContext *ctx) {
     dci.pNext = &v13;
     dci.queueCreateInfoCount = q_count;
     dci.pQueueCreateInfos = qcis;
+    dci.pEnabledFeatures = &enable_feats;
     if (!ctx->is_offscreen) {
         dci.enabledExtensionCount = 1u;
         dci.ppEnabledExtensionNames = dev_exts;
@@ -316,17 +377,19 @@ int rome_vk_create_logical_device_and_sync(RomeGfxContext *ctx) {
 
 void rome_vk_destroy_depth_resources(RomeGfxContext *ctx) {
     if (!ctx || ctx->device == VK_NULL_HANDLE) return;
-    if (ctx->depth_view != VK_NULL_HANDLE) {
-        vkDestroyImageView(ctx->device, ctx->depth_view, NULL);
-        ctx->depth_view = VK_NULL_HANDLE;
-    }
-    if (ctx->depth_image != VK_NULL_HANDLE) {
-        vkDestroyImage(ctx->device, ctx->depth_image, NULL);
-        ctx->depth_image = VK_NULL_HANDLE;
-    }
-    if (ctx->depth_mem != VK_NULL_HANDLE) {
-        vkFreeMemory(ctx->device, ctx->depth_mem, NULL);
-        ctx->depth_mem = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < ROME_MAX_FRAMES_IN_FLIGHT; ++i) {
+        if (ctx->depth_views[i] != VK_NULL_HANDLE) {
+            vkDestroyImageView(ctx->device, ctx->depth_views[i], NULL);
+            ctx->depth_views[i] = VK_NULL_HANDLE;
+        }
+        if (ctx->depth_images[i] != VK_NULL_HANDLE) {
+            vkDestroyImage(ctx->device, ctx->depth_images[i], NULL);
+            ctx->depth_images[i] = VK_NULL_HANDLE;
+        }
+        if (ctx->depth_mems[i] != VK_NULL_HANDLE) {
+            vkFreeMemory(ctx->device, ctx->depth_mems[i], NULL);
+            ctx->depth_mems[i] = VK_NULL_HANDLE;
+        }
     }
     ctx->depth_format = VK_FORMAT_UNDEFINED;
 }
@@ -345,57 +408,60 @@ int rome_vk_create_depth_resources(RomeGfxContext *ctx, uint32_t width, uint32_t
         fmt = VK_FORMAT_D16_UNORM;
     }
 
-    VkImageCreateInfo ici;
-    memset(&ici, 0, sizeof(ici));
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = fmt;
-    ici.extent.width = width;
-    ici.extent.height = height;
-    ici.extent.depth = 1u;
-    ici.mipLevels = 1u;
-    ici.arrayLayers = 1u;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    for (uint32_t i = 0; i < ROME_MAX_FRAMES_IN_FLIGHT; ++i) {
+        VkImageCreateInfo ici;
+        memset(&ici, 0, sizeof(ici));
+        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = fmt;
+        ici.extent.width = width;
+        ici.extent.height = height;
+        ici.extent.depth = 1u;
+        ici.mipLevels = 1u;
+        ici.arrayLayers = 1u;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-    if (vkCreateImage(ctx->device, &ici, NULL, &ctx->depth_image) != VK_SUCCESS) {
-        return 0;
-    }
+        if (vkCreateImage(ctx->device, &ici, NULL, &ctx->depth_images[i]) != VK_SUCCESS) {
+            rome_vk_destroy_depth_resources(ctx);
+            return 0;
+        }
 
-    VkMemoryRequirements mr;
-    vkGetImageMemoryRequirements(ctx->device, ctx->depth_image, &mr);
-    int mt = rome_vk_find_memory_type(ctx->phys_device, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mt < 0) {
-        rome_vk_destroy_depth_resources(ctx);
-        return 0;
-    }
+        VkMemoryRequirements mr;
+        vkGetImageMemoryRequirements(ctx->device, ctx->depth_images[i], &mr);
+        int mt = rome_vk_find_memory_type(ctx->phys_device, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mt < 0) {
+            rome_vk_destroy_depth_resources(ctx);
+            return 0;
+        }
 
-    VkMemoryAllocateInfo mai;
-    memset(&mai, 0, sizeof(mai));
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = mr.size;
-    mai.memoryTypeIndex = (uint32_t)mt;
-    if (vkAllocateMemory(ctx->device, &mai, NULL, &ctx->depth_mem) != VK_SUCCESS ||
-        vkBindImageMemory(ctx->device, ctx->depth_image, ctx->depth_mem, 0u) != VK_SUCCESS) {
-        rome_vk_destroy_depth_resources(ctx);
-        return 0;
-    }
+        VkMemoryAllocateInfo mai;
+        memset(&mai, 0, sizeof(mai));
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = (uint32_t)mt;
+        if (vkAllocateMemory(ctx->device, &mai, NULL, &ctx->depth_mems[i]) != VK_SUCCESS ||
+            vkBindImageMemory(ctx->device, ctx->depth_images[i], ctx->depth_mems[i], 0u) != VK_SUCCESS) {
+            rome_vk_destroy_depth_resources(ctx);
+            return 0;
+        }
 
-    VkImageViewCreateInfo ivci;
-    memset(&ivci, 0, sizeof(ivci));
-    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    ivci.image = ctx->depth_image;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = fmt;
-    ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-    ivci.subresourceRange.levelCount = 1u;
-    ivci.subresourceRange.layerCount = 1u;
-    if (vkCreateImageView(ctx->device, &ivci, NULL, &ctx->depth_view) != VK_SUCCESS) {
-        rome_vk_destroy_depth_resources(ctx);
-        return 0;
+        VkImageViewCreateInfo ivci;
+        memset(&ivci, 0, sizeof(ivci));
+        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.image = ctx->depth_images[i];
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = fmt;
+        ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        ivci.subresourceRange.levelCount = 1u;
+        ivci.subresourceRange.layerCount = 1u;
+        if (vkCreateImageView(ctx->device, &ivci, NULL, &ctx->depth_views[i]) != VK_SUCCESS) {
+            rome_vk_destroy_depth_resources(ctx);
+            return 0;
+        }
     }
 
     ctx->depth_format = fmt;

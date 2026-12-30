@@ -97,7 +97,7 @@ pub struct AgentSession {
     pub scratch_vy: Vec<f32>,
     pub scratch_r: Vec<f32>,
     pub scratch_u32: Vec<u32>,
-    pub vis_instances: Vec<rome.host.Instance2D>,
+    pub r2d: rome.render2d.CircleRenderer2D,
     pub rgba_buf: Vec<u8>,
     pub png_buf: Vec<u8>,
     pub off_width: u32,
@@ -176,7 +176,7 @@ pub fn AgentSession.new_scaled(
         scratch_vy: Vec.filled<f32>(1024u64, 0.0f32),
         scratch_r: Vec.filled<f32>(max_rows, 0.0f32),
         scratch_u32: Vec.filled<u32>(max_rows, 0u32),
-        vis_instances: Vec.with_capacity<rome.host.Instance2D>(rome.host.MAX_INSTANCES),
+        r2d: rome.render2d.CircleRenderer2D.detached(rome.render2d.MAX_INSTANCES),
         rgba_buf: Vec.filled<u8>((DEMO_OFF_WIDTH * DEMO_OFF_HEIGHT * 4u32).to_u64(), 0u8),
         png_buf: Vec.with_capacity<u8>((DEMO_OFF_WIDTH * DEMO_OFF_HEIGHT * 4u32).to_u64() + 8192u64),
         off_width: DEMO_OFF_WIDTH,
@@ -569,24 +569,21 @@ priv fn gather_open_world_into(
     cam_y: f64,
     half_h: f32,
     aspect: f32,
-    mut out: Vec<rome.host.Instance2D>,
+    mut r2d: rome.render2d.CircleRenderer2D,
 ) -> (u64, bool) {
-    out.clear()
+    r2d.clear()
     let used_lin = demo.game.for_each_open_world_visual(
         world, cam_x, cam_y, half_h, aspect, true, 1.0f32, 0.016666667f32,
     ) { x, y, radius, rgba =>
-        if out.len() < rome.host.MAX_INSTANCES {
-            out.push(rome.host.Instance2D { x, y, radius, rgba })
-        }
+        r2d.push(x, y, radius, rgba)
     }
-    (out.len(), used_lin)
+    (r2d.queued_count(), used_lin)
 }
 
 /// Renders `OpenWorld` headlessly via `Offscreen Vulkan`, computes `PixelStats`, and writes optional PNG.
 pub fn AgentSession.capture_frame(
     mut s: AgentSession,
     surf: rome.host.SurfaceHandle,
-    mut r2d: rome.host.CircleRenderer2D,
     cam_x: f64,
     cam_y: f64,
     half_h: f32,
@@ -595,18 +592,17 @@ pub fn AgentSession.capture_frame(
     let hh: f32 = std.f32.min(std.f32.max(half_h, 24.0f32), 9500.0f32)
     let aspect: f32 = s.off_width.to_f32() / s.off_height.to_f32()
     let half_w: f32 = hh * aspect
-    let (vis_count, used_lin) = gather_open_world_into(s.world, cam_x, cam_y, hh, aspect, mut s.vis_instances)
+    let (vis_count, used_lin) = gather_open_world_into(s.world, cam_x, cam_y, hh, aspect, mut s.r2d)
 
     let min_world_r: f32 = (hh * 2.0f32 / s.off_height.to_f32()) * 1.5f32
     let byte_len: u64 = s.off_width.to_u64() * s.off_height.to_u64() * 4u64
     let t0 = std.perf.now_ns()
-    let _rc = r2d.render_offscreen_rgba(
+    let _rc = s.r2d.submit_queued(
         surf,
         rome.host.ClearColor.rgba(0.035f32, 0.050f32, 0.080f32, 1.0f32),
         1.0f32 / half_w,
         1.0f32 / hh,
         min_world_r,
-        s.vis_instances.view_of(),
         mut s.rgba_buf.slice_mut(0u64, byte_len),
     )?
     let render_us = (std.perf.now_ns() - t0) / 1000u64

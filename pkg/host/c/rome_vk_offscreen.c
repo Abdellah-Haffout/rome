@@ -31,17 +31,19 @@ void rome_vk_destroy_offscreen_resources(RomeGfxContext *ctx) {
         vkFreeMemory(ctx->device, ctx->readback_mem, NULL);
         ctx->readback_mem = VK_NULL_HANDLE;
     }
-    if (ctx->off_image_view != VK_NULL_HANDLE) {
-        vkDestroyImageView(ctx->device, ctx->off_image_view, NULL);
-        ctx->off_image_view = VK_NULL_HANDLE;
-    }
-    if (ctx->off_image != VK_NULL_HANDLE) {
-        vkDestroyImage(ctx->device, ctx->off_image, NULL);
-        ctx->off_image = VK_NULL_HANDLE;
-    }
-    if (ctx->off_image_mem != VK_NULL_HANDLE) {
-        vkFreeMemory(ctx->device, ctx->off_image_mem, NULL);
-        ctx->off_image_mem = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < ROME_MAX_FRAMES_IN_FLIGHT; ++i) {
+        if (ctx->off_image_views[i] != VK_NULL_HANDLE) {
+            vkDestroyImageView(ctx->device, ctx->off_image_views[i], NULL);
+            ctx->off_image_views[i] = VK_NULL_HANDLE;
+        }
+        if (ctx->off_images[i] != VK_NULL_HANDLE) {
+            vkDestroyImage(ctx->device, ctx->off_images[i], NULL);
+            ctx->off_images[i] = VK_NULL_HANDLE;
+        }
+        if (ctx->off_image_mems[i] != VK_NULL_HANDLE) {
+            vkFreeMemory(ctx->device, ctx->off_image_mems[i], NULL);
+            ctx->off_image_mems[i] = VK_NULL_HANDLE;
+        }
     }
     ctx->readback_size = 0;
 }
@@ -53,59 +55,63 @@ int rome_vk_create_offscreen_resources(RomeGfxContext *ctx, uint32_t width, uint
     ctx->active_color_format = ctx->off_format;
     ctx->readback_size = (VkDeviceSize)width * (VkDeviceSize)height * 4u;
 
-    VkImageCreateInfo ici;
-    memset(&ici, 0, sizeof(ici));
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = ctx->off_format;
-    ici.extent.width = width;
-    ici.extent.height = height;
-    ici.extent.depth = 1u;
-    ici.mipLevels = 1u;
-    ici.arrayLayers = 1u;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    // Allocate one independent offscreen color target per frame-in-flight (prevents WAW hazards!).
+    for (uint32_t i = 0; i < ROME_MAX_FRAMES_IN_FLIGHT; ++i) {
+        VkImageCreateInfo ici;
+        memset(&ici, 0, sizeof(ici));
+        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = ctx->off_format;
+        ici.extent.width = width;
+        ici.extent.height = height;
+        ici.extent.depth = 1u;
+        ici.mipLevels = 1u;
+        ici.arrayLayers = 1u;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-    if (vkCreateImage(ctx->device, &ici, NULL, &ctx->off_image) != VK_SUCCESS) {
-        return 0;
-    }
+        if (vkCreateImage(ctx->device, &ici, NULL, &ctx->off_images[i]) != VK_SUCCESS) {
+            return 0;
+        }
 
-    VkMemoryRequirements imr;
-    vkGetImageMemoryRequirements(ctx->device, ctx->off_image, &imr);
-    int imt = rome_vk_find_memory_type(ctx->phys_device, imr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (imt < 0) return 0;
+        VkMemoryRequirements imr;
+        vkGetImageMemoryRequirements(ctx->device, ctx->off_images[i], &imr);
+        int imt = rome_vk_find_memory_type(ctx->phys_device, imr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (imt < 0) return 0;
 
-    VkMemoryAllocateInfo imai;
-    memset(&imai, 0, sizeof(imai));
-    imai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    imai.allocationSize = imr.size;
-    imai.memoryTypeIndex = (uint32_t)imt;
-    if (vkAllocateMemory(ctx->device, &imai, NULL, &ctx->off_image_mem) != VK_SUCCESS ||
-        vkBindImageMemory(ctx->device, ctx->off_image, ctx->off_image_mem, 0u) != VK_SUCCESS) {
-        return 0;
-    }
+        VkMemoryAllocateInfo imai;
+        memset(&imai, 0, sizeof(imai));
+        imai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        imai.allocationSize = imr.size;
+        imai.memoryTypeIndex = (uint32_t)imt;
+        if (vkAllocateMemory(ctx->device, &imai, NULL, &ctx->off_image_mems[i]) != VK_SUCCESS ||
+            vkBindImageMemory(ctx->device, ctx->off_images[i], ctx->off_image_mems[i], 0u) != VK_SUCCESS) {
+            return 0;
+        }
 
-    VkImageViewCreateInfo ivci;
-    memset(&ivci, 0, sizeof(ivci));
-    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    ivci.image = ctx->off_image;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = ctx->off_format;
-    ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    ivci.subresourceRange.levelCount = 1u;
-    ivci.subresourceRange.layerCount = 1u;
-    if (vkCreateImageView(ctx->device, &ivci, NULL, &ctx->off_image_view) != VK_SUCCESS) {
-        return 0;
+        VkImageViewCreateInfo ivci;
+        memset(&ivci, 0, sizeof(ivci));
+        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.image = ctx->off_images[i];
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = ctx->off_format;
+        ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ivci.subresourceRange.levelCount = 1u;
+        ivci.subresourceRange.layerCount = 1u;
+        if (vkCreateImageView(ctx->device, &ivci, NULL, &ctx->off_image_views[i]) != VK_SUCCESS) {
+            return 0;
+        }
     }
 
     if (!rome_vk_create_depth_resources(ctx, width, height)) {
         return 0;
     }
 
-    // Host-visible cached readback buffer (used ONLY when caller passes non-empty `out_rgba`).
+    // Host-visible cached readback buffer (used ONLY when caller passes non-empty `out_rgba`;
+    // `end_frame` waits on `in_flight[fi]` before `memcpy`, so single staging buffer is race-free).
     VkBufferCreateInfo bci;
     memset(&bci, 0, sizeof(bci));
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;

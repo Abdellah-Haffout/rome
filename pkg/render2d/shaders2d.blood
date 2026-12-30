@@ -1,7 +1,7 @@
-namespace rome.host
+namespace rome.render2d
 
-// Auto-generated from `pkg/host/shaders/2d/inst2d.{vert,frag}` (`glslc -O`).
-// Owned 100% by Blood (`pkg/host/2d/`) and uploaded through the generic RHI — C has zero shader knowledge.
+// Auto-generated from `pkg/render2d/shaders/2d/inst2d.{vert,frag}` (`glslc -O`).
+// Owned 100% by Blood (`pkg/render2d/`) and uploaded through the generic RHI — C has zero shader knowledge.
 
 pub const INST2D_VERT_SPV: [u8; 1700] = [
     3u8, 2u8, 35u8, 7u8, 0u8, 0u8, 1u8, 0u8, 11u8, 0u8, 13u8, 0u8, 88u8, 0u8, 0u8, 0u8,

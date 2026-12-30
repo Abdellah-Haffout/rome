@@ -13,7 +13,7 @@ priv struct TestWorld2D {
     pts: TestPt2D.SoA,
 }
 
-impl rome.sim.grid2d.Spatial2DView for TestWorld2D {
+impl rome.sim.Spatial2DView for TestWorld2D {
     fn bounds_2d(w: Self, loc: rome.core.Location) -> Bounds2D {
         let v = w.pts.view_of()
         let row = loc.row.to_u64()
