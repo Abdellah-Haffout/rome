@@ -5,5 +5,7 @@ Package {
     deps: [
         Dep { name: "rome.core", caps: [] }
         Dep { name: "math", source: .Blood }
+        Dep { name: "physics", source: .Path { path: "../../../third_party/blood-physics/core" }, caps: [] }
+        Dep { name: "physics3", source: .Path { path: "../../../third_party/blood-physics/physics3" }, caps: [] }
     ]
 }

@@ -8,7 +8,7 @@ test "scene3d Reverse-Z occlusion, CCW culling, Floating Origin 10km, mouse_dx/d
             s.attach_gpu(surf)?
 
             let c0 = s.capture_frame(surf)?
-            assert c0.instances + c0.culled_instances == 82u64
+            assert c0.instances + c0.culled_instances == 84u64
             assert c0.instances > 23u64
             assert c0.stats.non_bg_pixels > 15000u64
             assert s.crate_span.index_count > 0u32
@@ -40,7 +40,22 @@ test "scene3d Reverse-Z occlusion, CCW culling, Floating Origin 10km, mouse_dx/d
                 _ => assert false,
             }
 
-            // Rotate 180 degrees away (1260 * 0.0025 = 3.15 rad): Frustum3D MUST cull all 81 objects!
+            // Step 180 ticks (3.0 s): Box3D crates MUST fall, collide (emit hit events), and rest on plaza!
+            match s.handle_mcp(surf, rome.mcp.Request.Tool {
+                name: "step_input",
+                arguments_raw: "{\"keys\":\"\",\"mouse_dx\":0.0,\"mouse_dy\":0.0,\"steps\":180}",
+            }) {
+                .Tool(rome.mcp.ToolReply.Json(_)) => {}
+                _ => assert false,
+            }
+            assert s.world.total_hit_events > 0u64
+            if s.world.phys.body(s.world.crate_bodies[0u64]) is .Some(bv0) {
+                assert bv0.pose.p.y < 1.2f32 && bv0.pose.p.y > 0.5f32
+            } else {
+                assert false
+            }
+
+            // Rotate 180 degrees away (1260 * 0.0025 = 3.15 rad): Frustum3D MUST cull all 83 objects!
             match s.handle_mcp(surf, rome.mcp.Request.Tool {
                 name: "step_input",
                 arguments_raw: "{\"keys\":\"\",\"mouse_dx\":1260.0,\"mouse_dy\":0.0,\"steps\":1}",
@@ -50,7 +65,7 @@ test "scene3d Reverse-Z occlusion, CCW culling, Floating Origin 10km, mouse_dx/d
             }
             let c_back = s.capture_frame(surf)?
             assert c_back.instances == 1u64 // ground plane only
-            assert c_back.culled_instances == 81u64
+            assert c_back.culled_instances == 83u64
 
             s.destroy_gpu(surf)
             rome.host.Gfx.close(surf)

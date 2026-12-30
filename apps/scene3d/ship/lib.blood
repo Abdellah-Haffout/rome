@@ -109,7 +109,7 @@ priv fn gather_culled_kind(
 ) -> (u32, u32) {
     let vis: u32 = 0u32
     let culled: u32 = 0u32
-    rome.scene3d.core.for_each_scene_item(w) { kind, wx, wy, wz, ry, sx, sy, sz, rgba, textured =>
+    rome.scene3d.core.for_each_scene_item(w) { kind, wx, wy, wz, rot, sx, sy, sz, rgba, textured =>
         if kind == target_kind {
             let rel = cam.relative_pos(math.DVec3.new(wx, wy, wz))
             let rad: f32 = 0.5f32 * std.f32.sqrt(sx * sx + sy * sy + sz * sz)
@@ -118,7 +118,7 @@ priv fn gather_culled_kind(
                 let _ = r3d.push_trs_relative(
                     cam,
                     math.DVec3.new(wx, wy, wz),
-                    math.Quat.from_rotation_y(ry),
+                    rot,
                     math.Vec3.new(sx, sy, sz),
                     rgba,
                     tid,
@@ -213,13 +213,15 @@ pub fn main() -> u8 {
                 let config = rome.host.WindowConfig {
                     width: 1280u32,
                     height: 720u32,
-                    title: "Rome 3D (Reverse-Z + Floating Origin + Mega-Buffer + BDA) [WASD/QE | Mouse | Tab lock | ESC]",
+                    title: "Rome 3D (Box3D Physics + glTF + Shadows) [WASD/QE | Space kick | R reset | Tab lock | ESC]",
                     present_mode: .Mailbox,
                     enable_depth: true,
                 }
                 let surf = rome.host.Gfx.open(config)?
                 let locked: bool = true
                 let tab_prev: bool = false
+                let space_prev: bool = false
+                let r_prev: bool = false
                 rome.host.Gfx.set_cursor_locked(surf, locked)
                 let rig = Scene3DRig.attach_gpu(surf)?
                 let empty_rb: [u8; 0] = []
@@ -237,6 +239,18 @@ pub fn main() -> u8 {
                         rome.host.Gfx.set_cursor_locked(surf, locked)
                     }
                     tab_prev = tab_now
+
+                    let space_now: bool = ps.is_key_down(rome.host.KEY_CODE_SPACE)
+                    if space_now && !space_prev {
+                        world.kick_crates()
+                    }
+                    space_prev = space_now
+
+                    let r_now: bool = ps.is_key_down(rome.host.KEY_CODE_R)
+                    if r_now && !r_prev {
+                        world = rome.scene3d.core.Scene3DWorld.new()
+                    }
+                    r_prev = r_now
 
                     let now_ns: u64 = std.perf.now_ns()
                     let dt_ns: u64 = now_ns.wrapping_sub(prev_ns)

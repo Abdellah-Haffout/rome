@@ -29,7 +29,6 @@ pub fn Input3D.idle() -> Input3D {
     Input3D { move_x: 0i8, move_y: 0i8, move_z: 0i8, look_dx: 0.0f64, look_dy: 0.0f64 }
 }
 
-@derive(Copy)
 pub struct Scene3DWorld {
     pub cam_x: f64,
     pub cam_y: f64,
@@ -39,9 +38,113 @@ pub struct Scene3DWorld {
     pub spin_rad: f32,
     pub tick: u64,
     pub pillar_count: u64,
+    // Box3D (`physics3`) runs in local `f32` space near (0, 0, 0); `WORLD_ANCHOR` is added in `f64` at render time.
+    pub phys: physics3.World,
+    pub entities: rome.core.Entities,
+    pub crate_bodies: Vec<physics.BodyId>,
+    pub crate_scales: Vec<f32>,
+    pub crate_entities: Vec<rome.core.Entity>,
+    pub last_hit_count: u64,
+    pub total_hit_events: u64,
+    pub last_hit_speed: f32,
+    pub last_physics_us: u64,
+    pub sleeping_crates: u64,
+}
+
+priv fn add_crate(
+    mut phys: physics3.World,
+    mut entities: rome.core.Entities,
+    mut bodies: Vec<physics.BodyId>,
+    mut scales: Vec<f32>,
+    mut ents: Vec<rome.core.Entity>,
+    px: f32,
+    py: f32,
+    pz: f32,
+    scale: f32,
+    rot: math.Quat,
+) {
+    let ent: Option<rome.core.Entity> = try {
+        .Some(entities.alloc(rome.core.Location.new(0u32, bodies.len().to_u32()))?)
+    } catch {
+        rome.core.SpawnRejected { .. } => .None,
+    }
+    let Some(e) = ent else { return }
+    let half: f32 = scale * 0.5f32
+    let bdef = physics3.BodyDef {
+        kind: .Dynamic,
+        pose: physics3.Pose { p: math.Vec3.new(px, py, pz), q: rot },
+        tag: e.to_u64(),
+        can_sleep: true,
+    }
+    let sdef = physics3.ShapeDef {
+        surface: physics.Surface { friction: 0.62f32, restitution: 0.25f32, rolling_resistance: 0.0f32 },
+        density: 400.0f32,
+        hit_events: true,
+        touch_events: true,
+    }
+    let added: Option<physics.BodyId> = try {
+        let bid = phys.add_body(bdef)?
+        let _sid = phys.add_shape(bid, physics3.box(half, half, half), sdef)?
+        .Some(bid)
+    } catch {
+        physics.Refused.Stale
+        | physics.Refused.BadNumber
+        | physics.Refused.BadShape
+        | physics.Refused.Full
+        | physics.Refused.NotStatic => .None,
+    }
+    if added is .Some(bid) {
+        bodies.push(bid)
+        scales.push(scale)
+        ents.push(e)
+    } else {
+        let _ = entities.free(e)
+    }
+}
+
+priv fn quat_euler_yxz(ry: f32, rx: f32, rz: f32) -> math.Quat {
+    math.Quat.from_rotation_y(ry).mul(math.Quat.from_rotation_x(rx)).mul(math.Quat.from_rotation_z(rz))
 }
 
 pub fn Scene3DWorld.new() -> Scene3DWorld {
+    let phys = physics3.World.new(physics3.WorldDef {
+        gravity: math.Vec3.new(0.0f32, -9.81f32, 0.0f32),
+        substeps: 4u32,
+        bounce_speed: 0.8f32,
+        hit_speed: 0.8f32,
+        can_sleep: true,
+        continuous: true,
+    })
+    // Static ground slab: top surface sits at exact `y = 0.0` matching rendered ground plane.
+    let _g = try {
+        let gid = phys.add_body(physics3.BodyDef {
+            kind: .Static,
+            pose: physics3.Pose { p: math.Vec3.new(0.0f32, -0.5f32, -14.0f32), q: math.Quat.IDENTITY },
+        })?
+        let _gs = phys.add_shape(gid, physics3.box(80.0f32, 0.5f32, 80.0f32), physics3.ShapeDef {
+            surface: physics.Surface { friction: 0.72f32, restitution: 0.15f32, rolling_resistance: 0.0f32 },
+        })?
+        true
+    } catch {
+        physics.Refused.Stale
+        | physics.Refused.BadNumber
+        | physics.Refused.BadShape
+        | physics.Refused.Full
+        | physics.Refused.NotStatic => false,
+    }
+
+    let entities = rome.core.Entities.with_capacity(64u32)
+    let bodies: Vec<physics.BodyId> = Vec.with_capacity<physics.BodyId>(8u64)
+    let scales: Vec<f32> = Vec.with_capacity<f32>(8u64)
+    let ents: Vec<rome.core.Entity> = Vec.with_capacity<rome.core.Entity>(8u64)
+
+    // 5 dynamic `.glb` tech crates on the right plaza (RGB axis triad + Reverse-Z pair stay unobstructed!).
+    add_crate(mut phys, mut entities, mut bodies, mut scales, mut ents, 2.80f32, 2.20f32, 5.20f32, 1.60f32, quat_euler_yxz(0.45f32, 0.08f32, -0.05f32))
+    add_crate(mut phys, mut entities, mut bodies, mut scales, mut ents, 2.88f32, 4.90f32, 5.12f32, 1.10f32, quat_euler_yxz(-0.35f32, 0.16f32, 0.12f32))
+    add_crate(mut phys, mut entities, mut bodies, mut scales, mut ents, 4.65f32, 3.30f32, 4.10f32, 1.20f32, quat_euler_yxz(0.18f32, -0.10f32, 0.06f32))
+    add_crate(mut phys, mut entities, mut bodies, mut scales, mut ents, 3.35f32, 7.20f32, 4.55f32, 0.95f32, quat_euler_yxz(0.72f32, 0.25f32, -0.18f32))
+    add_crate(mut phys, mut entities, mut bodies, mut scales, mut ents, 2.15f32, 6.00f32, 3.85f32, 0.90f32, quat_euler_yxz(0.25f32, -0.20f32, 0.22f32))
+
     Scene3DWorld {
         cam_x: WORLD_ANCHOR_X,
         cam_y: 2.2f64,
@@ -51,10 +154,34 @@ pub fn Scene3DWorld.new() -> Scene3DWorld {
         spin_rad: 0.0f32,
         tick: 0u64,
         pillar_count: 36u64,
+        phys,
+        entities,
+        crate_bodies: bodies,
+        crate_scales: scales,
+        crate_entities: ents,
+        last_hit_count: 0u64,
+        total_hit_events: 0u64,
+        last_hit_speed: 0.0f32,
+        last_physics_us: 0u64,
+        sleeping_crates: 0u64,
     }
 }
 
-/// Deterministic fixed-step camera motion + rotating crystal phase (`0 allocs`).
+/// Applies an upward tumbling impulse to all dynamic crates (interactive `Space` test in `ship`).
+pub fn Scene3DWorld.kick_crates(mut w: Scene3DWorld) {
+    let n = w.crate_bodies.len()
+    for i in 0u64..n {
+        let bid = w.crate_bodies[i]
+        if w.phys.body(bid) is .Some(bv) {
+            let side: f32 = if (i & 1u64) == 0u64 { -0.45f32 } else { 0.45f32 }
+            let imp = math.Vec3.new(side * bv.mass, 6.2f32 * bv.mass, 0.15f32 * bv.mass)
+            let spin = math.Vec3.new(0.8f32 * bv.mass, 0.6f32 * bv.mass, -side * bv.mass)
+            let _ = w.phys.add_impulse(bid, imp, spin)
+        }
+    }
+}
+
+/// Deterministic fixed-step camera motion + Box3D rigid-body step + hit event readout.
 pub fn Scene3DWorld.step_tick(mut w: Scene3DWorld, inp: Input3D) {
     w.yaw = w.yaw - inp.look_dx.to_f32() * LOOK_SENS_RAD
     let next_pitch = w.pitch - inp.look_dy.to_f32() * LOOK_SENS_RAD
@@ -77,6 +204,34 @@ pub fn Scene3DWorld.step_tick(mut w: Scene3DWorld, inp: Input3D) {
     if w.cam_y < 0.75f64 {
         w.cam_y = 0.75f64
     }
+
+    let tp0 = std.perf.now_ns()
+    let _ = w.phys.step(FIXED_DT_S)
+    w.last_physics_us = (std.perf.now_ns() - tp0) / 1000u64
+
+    let hits = w.phys.events.hits.view_of()
+    let nh: u64 = hits.len()
+    w.last_hit_count = nh
+    w.total_hit_events = w.total_hit_events.wrapping_add(nh)
+    let max_spd: f32 = 0.0f32
+    for hi in 0u64..nh {
+        if hits[hi].speed > max_spd {
+            max_spd = hits[hi].speed
+        }
+    }
+    w.last_hit_speed = max_spd
+
+    let asleep: u64 = 0u64
+    let n = w.crate_bodies.len()
+    for i in 0u64..n {
+        if w.phys.body(w.crate_bodies[i]) is .Some(bv) {
+            if !bv.is_awake {
+                asleep = asleep.wrapping_add(1u64)
+            }
+        }
+    }
+    w.sleeping_crates = asleep
+
     w.spin_rad = w.spin_rad + 1.1f32 * FIXED_DT_S
     w.tick = w.tick.wrapping_add(1u64)
 }
@@ -90,6 +245,20 @@ pub fn Scene3DWorld.world_hash(w: Scene3DWorld) -> u64 {
     h.write_u64(std.f32.to_bits(w.yaw).to_u64())
     h.write_u64(std.f32.to_bits(w.pitch).to_u64())
     h.write_u64(std.f32.to_bits(w.spin_rad).to_u64())
+    h.write_u64(w.total_hit_events)
+    h.write_u64(w.sleeping_crates)
+    let n = w.crate_bodies.len()
+    for i in 0u64..n {
+        if w.phys.body(w.crate_bodies[i]) is .Some(bv) {
+            h.write_u64(std.f32.to_bits(bv.pose.p.x).to_u64())
+            h.write_u64(std.f32.to_bits(bv.pose.p.y).to_u64())
+            h.write_u64(std.f32.to_bits(bv.pose.p.z).to_u64())
+            h.write_u64(std.f32.to_bits(bv.pose.q.x).to_u64())
+            h.write_u64(std.f32.to_bits(bv.pose.q.y).to_u64())
+            h.write_u64(std.f32.to_bits(bv.pose.q.z).to_u64())
+            h.write_u64(std.f32.to_bits(bv.pose.q.w).to_u64())
+        }
+    }
     h.finish()
 }
 
@@ -104,37 +273,52 @@ pub fn pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
 }
 
 /// Shared pure scene description consumed by both `apps/scene3d/ship` and `apps/scene3d/dev`.
-/// Emits `(mesh_kind, wx, wy, wz, rot_y, sx, sy, sz, rgba, textured)`.
+/// Emits `(mesh_kind, wx, wy, wz, rot, sx, sy, sz, rgba, textured)`.
 pub fn for_each_scene_item(
     w: Scene3DWorld,
-    emit: (u32, f64, f64, f64, f32, f32, f32, f32, u32, bool) -> (),
+    emit: (u32, f64, f64, f64, math.Quat, f32, f32, f32, u32, bool) -> (),
 ) {
     let ax: f64 = WORLD_ANCHOR_X
     let ay: f64 = WORLD_ANCHOR_Y
     let az: f64 = WORLD_ANCHOR_Z
 
     // 1) Textured ground plane (checkerboard shows perspective & Reverse-Z horizon stability).
-    emit(MESH_PLANE, ax, ay, az - 40.0f64, 0.0f32, 160.0f32, 1.0f32, 160.0f32, pack_rgba(220u8, 226u8, 236u8, 255u8), true)
+    emit(MESH_PLANE, ax, ay, az - 40.0f64, math.Quat.IDENTITY, 160.0f32, 1.0f32, 160.0f32, pack_rgba(220u8, 226u8, 236u8, 255u8), true)
 
     // 2) Reverse-Z occlusion pair dead-center in front of initial camera:
     //    Near coral-red cube (z=+4.0) MUST occlude larger far blue cube (z=-1.5).
-    emit(MESH_CUBE, ax, ay + 1.8f64, az - 1.5f64, 0.0f32, 3.6f32, 3.6f32, 3.6f32, pack_rgba(38u8, 108u8, 235u8, 255u8), false)
-    emit(MESH_CUBE, ax, ay + 1.5f64, az + 4.0f64, 0.0f32, 1.5f32, 1.5f32, 1.5f32, pack_rgba(235u8, 68u8, 56u8, 255u8), false)
+    emit(MESH_CUBE, ax, ay + 1.8f64, az - 1.5f64, math.Quat.IDENTITY, 3.6f32, 3.6f32, 3.6f32, pack_rgba(38u8, 108u8, 235u8, 255u8), false)
+    emit(MESH_CUBE, ax, ay + 1.5f64, az + 4.0f64, math.Quat.IDENTITY, 1.5f32, 1.5f32, 1.5f32, pack_rgba(235u8, 68u8, 56u8, 255u8), false)
 
     // 3) Right-handed RGB axis triad (+X red, +Y green, +Z blue) on left side of plaza.
     let tx: f64 = ax - 4.5f64
     let tz: f64 = az + 3.5f64
-    emit(MESH_CUBE, tx + 1.0f64, ay + 0.18f64, tz, 0.0f32, 2.0f32, 0.24f32, 0.24f32, pack_rgba(240u8, 55u8, 55u8, 255u8), false)
-    emit(MESH_CUBE, tx, ay + 1.18f64, tz, 0.0f32, 0.24f32, 2.0f32, 0.24f32, pack_rgba(55u8, 220u8, 85u8, 255u8), false)
-    emit(MESH_CUBE, tx, ay + 0.18f64, tz + 1.0f64, 0.0f32, 0.24f32, 0.24f32, 2.0f32, pack_rgba(65u8, 135u8, 255u8, 255u8), false)
+    emit(MESH_CUBE, tx + 1.0f64, ay + 0.18f64, tz, math.Quat.IDENTITY, 2.0f32, 0.24f32, 0.24f32, pack_rgba(240u8, 55u8, 55u8, 255u8), false)
+    emit(MESH_CUBE, tx, ay + 1.18f64, tz, math.Quat.IDENTITY, 0.24f32, 2.0f32, 0.24f32, pack_rgba(55u8, 220u8, 85u8, 255u8), false)
+    emit(MESH_CUBE, tx, ay + 0.18f64, tz + 1.0f64, math.Quat.IDENTITY, 0.24f32, 0.24f32, 2.0f32, pack_rgba(65u8, 135u8, 255u8, 255u8), false)
 
-    // 3b) Embedded binary glTF 2.0 (`.glb`) tech crates (stacked on right + side prop; RGB axis triad unobstructed!).
-    emit(MESH_CRATE, ax + 2.8f64, ay + 0.85f64, az + 5.2f64, 0.48f32, 1.7f32, 1.7f32, 1.7f32, pack_rgba(255u8, 255u8, 255u8, 255u8), true)
-    emit(MESH_CRATE, ax + 2.8f64, ay + 2.20f64, az + 5.2f64, -0.35f32, 1.0f32, 1.0f32, 1.0f32, pack_rgba(255u8, 255u8, 255u8, 255u8), true)
-    emit(MESH_CRATE, ax + 4.4f64, ay + 0.60f64, az + 3.8f64, 0.18f32, 1.2f32, 1.2f32, 1.2f32, pack_rgba(255u8, 255u8, 255u8, 255u8), true)
+    // 3b) Live Box3D (`physics3`) rigid-body `.glb` tech crates lifted into `f64` Floating-Origin world space.
+    let nc = w.crate_bodies.len()
+    for i in 0u64..nc {
+        if w.phys.body(w.crate_bodies[i]) is .Some(bv) {
+            let sc = w.crate_scales[i]
+            emit(
+                MESH_CRATE,
+                ax + bv.pose.p.x.to_f64(),
+                ay + bv.pose.p.y.to_f64(),
+                az + bv.pose.p.z.to_f64(),
+                bv.pose.q,
+                sc,
+                sc,
+                sc,
+                pack_rgba(255u8, 255u8, 255u8, 255u8),
+                true,
+            )
+        }
+    }
 
     // 4) Distant tower 450 m away (proves infinite Reverse-Z far plane never clips at 100 m!).
-    emit(MESH_CUBE, ax + 18.0f64, ay + 40.0f64, az - 450.0f64, 0.2f32, 24.0f32, 80.0f32, 24.0f32, pack_rgba(64u8, 200u8, 225u8, 255u8), false)
+    emit(MESH_CUBE, ax + 18.0f64, ay + 40.0f64, az - 450.0f64, math.Quat.from_rotation_y(0.2f32), 24.0f32, 80.0f32, 24.0f32, pack_rgba(64u8, 200u8, 225u8, 255u8), false)
 
     // 5) 6x6 architectural pillars with floating spinning octahedrons.
     for gz in 0i32..6i32 {
@@ -145,10 +329,10 @@ pub fn for_each_scene_item(
             let cr: u8 = (90i32 + gx * 26i32).to_u8()
             let cg: u8 = (120i32 + gz * 20i32).to_u8()
             let cb: u8 = (195i32 - gx * 12i32).to_u8()
-            emit(MESH_CUBE, px, ay + (ph * 0.5f32).to_f64(), pz, 0.0f32, 1.35f32, ph, 1.35f32, pack_rgba(cr, cg, cb, 255u8), false)
+            emit(MESH_CUBE, px, ay + (ph * 0.5f32).to_f64(), pz, math.Quat.IDENTITY, 1.35f32, ph, 1.35f32, pack_rgba(cr, cg, cb, 255u8), false)
             let phase: f32 = w.spin_rad + (gx + gz).to_f32() * 0.45f32
             let bob: f64 = (std.f32.sin(phase * 1.5f32) * 0.35f32).to_f64()
-            emit(MESH_OCTA, px, ay + ph.to_f64() + 1.15f64 + bob, pz, phase, 0.95f32, 1.3f32, 0.95f32, pack_rgba(255u8, 208u8, 72u8, 255u8), false)
+            emit(MESH_OCTA, px, ay + ph.to_f64() + 1.15f64 + bob, pz, math.Quat.from_rotation_y(phase), 0.95f32, 1.3f32, 0.95f32, pack_rgba(255u8, 208u8, 72u8, 255u8), false)
         }
     }
 }
