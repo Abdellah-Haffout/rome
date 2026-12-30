@@ -1,0 +1,14 @@
+Package {
+    name: "rome.stress3d"
+    version: "0.1.0"
+    entry: "rome.stress3d.main"
+    caps: [.Stdio, .Scheduler]
+    deps: [
+        Dep { name: "rome.core", caps: [] }
+        Dep { name: "rome.sim", caps: [] }
+        Dep { name: "rome.host", caps: [], allow_ffi: true }
+        Dep { name: "rome.render3d", caps: [] }
+        Dep { name: "rome.stress3d.core", caps: [] }
+        Dep { name: "math", source: .Blood }
+    ]
+}

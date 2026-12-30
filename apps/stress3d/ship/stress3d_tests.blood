@@ -1,0 +1,103 @@
+namespace rome.stress3d
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_stress3d_tick(mut w: rome.stress3d.core.Stress3DWorld) {
+    w.step_tick(rome.stress3d.core.FIXED_DT_S)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_stress3d_gather(
+    w: rome.stress3d.core.Stress3DWorld,
+    cam: rome.render3d.Camera3D,
+    frust: rome.sim.frustum3d.Frustum3D,
+    mut staging: Vec<u32>,
+    cap: u64,
+) -> u64 needs { std.tasks.Tasks } {
+    let (_cf, cc, _of, oc, _culled, _contig) = gather_stress3d(w, cam, frust, mut staging, cap)
+    cc.to_u64() + oc.to_u64()
+}
+
+test "stress3d AVX2 matches scalar oracle bit-for-bit across non-multiple-of-8 count (1027)" {
+    let w_simd = rome.stress3d.core.Stress3DWorld.new(1027u64)
+    let w_scal = rome.stress3d.core.Stress3DWorld.new(1027u64)
+    for _ in 0u64..120u64 {
+        w_simd.step_tick(rome.stress3d.core.FIXED_DT_S)
+        rome.stress3d.core.step_bodies_scalar(
+            mut w_scal.bodies,
+            w_scal.half_x,
+            w_scal.half_y,
+            w_scal.half_z,
+            rome.stress3d.core.FIXED_DT_S,
+        )
+        w_scal.tick_count = w_scal.tick_count.wrapping_add(1u64)
+    }
+    assert w_simd.world_hash() == w_scal.world_hash()
+}
+
+test "stress3d zero-alloc steady tick/gather + Space doubling + compact 32B BDA + 16T parallel gather (4k -> 64k -> 512k -> 1M)" {
+    provide { std.sys.SystemStdio, rome.host.GfxSys, std.tasks.PoolTasks } {
+        provide { rome.host.NativeGfx } {
+            let w: u32 = 1280u32
+            let h: u32 = 720u32
+            let surf = rome.host.Gfx.open_offscreen_depth(w, h, true)?
+            let app = Stress3DApp.new(1024u64)
+            app.attach_gpu(surf)?
+
+            let vp = app.cam.vp_matrix(w.to_f32() / h.to_f32())
+            let frust = rome.sim.frustum3d.Frustum3D.from_vp_reverse_z(mat4_to_cols(vp))
+            guarded_stress3d_tick(mut app.world)
+            let vis0 = guarded_stress3d_gather(app.world, app.cam, frust, mut app.staging_words, app.max_instances)
+            assert vis0 > 500u64
+
+            // Space edge doubles 1024 -> 2048 -> 4096 using Deferred Free BDA buffer resize!
+            let (a1, _) = app.double_live(surf)
+            assert a1 == 1024u64 && app.world.count() == 2048u64
+            let (a2, _) = app.double_live(surf)
+            assert a2 == 2048u64 && app.world.count() == 4096u64
+
+            let byte_len: u64 = w.to_u64() * h.to_u64() * 4u64
+            let rgba: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+            let empty_rb: [u8; 0] = []
+            let st4k = app.step_and_render(surf, w, h, rome.stress3d.core.FIXED_DT_NS, 0i8, 0i8, 0i8, 0.0f64, 0.0f64, mut rgba.slice_mut(0u64, byte_len))?
+            assert st4k.visible_count > 1500u64
+            let raw = rgba.view_of()
+            let non_bg: u64 = 0u64
+            for i in 0u64..(w.to_u64() * h.to_u64()) {
+                let p = i * 4u64
+                if raw[p] != raw[0u64] || raw[p + 1u64] != raw[1u64] || raw[p + 2u64] != raw[2u64] {
+                    non_bg = non_bg.wrapping_add(1u64)
+                }
+            }
+            assert non_bg > 50000u64
+
+            // Double up to 524,288 tumbling 3D bodies and measure apples-to-apples!
+            let _ = app.double_live(surf) // 8k
+            let _ = app.double_live(surf) // 16k
+            let _ = app.double_live(surf) // 32k
+            let _ = app.double_live(surf) // 64k
+            let _ = app.step_and_render(surf, w, h, rome.stress3d.core.FIXED_DT_NS, 0i8, 0i8, 0i8, 0.0f64, 0.0f64, mut empty_rb)?
+            let st64k = app.step_and_render(surf, w, h, rome.stress3d.core.FIXED_DT_NS, 0i8, 0i8, 0i8, 0.0f64, 0.0f64, mut empty_rb)?
+
+            let _ = app.double_live(surf) // 128k
+            let _ = app.double_live(surf) // 256k
+            let _ = app.double_live(surf) // 512k
+            assert app.world.count() == 524288u64
+            let _ = app.step_and_render(surf, w, h, rome.stress3d.core.FIXED_DT_NS, 0i8, 0i8, 0i8, 0.0f64, 0.0f64, mut empty_rb)?
+            let st512k = app.step_and_render(surf, w, h, rome.stress3d.core.FIXED_DT_NS, 0i8, 0i8, 0i8, 0.0f64, 0.0f64, mut empty_rb)?
+            assert st512k.visible_count > 400000u64
+
+            let _ = app.double_live(surf) // 1,048,576 bodies!
+            assert app.world.count() == 1048576u64
+            let _ = app.step_and_render(surf, w, h, rome.stress3d.core.FIXED_DT_NS, 0i8, 0i8, 0i8, 0.0f64, 0.0f64, mut empty_rb)?
+            let st1m = app.step_and_render(surf, w, h, rome.stress3d.core.FIXED_DT_NS, 0i8, 0i8, 0i8, 0.0f64, 0.0f64, mut empty_rb)?
+            assert st1m.visible_count > 800000u64
+
+            std.sys.Stdio.eprintln(
+                "STRESS3D_OPT n64k=${st64k.entity_count} sim64k_us=${st64k.sim_us} gather64k_us=${st64k.gather_us} present64k_us=${st64k.present_us} | n512k=${st512k.entity_count} vis512k=${st512k.visible_count} culled512k=${st512k.culled_count} sim512k_us=${st512k.sim_us} gather512k_us=${st512k.gather_us} present512k_us=${st512k.present_us} | n1m=${st1m.entity_count} vis1m=${st1m.visible_count} sim1m_us=${st1m.sim_us} gather1m_us=${st1m.gather_us} present1m_us=${st1m.present_us}",
+            )
+
+            app.destroy_gpu(surf)
+            rome.host.Gfx.close(surf)
+        }
+    }
+}

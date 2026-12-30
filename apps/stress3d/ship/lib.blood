@@ -1,0 +1,639 @@
+namespace rome.stress3d
+
+// ============================================================================
+// Pure Shipping 3D Swarm Stress Window (`apps/stress3d/ship` — ZERO `tools/*`)
+// App-owned `32 B` compact BDA shader (ZERO edits to `pkg/host` or `pkg/render3d`!):
+//   - Cuts CPU write & PCIe/ReBAR bandwidth by 2.5x vs 80 B `Instance3D`
+//   - Moves `sin(spin)` / `cos(spin)` completely to the GPU
+//   - Single-pass double-ended gather (cubes grow UP, octahedrons grow DOWN)
+//   - No artificial entity cap: `Space` doubles live 3D count via Deferred Free
+// Controls: `Space` double count | `WASD`/`QE` move | Mouse look | `Tab` lock | `ESC` quit
+// ============================================================================
+
+pub const MAX_SIM_SUBSTEPS: u32 = 4u32
+pub const DRAW_U32_LIMIT: u64 = 0xFFFFFFFFu64
+pub const COMPACT_WORDS: u64 = 8u64 // 32 B = 2 x 16 B (2 bodies per cache line!)
+priv const FOV_Y_RAD: f32 = 1.0471976f32
+priv const Z_NEAR: f32 = 0.5f32
+priv const CAM_SPEED: f64 = 120.0f64
+priv const LOOK_SENS: f32 = 0.0025f32
+priv const CUBE_BOUND_FACTOR: f32 = 0.8660254f32 // sqrt(3)/2
+
+@derive(Copy, Eq, Show)
+pub struct Stress3DStats {
+    pub entity_count: u64,
+    pub visible_count: u64,
+    pub culled_count: u64,
+    pub buffer_cap: u64,
+    pub sim_us: u32,
+    pub gather_us: u32,
+    pub present_us: u32,
+}
+
+pub struct Stress3DApp {
+    pub world: rome.stress3d.core.Stress3DWorld,
+    pub cam: rome.render3d.Camera3D,
+    pub mega: rome.render3d.MegaBuffer3D,
+    pub pipeline: rome.host.PipelineHandle,
+    pub inst_buf: rome.host.BufferHandle,
+    pub max_instances: u64,
+    pub staging_words: Vec<u32>,
+    pub plane_span: rome.render3d.MeshSpan,
+    pub cube_span: rome.render3d.MeshSpan,
+    pub octa_span: rome.render3d.MeshSpan,
+    pub accum_ns: u64,
+    pub space_was_down: bool,
+    pub tab_was_down: bool,
+    pub cursor_locked: bool,
+}
+
+pub fn Stress3DApp.new(initial_count: u64) -> Stress3DApp {
+    let init: u64 = if initial_count > 0u64 { initial_count } else { rome.stress3d.core.INITIAL_BODIES }
+    let mega = rome.render3d.MegaBuffer3D.new()
+    let plane_span = mega.append_unit_plane(16.0f32)
+    let cube_span = mega.append_unit_cube()
+    let octa_span = mega.append_octahedron()
+    let cap: u64 = init + 1u64
+    Stress3DApp {
+        world: rome.stress3d.core.Stress3DWorld.new(init),
+        cam: rome.render3d.Camera3D.new(
+            math.DVec3.new(0.0f64, 48.0f64, 290.0f64),
+            0.0f32,
+            -0.16f32,
+            FOV_Y_RAD,
+            Z_NEAR,
+        ),
+        mega,
+        pipeline: rome.host.PipelineHandle { id: 0u32 },
+        inst_buf: rome.host.BufferHandle { id: 0u32 },
+        max_instances: cap,
+        staging_words: Vec.filled<u32>(cap * COMPACT_WORDS, 0u32),
+        plane_span,
+        cube_span,
+        octa_span,
+        accum_ns: 0u64,
+        space_was_down: false,
+        tab_was_down: false,
+        cursor_locked: true,
+    }
+}
+
+pub fn Stress3DApp.attach_gpu(mut app: Stress3DApp, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } fails { rome.host.Error } {
+    app.mega.upload_gpu(surf)?
+    let bindings: [rome.host.VertexBinding; 1] = [
+        rome.host.VertexBinding {
+            binding: 0u32,
+            stride: rome.render3d.VERTEX_STRIDE_BYTES,
+            input_rate: rome.host.RATE_VERTEX,
+        },
+    ]
+    let attrs: [rome.host.VertexAttr; 3] = [
+        rome.host.VertexAttr { location: 0u32, binding: 0u32, format: rome.host.FMT_VEC3, offset: 0u32 },
+        rome.host.VertexAttr { location: 1u32, binding: 0u32, format: rome.host.FMT_VEC3, offset: 12u32 },
+        rome.host.VertexAttr { location: 2u32, binding: 0u32, format: rome.host.FMT_VEC2, offset: 24u32 },
+    ]
+    let cfg = rome.host.PipelineConfig {
+        topology: rome.host.TOPO_TRIANGLES,
+        blend_mode: rome.host.BLEND_NONE,
+        cull_mode: rome.host.CULL_BACK,
+        depth_test: 1u32,
+        depth_write: 1u32,
+        depth_compare: rome.host.DEPTH_CMP_GREATER_OR_EQUAL,
+        front_face: rome.host.FRONT_FACE_CCW,
+        polygon_mode: rome.host.POLY_FILL,
+        push_constant_size: 96u32,
+        color_count: 0u32,
+        color_formats: [0u32; 4],
+        depth_format: rome.host.PASS_FMT_SURFACE,
+    }
+    let pipe = rome.host.Gfx.create_pipeline(surf, STRESS3D_VERT_SPV, STRESS3D_FRAG_SPV, bindings, attrs, cfg)?
+    let buf = rome.host.Gfx.create_buffer(
+        surf,
+        app.max_instances * COMPACT_WORDS * 4u64,
+        rome.host.BUF_DEVICE_ADDRESS | rome.host.BUF_PER_FRAME,
+    )?
+    app.pipeline = pipe
+    app.inst_buf = buf
+}
+
+pub fn Stress3DApp.destroy_gpu(mut app: Stress3DApp, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
+    rome.host.Gfx.destroy_pipeline(surf, app.pipeline)
+    rome.host.Gfx.destroy_buffer(surf, app.inst_buf)
+    app.mega.destroy(surf)
+    app.pipeline = rome.host.PipelineHandle { id: 0u32 }
+    app.inst_buf = rome.host.BufferHandle { id: 0u32 }
+}
+
+@inline
+pub fn plan_double_target(cur: u64) -> Option<(u64, u64)> {
+    let to_add: u64 = if cur == 0u64 { rome.stress3d.core.INITIAL_BODIES } else { cur }
+    if cur >= DRAW_U32_LIMIT || to_add > DRAW_U32_LIMIT - cur {
+        .None
+    } else {
+        .Some((to_add, cur + to_add))
+    }
+}
+
+@inline
+pub fn Stress3DApp.consume_space_edge(mut app: Stress3DApp, ps: rome.host.PollState) -> bool {
+    let down: bool = ps.is_key_down(rome.host.KEY_CODE_SPACE)
+    let edge: bool = down && !app.space_was_down
+    app.space_was_down = down
+    edge
+}
+
+pub fn Stress3DApp.ensure_cpu_capacity(mut app: Stress3DApp, needed: u64) -> bool {
+    let cap_need: u64 = needed + 1u64
+    if cap_need <= app.max_instances {
+        return true
+    }
+    if cap_need > DRAW_U32_LIMIT {
+        return false
+    }
+    app.staging_words = Vec.filled<u32>(cap_need * COMPACT_WORDS, 0u32)
+    app.max_instances = cap_need
+    true
+}
+
+/// Allocates larger double-buffered `32 B` ReBAR `BDA` buffer FIRST, then swaps and defers old free.
+pub fn Stress3DApp.ensure_gpu_capacity(
+    mut app: Stress3DApp,
+    surf: rome.host.SurfaceHandle,
+    needed: u64,
+) -> bool needs { rome.host.Gfx } {
+    let cap_need: u64 = needed + 1u64
+    if cap_need <= app.max_instances {
+        return true
+    }
+    if cap_need > DRAW_U32_LIMIT {
+        return false
+    }
+    let byte_size: u64 = cap_need * COMPACT_WORDS * 4u64
+    let new_buf_opt: Option<rome.host.BufferHandle> = try {
+        .Some(rome.host.Gfx.create_buffer(
+            surf,
+            byte_size,
+            rome.host.BUF_DEVICE_ADDRESS | rome.host.BUF_PER_FRAME,
+        )?)
+    } catch {
+        rome.host.Error.InitFailed {} => .None,
+        rome.host.Error.ResourceFailed {} => .None,
+        rome.host.Error.PresentFailed { .. } => .None,
+    }
+    match new_buf_opt {
+        .Some(new_buf) => {
+            let old_buf = app.inst_buf
+            let _ = app.ensure_cpu_capacity(needed)
+            app.inst_buf = new_buf
+            if old_buf.id != 0u32 {
+                rome.host.Gfx.destroy_buffer(surf, old_buf)
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+pub fn Stress3DApp.double_live(
+    mut app: Stress3DApp,
+    surf: rome.host.SurfaceHandle,
+) -> (u64, u64) needs { rome.host.Gfx } {
+    let cur: u64 = app.world.count()
+    match plan_double_target(cur) {
+        .Some((to_add, target)) => {
+            if !app.ensure_gpu_capacity(surf, target) {
+                (0u64, target)
+            } else {
+                (app.world.spawn_random(to_add), 0u64)
+            }
+        }
+        .None => (0u64, cur),
+    }
+}
+
+priv fn mat4_to_cols(m: math.Mat4) -> [f32; 16] {
+    [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w,
+        m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w,
+        m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w,
+        m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w,
+    ]
+}
+
+priv fn write_u32_le(mut out: [u8; 96], word_idx: u64, v: u32) {
+    let o: u64 = word_idx * 4u64
+    out[o] = (v & 0xFFu32).to_u8()
+    out[o + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[o + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[o + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn pack_stress_push(
+    vp: math.Mat4,
+    sun_dir: math.Vec3,
+    ambient: f32,
+    bda: u64,
+    mut out: [u8; 96],
+) {
+    write_u32_le(mut out, 0u64, std.f32.to_bits(vp.x_axis.x))
+    write_u32_le(mut out, 1u64, std.f32.to_bits(vp.x_axis.y))
+    write_u32_le(mut out, 2u64, std.f32.to_bits(vp.x_axis.z))
+    write_u32_le(mut out, 3u64, std.f32.to_bits(vp.x_axis.w))
+    write_u32_le(mut out, 4u64, std.f32.to_bits(vp.y_axis.x))
+    write_u32_le(mut out, 5u64, std.f32.to_bits(vp.y_axis.y))
+    write_u32_le(mut out, 6u64, std.f32.to_bits(vp.y_axis.z))
+    write_u32_le(mut out, 7u64, std.f32.to_bits(vp.y_axis.w))
+    write_u32_le(mut out, 8u64, std.f32.to_bits(vp.z_axis.x))
+    write_u32_le(mut out, 9u64, std.f32.to_bits(vp.z_axis.y))
+    write_u32_le(mut out, 10u64, std.f32.to_bits(vp.z_axis.z))
+    write_u32_le(mut out, 11u64, std.f32.to_bits(vp.z_axis.w))
+    write_u32_le(mut out, 12u64, std.f32.to_bits(vp.w_axis.x))
+    write_u32_le(mut out, 13u64, std.f32.to_bits(vp.w_axis.y))
+    write_u32_le(mut out, 14u64, std.f32.to_bits(vp.w_axis.z))
+    write_u32_le(mut out, 15u64, std.f32.to_bits(vp.w_axis.w))
+    let sd = sun_dir.normalize_or_zero()
+    write_u32_le(mut out, 16u64, std.f32.to_bits(sd.x))
+    write_u32_le(mut out, 17u64, std.f32.to_bits(sd.y))
+    write_u32_le(mut out, 18u64, std.f32.to_bits(sd.z))
+    write_u32_le(mut out, 19u64, std.f32.to_bits(ambient))
+    write_u32_le(mut out, 20u64, (bda & 0xFFFFFFFFu64).to_u32())
+    write_u32_le(mut out, 21u64, (bda >> 32u64).to_u32())
+    write_u32_le(mut out, 22u64, 0u32)
+    write_u32_le(mut out, 23u64, 0u32)
+}
+
+@inline
+priv fn write_compact_body(
+    mut dst: [u32],
+    slot: u64,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    diameter: f32,
+    spin: f32,
+    rgba: u32,
+    flags: u32,
+) {
+    let base: u64 = slot * COMPACT_WORDS
+    dst[base + 0u64] = std.f32.to_bits(rx)
+    dst[base + 1u64] = std.f32.to_bits(ry)
+    dst[base + 2u64] = std.f32.to_bits(rz)
+    dst[base + 3u64] = std.f32.to_bits(diameter)
+    dst[base + 4u64] = std.f32.to_bits(spin)
+    dst[base + 5u64] = rgba
+    dst[base + 6u64] = flags
+    dst[base + 7u64] = 0u32
+}
+
+/// Hybrid gather (`0 allocs / 0 copies / 0 sin_cos on CPU`):
+/// - Below threshold (`n < 16,384`): runs single-pass double-ended serial compactor (`0 ns` dispatch)
+/// - At/above threshold (`n >= 16,384`): runs conditional `16T` parallel `for_chunks_mut` across
+///   disjoint `cube` (even body `2k`) and `octa` (odd body `2k+1`) slices with zero atomics in
+///   the inner loop (`flags = 2` marks culled bodies for trivial GPU rejection).
+/// Returns `(cube_first, cube_cnt, octa_first, octa_cnt, culled, contiguous_upload)`.
+@inline(never)
+pub fn gather_stress3d(
+    w: rome.stress3d.core.Stress3DWorld,
+    cam: rome.render3d.Camera3D,
+    frust: rome.sim.frustum3d.Frustum3D,
+    mut staging_words: Vec<u32>,
+    cap: u64,
+) -> (u32, u32, u32, u32, u64, bool) needs { std.tasks.Tasks } {
+    if cap < 2u64 {
+        return (0u32, 0u32, 0u32, 0u32, 0u64, true)
+    }
+    let words_len: u64 = staging_words.len()
+    if words_len < cap * COMPACT_WORDS {
+        return (0u32, 0u32, 0u32, 0u32, 0u64, true)
+    }
+    let dst: [u32] = staging_words.slice_mut(0u64, words_len)
+    let cam_x: f32 = cam.pos.x.to_f32()
+    let cam_y: f32 = cam.pos.y.to_f32()
+    let cam_z: f32 = cam.pos.z.to_f32()
+
+    // Slot 0: arena floor slab (`flags = 1` -> GPU scales unit plane 340 x 1 x 340).
+    write_compact_body(
+        mut dst,
+        0u64,
+        -cam_x,
+        -w.half_y - 2.0f32 - cam_y,
+        -cam_z,
+        1.0f32,
+        0.0f32,
+        rome.render3d.pack_rgba(44u8, 52u8, 66u8, 255u8),
+        1u32,
+    )
+
+    let v = w.bodies.view_of()
+    let n: u64 = v.x.len()
+    let par_batch: u64 = rome.core.parallel.choose_batch(
+        n,
+        n.wrapping_mul(4u64),
+        rome.core.parallel.DEFAULT_MIN_WORK,
+        0u64,
+    )
+
+    if par_batch == 0u64 || n + 1u64 > cap {
+        let cube_end: u64 = 1u64
+        let octa_cur: u64 = cap
+        let culled: u64 = 0u64
+        for i in 0u64..n {
+            let rx: f32 = v.x[i] - cam_x
+            let ry: f32 = v.y[i] - cam_y
+            let rz: f32 = v.z[i] - cam_z
+            let d: f32 = v.radius[i] * 2.0f32
+            let is_cube: bool = v.shape[i] == rome.stress3d.core.SHAPE_CUBE
+            let bound_r: f32 = if is_cube { d * CUBE_BOUND_FACTOR } else { d * 0.55f32 }
+            if frust.intersects_sphere(rx, ry, rz, bound_r) {
+                if cube_end < octa_cur {
+                    if is_cube {
+                        write_compact_body(mut dst, cube_end, rx, ry, rz, d, v.spin[i], v.rgba[i], 0u32)
+                        cube_end = cube_end + 1u64
+                    } else {
+                        octa_cur = octa_cur - 1u64
+                        write_compact_body(mut dst, octa_cur, rx, ry, rz, d, v.spin[i], v.rgba[i], 0u32)
+                    }
+                }
+            } else {
+                culled = culled.wrapping_add(1u64)
+            }
+        }
+        let cube_cnt: u32 = (cube_end - 1u64).to_u32()
+        let octa_cnt: u32 = (cap - octa_cur).to_u32()
+        return (1u32, cube_cnt, octa_cur.to_u32(), octa_cnt, culled, false)
+    }
+
+    // Parallel zero-contention path: body `2k` -> cube slot `1+k`, body `2k+1` -> octa slot `1+cube_cap+k`.
+    let cube_cap: u64 = (n + 1u64) / 2u64
+    let octa_cap: u64 = n / 2u64
+    let chunk_words: u64 = if par_batch > 0u64 { par_batch * COMPACT_WORDS } else { 2048u64 * COMPACT_WORDS }
+    let batch_slots: u64 = chunk_words / COMPACT_WORDS
+    let cube_end_w: u64 = (1u64 + cube_cap) * COMPACT_WORDS
+    let octa_end_w: u64 = (1u64 + n) * COMPACT_WORDS
+
+    let xs = v.x
+    let ys = v.y
+    let zs = v.z
+    let rs = v.radius
+    let sps = v.spin
+    let rgbas = v.rgba
+    let fl_l = frust.left; let fl_r = frust.right
+    let fl_b = frust.bottom; let fl_t = frust.top
+    let fl_n = frust.near_p; let fl_f = frust.far_p
+    let culled_atom: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    let cube_slice: [u32] = staging_words.slice_mut(COMPACT_WORDS, cube_end_w)
+    std.tasks.par_for_chunks_mut(mut cube_slice, chunk_words) { chunk_idx, mut sub =>
+        let count: u64 = sub.len() / COMPACT_WORDS
+        let base_k: u64 = chunk_idx * batch_slots
+        let local_culled: u64 = 0u64
+        for li in 0u64..count {
+            let bi: u64 = (base_k + li) * 2u64
+            let rx: f32 = xs[bi] - cam_x
+            let ry: f32 = ys[bi] - cam_y
+            let rz: f32 = zs[bi] - cam_z
+            let d: f32 = rs[bi] * 2.0f32
+            let nr: f32 = -(d * CUBE_BOUND_FACTOR)
+            let vis: bool =
+                std.f32.fma(fl_l.nz, rz, std.f32.fma(fl_l.ny, ry, std.f32.fma(fl_l.nx, rx, fl_l.d))) >= nr
+                && std.f32.fma(fl_r.nz, rz, std.f32.fma(fl_r.ny, ry, std.f32.fma(fl_r.nx, rx, fl_r.d))) >= nr
+                && std.f32.fma(fl_b.nz, rz, std.f32.fma(fl_b.ny, ry, std.f32.fma(fl_b.nx, rx, fl_b.d))) >= nr
+                && std.f32.fma(fl_t.nz, rz, std.f32.fma(fl_t.ny, ry, std.f32.fma(fl_t.nx, rx, fl_t.d))) >= nr
+                && std.f32.fma(fl_n.nz, rz, std.f32.fma(fl_n.ny, ry, std.f32.fma(fl_n.nx, rx, fl_n.d))) >= nr
+                && std.f32.fma(fl_f.nz, rz, std.f32.fma(fl_f.ny, ry, std.f32.fma(fl_f.nx, rx, fl_f.d))) >= nr
+            if vis {
+                write_compact_body(mut sub, li, rx, ry, rz, d, sps[bi], rgbas[bi], 0u32)
+            } else {
+                sub[li * COMPACT_WORDS + 6u64] = 2u32
+                local_culled = local_culled.wrapping_add(1u64)
+            }
+        }
+        if local_culled != 0u64 {
+            let _ = culled_atom.fetch_add(local_culled, std.sync.Ordering.Relaxed)
+        }
+    }
+
+    let octa_slice: [u32] = staging_words.slice_mut(cube_end_w, octa_end_w)
+    std.tasks.par_for_chunks_mut(mut octa_slice, chunk_words) { chunk_idx, mut sub =>
+        let count: u64 = sub.len() / COMPACT_WORDS
+        let base_k: u64 = chunk_idx * batch_slots
+        let local_culled: u64 = 0u64
+        for li in 0u64..count {
+            let bi: u64 = (base_k + li) * 2u64 + 1u64
+            let rx: f32 = xs[bi] - cam_x
+            let ry: f32 = ys[bi] - cam_y
+            let rz: f32 = zs[bi] - cam_z
+            let d: f32 = rs[bi] * 2.0f32
+            let nr: f32 = -(d * 0.55f32)
+            let vis: bool =
+                std.f32.fma(fl_l.nz, rz, std.f32.fma(fl_l.ny, ry, std.f32.fma(fl_l.nx, rx, fl_l.d))) >= nr
+                && std.f32.fma(fl_r.nz, rz, std.f32.fma(fl_r.ny, ry, std.f32.fma(fl_r.nx, rx, fl_r.d))) >= nr
+                && std.f32.fma(fl_b.nz, rz, std.f32.fma(fl_b.ny, ry, std.f32.fma(fl_b.nx, rx, fl_b.d))) >= nr
+                && std.f32.fma(fl_t.nz, rz, std.f32.fma(fl_t.ny, ry, std.f32.fma(fl_t.nx, rx, fl_t.d))) >= nr
+                && std.f32.fma(fl_n.nz, rz, std.f32.fma(fl_n.ny, ry, std.f32.fma(fl_n.nx, rx, fl_n.d))) >= nr
+                && std.f32.fma(fl_f.nz, rz, std.f32.fma(fl_f.ny, ry, std.f32.fma(fl_f.nx, rx, fl_f.d))) >= nr
+            if vis {
+                write_compact_body(mut sub, li, rx, ry, rz, d, sps[bi], rgbas[bi], 0u32)
+            } else {
+                sub[li * COMPACT_WORDS + 6u64] = 2u32
+                local_culled = local_culled.wrapping_add(1u64)
+            }
+        }
+        if local_culled != 0u64 {
+            let _ = culled_atom.fetch_add(local_culled, std.sync.Ordering.Relaxed)
+        }
+    }
+
+    let culled_total: u64 = std.sync.Atomic.into_inner(move culled_atom)
+    (1u32, cube_cap.to_u32(), (1u64 + cube_cap).to_u32(), octa_cap.to_u32(), culled_total, true)
+}
+
+pub fn Stress3DApp.step_and_render(
+    mut app: Stress3DApp,
+    surf: rome.host.SurfaceHandle,
+    fb_w: u32,
+    fb_h: u32,
+    dt_ns: u64,
+    move_x: i8,
+    move_y: i8,
+    move_z: i8,
+    look_dx: f64,
+    look_dy: f64,
+    mut out_rgba: [u8],
+) -> Stress3DStats needs { rome.host.Gfx, std.tasks.Tasks } fails { rome.host.Error } {
+    let clamped_ns: u64 = if dt_ns > 50000000u64 { 50000000u64 } else { dt_ns }
+    let dt_s: f64 = clamped_ns.to_f64() * 0.000000001f64
+    app.cam.apply_look(look_dx, look_dy, LOOK_SENS)
+    let fwd = app.cam.forward_flat()
+    let right = app.cam.right_flat()
+    let step: f64 = CAM_SPEED * dt_s
+    app.cam.pos.x = app.cam.pos.x + (fwd.x.to_f64() * move_z.to_i32().to_f64() + right.x.to_f64() * move_x.to_i32().to_f64()) * step
+    app.cam.pos.z = app.cam.pos.z + (fwd.z.to_f64() * move_z.to_i32().to_f64() + right.z.to_f64() * move_x.to_i32().to_f64()) * step
+    app.cam.pos.y = app.cam.pos.y + move_y.to_i32().to_f64() * step
+
+    let t_s0: u64 = std.perf.now_ns()
+    app.accum_ns = app.accum_ns.wrapping_add(clamped_ns)
+    let sub: u32 = 0u32
+    while app.accum_ns >= rome.stress3d.core.FIXED_DT_NS && sub < MAX_SIM_SUBSTEPS {
+        app.world.step_tick(rome.stress3d.core.FIXED_DT_S)
+        app.accum_ns = app.accum_ns.wrapping_sub(rome.stress3d.core.FIXED_DT_NS)
+        sub = sub.wrapping_add(1u32)
+    }
+    if app.accum_ns >= rome.stress3d.core.FIXED_DT_NS {
+        app.accum_ns = app.accum_ns % rome.stress3d.core.FIXED_DT_NS
+    }
+    let sim_us: u32 = ((std.perf.now_ns() - t_s0) / 1000u64).to_u32()
+
+    let aspect: f32 = if fb_h > 0u32 { fb_w.to_f32() / fb_h.to_f32() } else { 16.0f32 / 9.0f32 }
+    let vp = app.cam.vp_matrix(aspect)
+    let frust = rome.sim.frustum3d.Frustum3D.from_vp_reverse_z(mat4_to_cols(vp))
+
+    let t_g0: u64 = std.perf.now_ns()
+    let (cube_first, cube_cnt, octa_first, octa_cnt, culled, contiguous) = gather_stress3d(
+        app.world, app.cam, frust, mut app.staging_words, app.max_instances,
+    )
+    let gather_us: u32 = ((std.perf.now_ns() - t_g0) / 1000u64).to_u32()
+
+    let t_p0: u64 = std.perf.now_ns()
+    let st = rome.host.Gfx.begin_frame(surf)?
+    if st == 0i32 {
+        if contiguous {
+            let total_w: u64 = (1u64 + cube_cnt.to_u64() + octa_cnt.to_u64()) * COMPACT_WORDS
+            let _ = rome.host.Gfx.upload_buffer_u32(
+                surf, app.inst_buf, 0u64, app.staging_words.view_of()[0u64..total_w],
+            )?
+        } else {
+            let front_words: u64 = (1u64 + cube_cnt.to_u64()) * COMPACT_WORDS
+            let _ = rome.host.Gfx.upload_buffer_u32(
+                surf, app.inst_buf, 0u64, app.staging_words.view_of()[0u64..front_words],
+            )?
+            if octa_cnt > 0u32 {
+                let o_start_w: u64 = octa_first.to_u64() * COMPACT_WORDS
+                let o_end_w: u64 = o_start_w + octa_cnt.to_u64() * COMPACT_WORDS
+                let _ = rome.host.Gfx.upload_buffer_u32(
+                    surf, app.inst_buf, o_start_w * 4u64, app.staging_words.view_of()[o_start_w..o_end_w],
+                )?
+            }
+        }
+
+        let _ = rome.host.Gfx.begin_pass(
+            surf,
+            rome.host.ClearColor.rgba(0.03f32, 0.045f32, 0.075f32, 1.0f32),
+            0.0f32,
+            rome.host.CLEAR_COLOR | rome.host.CLEAR_DEPTH,
+        )?
+        let bda = rome.host.Gfx.get_buffer_address(surf, app.inst_buf)
+        if bda != 0u64 {
+            rome.host.Gfx.bind_pipeline(surf, app.pipeline)
+            let push_bytes: [u8; 96] = [0u8; 96]
+            pack_stress_push(vp, math.Vec3.new(0.42f32, 0.85f32, 0.32f32), 0.28f32, bda, mut push_bytes)
+            rome.host.Gfx.push_constants_bytes(surf, 0u32, push_bytes)
+            app.mega.bind(surf)
+            rome.host.Gfx.draw_indexed(surf, app.plane_span.index_count, 1u32, app.plane_span.first_index, app.plane_span.vertex_offset, 0u32)
+            if cube_cnt > 0u32 {
+                rome.host.Gfx.draw_indexed(surf, app.cube_span.index_count, cube_cnt, app.cube_span.first_index, app.cube_span.vertex_offset, cube_first)
+            }
+            if octa_cnt > 0u32 {
+                rome.host.Gfx.draw_indexed(surf, app.octa_span.index_count, octa_cnt, app.octa_span.first_index, app.octa_span.vertex_offset, octa_first)
+            }
+        }
+        rome.host.Gfx.end_pass(surf)
+        if out_rgba.len() > 0u64 {
+            let _ = rome.host.Gfx.end_frame_readback(surf, mut out_rgba)?
+        } else {
+            let _ = rome.host.Gfx.end_frame(surf)?
+        }
+    }
+    let present_us: u32 = ((std.perf.now_ns() - t_p0) / 1000u64).to_u32()
+
+    Stress3DStats {
+        entity_count: app.world.count(),
+        visible_count: if contiguous { app.world.count() - culled } else { cube_cnt.to_u64() + octa_cnt.to_u64() },
+        culled_count: culled,
+        buffer_cap: app.max_instances,
+        sim_us,
+        gather_us,
+        present_us,
+    }
+}
+
+pub fn main() -> u8 {
+    let ok: bool = provide { std.sys.SystemStdio, rome.host.GfxSys, std.tasks.PoolTasks } {
+        provide { rome.host.NativeGfx } {
+            try {
+                let app = Stress3DApp.new(rome.stress3d.core.INITIAL_BODIES)
+                let config = rome.host.WindowConfig {
+                    width: 1280u32,
+                    height: 720u32,
+                    title: "Rome 3D Stress [Space double | WASD/QE move | Mouse look | Tab lock | ESC quit]",
+                    present_mode: .Mailbox,
+                    enable_depth: true,
+                }
+                let surf = rome.host.Gfx.open(config)?
+                app.attach_gpu(surf)?
+                rome.host.Gfx.set_cursor_locked(surf, app.cursor_locked)
+                let empty_rb: [u8; 0] = []
+                let prev_ns: u64 = std.perf.now_ns()
+                let report_ns: u64 = prev_ns
+                let frames: u64 = 0u64
+
+                std.sys.Stdio.eprintln(
+                    "STRESS3D_START bodies=${app.world.count()} [Space=2x | WASD/QE | Mouse | Tab=unlock | ESC=quit]",
+                )
+                loop {
+                    let ps = rome.host.Gfx.poll(surf)
+                    if !ps.open || ps.is_key_down(rome.host.KEY_CODE_ESCAPE) {
+                        break
+                    }
+                    let tab_now: bool = ps.is_key_down(rome.host.KEY_CODE_TAB)
+                    if tab_now && !app.tab_was_down {
+                        app.cursor_locked = !app.cursor_locked
+                        rome.host.Gfx.set_cursor_locked(surf, app.cursor_locked)
+                    }
+                    app.tab_was_down = tab_now
+
+                    if app.consume_space_edge(ps) {
+                        let (added, failed_target) = app.double_live(surf)
+                        if added > 0u64 {
+                            std.sys.Stdio.eprintln("STRESS3D_DOUBLE bodies=${app.world.count()} added=${added} cap=${app.max_instances}")
+                        } else {
+                            std.sys.Stdio.eprintln("STRESS3D_LIMIT_HIT target=${failed_target} kept=${app.world.count()}")
+                        }
+                    }
+
+                    let mx: i8 = 0i8; let my: i8 = 0i8; let mz: i8 = 0i8
+                    if ps.is_key_down(rome.host.KEY_CODE_D) { mx = mx + 1i8 }
+                    if ps.is_key_down(rome.host.KEY_CODE_A) { mx = mx - 1i8 }
+                    if ps.is_key_down(rome.host.KEY_CODE_W) { mz = mz + 1i8 }
+                    if ps.is_key_down(rome.host.KEY_CODE_S) { mz = mz - 1i8 }
+                    if ps.is_key_down(rome.host.KEY_CODE_E) { my = my + 1i8 }
+                    if ps.is_key_down(rome.host.KEY_CODE_Q) { my = my - 1i8 }
+                    let ldx: f64 = if app.cursor_locked { ps.mouse_dx } else { 0.0f64 }
+                    let ldy: f64 = if app.cursor_locked { ps.mouse_dy } else { 0.0f64 }
+
+                    let now_ns: u64 = std.perf.now_ns()
+                    let dt_ns: u64 = now_ns.wrapping_sub(prev_ns)
+                    prev_ns = now_ns
+
+                    let st = app.step_and_render(surf, ps.fb_width, ps.fb_height, dt_ns, mx, my, mz, ldx, ldy, mut empty_rb)?
+                    frames = frames.wrapping_add(1u64)
+                    if now_ns.wrapping_sub(report_ns) >= 1000000000u64 {
+                        std.sys.Stdio.eprintln(
+                            "STRESS3D_FPS fps=${frames} bodies=${st.entity_count} vis=${st.visible_count} culled=${st.culled_count} sim_us=${st.sim_us} gather_us=${st.gather_us} present_us=${st.present_us}",
+                        )
+                        frames = 0u64
+                        report_ns = now_ns
+                    }
+                }
+                app.destroy_gpu(surf)
+                rome.host.Gfx.close(surf)
+                true
+            } catch {
+                rome.host.Error.InitFailed {} => false,
+                rome.host.Error.ResourceFailed {} => false,
+                rome.host.Error.PresentFailed { .. } => false,
+            }
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}

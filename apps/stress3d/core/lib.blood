@@ -1,0 +1,306 @@
+namespace rome.stress3d.core
+
+// ============================================================================
+// Pure 3D Box-Bounce Stress Simulation (`apps/stress3d/core`, `caps: []`)
+// - Contiguous SoA (`Body3DRow.SoA`), zero allocs in `step_tick`
+// - Branchless AVX2 `std.simd.f32x8` integration + 6-wall bounce + spin
+// - Bit-identical `std.f32.fma` scalar tail (`0..7` remaining bodies)
+// - No artificial entity cap: `Space` doubles live count dynamically
+// ============================================================================
+
+pub const FIXED_DT_NS: u64 = 16666667u64
+pub const FIXED_DT_S: f32 = 0.016666667f32
+pub const INITIAL_BODIES: u64 = 1024u64
+pub const ARENA_HALF_X: f32 = 140.0f32
+pub const ARENA_HALF_Y: f32 = 85.0f32
+pub const ARENA_HALF_Z: f32 = 140.0f32
+pub const STRESS3D_SEED: u64 = 0x524F4D4533445354u64
+pub const MIN_RADIUS: f32 = 1.6f32
+pub const MAX_RADIUS: f32 = 3.6f32
+pub const MIN_SPEED: f32 = 22.0f32
+pub const MAX_SPEED: f32 = 95.0f32
+pub const TAU: f32 = 6.283185307f32
+
+pub const SHAPE_CUBE: u32 = 0u32
+pub const SHAPE_OCTA: u32 = 1u32
+
+@derive(Copy, std.SoA)
+pub struct Body3DRow {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub vz: f32,
+    pub radius: f32,
+    pub spin: f32,
+    pub spin_rate: f32,
+    pub rgba: u32,
+    pub shape: u32,
+}
+
+pub struct Stress3DWorld {
+    pub bodies: Body3DRow.SoA,
+    pub half_x: f32,
+    pub half_y: f32,
+    pub half_z: f32,
+    pub tick_count: u64,
+    pub spawn_seq: u64,
+}
+
+@inline
+priv fn pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
+@inline
+priv fn palette_rgba(h: u32) -> u32 {
+    let sector: u32 = (h * 6u32) >> 8u32
+    let frac: u32 = (h * 6u32) & 255u32
+    let up: u8 = (76u32 + ((frac * 179u32) >> 8u32)).to_u8()
+    let down: u8 = (255u32 - ((frac * 179u32) >> 8u32)).to_u8()
+    match sector {
+        0u32 => pack_rgba(255u8, up, 76u8, 255u8),
+        1u32 => pack_rgba(down, 255u8, 76u8, 255u8),
+        2u32 => pack_rgba(76u8, 255u8, up, 255u8),
+        3u32 => pack_rgba(76u8, down, 255u8, 255u8),
+        4u32 => pack_rgba(up, 76u8, 255u8, 255u8),
+        _ => pack_rgba(255u8, 76u8, down, 255u8),
+    }
+}
+
+pub fn Stress3DWorld.new(initial_count: u64) -> Stress3DWorld {
+    let cap: u64 = if initial_count > 0u64 { initial_count } else { INITIAL_BODIES }
+    let w = Stress3DWorld {
+        bodies: Body3DRow.SoA.with_capacity(cap),
+        half_x: ARENA_HALF_X,
+        half_y: ARENA_HALF_Y,
+        half_z: ARENA_HALF_Z,
+        tick_count: 0u64,
+        spawn_seq: 0u64,
+    }
+    let _ = w.spawn_random(initial_count)
+    w
+}
+
+@inline
+pub fn Stress3DWorld.count(w: Stress3DWorld) -> u64 {
+    Body3DRow.SoA.len(w.bodies)
+}
+
+/// Spawns `count` deterministic 3D tumbling cubes/octahedrons with no artificial cap.
+pub fn Stress3DWorld.spawn_random(mut w: Stress3DWorld, count: u64) -> u64 {
+    if count == 0u64 {
+        return 0u64
+    }
+    let hx: f32 = w.half_x
+    let hy: f32 = w.half_y
+    let hz: f32 = w.half_z
+    for _ in 0u64..count {
+        let id_raw: u64 = w.spawn_seq
+        w.spawn_seq = w.spawn_seq.wrapping_add(1u64)
+        let ent = rome.core.Entity.new(id_raw.to_u32(), 1u32)
+        let radius: f32 = rome.core.rand_f32_range(STRESS3D_SEED, 0u64, ent, 1u64, MIN_RADIUS, MAX_RADIUS)
+        let lx: f32 = std.f32.max(hx - radius, 1.0f32)
+        let ly: f32 = std.f32.max(hy - radius, 1.0f32)
+        let lz: f32 = std.f32.max(hz - radius, 1.0f32)
+        let x: f32 = rome.core.rand_f32_range(STRESS3D_SEED, 1u64, ent, 2u64, -lx, lx)
+        let y: f32 = rome.core.rand_f32_range(STRESS3D_SEED, 1u64, ent, 3u64, -ly, ly)
+        let z: f32 = rome.core.rand_f32_range(STRESS3D_SEED, 1u64, ent, 4u64, -lz, lz)
+        let yaw: f32 = rome.core.rand_f32_range(STRESS3D_SEED, 2u64, ent, 5u64, 0.0f32, TAU)
+        let elev: f32 = rome.core.rand_f32_range(STRESS3D_SEED, 2u64, ent, 6u64, -1.1f32, 1.1f32)
+        let speed: f32 = rome.core.rand_f32_range(STRESS3D_SEED, 2u64, ent, 7u64, MIN_SPEED, MAX_SPEED)
+        let (se, ce) = std.f32.sin_cos(elev)
+        let (sy, cy) = std.f32.sin_cos(yaw)
+        let vx: f32 = cy * ce * speed
+        let vy: f32 = se * speed
+        let vz: f32 = sy * ce * speed
+        let spin: f32 = rome.core.rand_f32_range(STRESS3D_SEED, 3u64, ent, 8u64, 0.0f32, TAU)
+        let spin_rate: f32 = rome.core.rand_f32_range(STRESS3D_SEED, 3u64, ent, 9u64, -2.4f32, 2.4f32)
+        let hue: u32 = rome.core.rand_u32(STRESS3D_SEED, 4u64, ent, 10u64) & 255u32
+        let shape: u32 = if (id_raw & 1u64) == 0u64 { SHAPE_CUBE } else { SHAPE_OCTA }
+        w.bodies.push(Body3DRow {
+            x, y, z, vx, vy, vz, radius, spin, spin_rate,
+            rgba: palette_rgba(hue),
+            shape,
+        })
+    }
+    count
+}
+
+pub fn Stress3DWorld.double_bodies(mut w: Stress3DWorld) -> u64 {
+    let cur: u64 = Body3DRow.SoA.len(w.bodies)
+    let to_add: u64 = if cur == 0u64 { INITIAL_BODIES } else { cur }
+    w.spawn_random(to_add)
+}
+
+/// Scalar oracle matching `step_bodies_avx2` bit-for-bit (`std.f32.fma`).
+pub fn step_bodies_scalar(
+    mut cols: Body3DRow.SoA,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    dt: f32,
+) {
+    let v = cols.view_of_mut()
+    let n: u64 = v.x.len()
+    if n == 0u64
+        || v.y.len() < n || v.z.len() < n
+        || v.vx.len() < n || v.vy.len() < n || v.vz.len() < n
+        || v.radius.len() < n || v.spin.len() < n || v.spin_rate.len() < n
+    {
+        return
+    }
+    for i in 0u64..n {
+        let r: f32 = v.radius[i]
+        let lo_x: f32 = -hx + r; let hi_x: f32 = hx - r
+        let lo_y: f32 = -hy + r; let hi_y: f32 = hy - r
+        let lo_z: f32 = -hz + r; let hi_z: f32 = hz - r
+
+        let vx: f32 = v.vx[i]; let vy: f32 = v.vy[i]; let vz: f32 = v.vz[i]
+        let nx: f32 = std.f32.fma(vx, dt, v.x[i])
+        let ny: f32 = std.f32.fma(vy, dt, v.y[i])
+        let nz: f32 = std.f32.fma(vz, dt, v.z[i])
+
+        let avx: f32 = if vx < 0.0f32 { -vx } else { vx }
+        let avy: f32 = if vy < 0.0f32 { -vy } else { vy }
+        let avz: f32 = if vz < 0.0f32 { -vz } else { vz }
+
+        v.vx[i] = if nx < lo_x { avx } else if nx > hi_x { -avx } else { vx }
+        v.vy[i] = if ny < lo_y { avy } else if ny > hi_y { -avy } else { vy }
+        v.vz[i] = if nz < lo_z { avz } else if nz > hi_z { -avz } else { vz }
+
+        v.x[i] = std.f32.min(std.f32.max(nx, lo_x), hi_x)
+        v.y[i] = std.f32.min(std.f32.max(ny, lo_y), hi_y)
+        v.z[i] = std.f32.min(std.f32.max(nz, lo_z), hi_z)
+        v.spin[i] = std.f32.fma(v.spin_rate[i], dt, v.spin[i])
+    }
+}
+
+/// Pure AVX2 `f32x8` 6-wall bounce + spin kernel with bit-exact scalar `std.f32.fma` tail.
+@inline(never)
+pub fn step_bodies_avx2(
+    mut cols: Body3DRow.SoA,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    dt: f32,
+) {
+    let v = cols.view_of_mut()
+    let n: u64 = v.x.len()
+    if n == 0u64
+        || v.y.len() < n || v.z.len() < n
+        || v.vx.len() < n || v.vy.len() < n || v.vz.len() < n
+        || v.radius.len() < n || v.spin.len() < n || v.spin_rate.len() < n
+    {
+        return
+    }
+    let vhx = std.simd.f32x8.splat(hx)
+    let vhy = std.simd.f32x8.splat(hy)
+    let vhz = std.simd.f32x8.splat(hz)
+    let vnhx = std.simd.f32x8.splat(-hx)
+    let vnhy = std.simd.f32x8.splat(-hy)
+    let vnhz = std.simd.f32x8.splat(-hz)
+    let vdt = std.simd.f32x8.splat(dt)
+
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let r = std.simd.f32x8.load_slice(v.radius, i)
+        let lo_x = std.simd.f32x8.add(vnhx, r)
+        let hi_x = std.simd.f32x8.sub(vhx, r)
+        let lo_y = std.simd.f32x8.add(vnhy, r)
+        let hi_y = std.simd.f32x8.sub(vhy, r)
+        let lo_z = std.simd.f32x8.add(vnhz, r)
+        let hi_z = std.simd.f32x8.sub(vhz, r)
+
+        let px = std.simd.f32x8.load_slice(v.x, i)
+        let py = std.simd.f32x8.load_slice(v.y, i)
+        let pz = std.simd.f32x8.load_slice(v.z, i)
+        let vx = std.simd.f32x8.load_slice(v.vx, i)
+        let vy = std.simd.f32x8.load_slice(v.vy, i)
+        let vz = std.simd.f32x8.load_slice(v.vz, i)
+
+        let nx = std.simd.f32x8.fma(vx, vdt, px)
+        let ny = std.simd.f32x8.fma(vy, vdt, py)
+        let nz = std.simd.f32x8.fma(vz, vdt, pz)
+
+        let avx = std.simd.f32x8.abs(vx)
+        let nvx = std.simd.f32x8.select(
+            nx < lo_x, avx, std.simd.f32x8.select(nx > hi_x, std.simd.f32x8.neg(avx), vx),
+        )
+        let cx = std.simd.f32x8.min(std.simd.f32x8.max(nx, lo_x), hi_x)
+
+        let avy = std.simd.f32x8.abs(vy)
+        let nvy = std.simd.f32x8.select(
+            ny < lo_y, avy, std.simd.f32x8.select(ny > hi_y, std.simd.f32x8.neg(avy), vy),
+        )
+        let cy = std.simd.f32x8.min(std.simd.f32x8.max(ny, lo_y), hi_y)
+
+        let avz = std.simd.f32x8.abs(vz)
+        let nvz = std.simd.f32x8.select(
+            nz < lo_z, avz, std.simd.f32x8.select(nz > hi_z, std.simd.f32x8.neg(avz), vz),
+        )
+        let cz = std.simd.f32x8.min(std.simd.f32x8.max(nz, lo_z), hi_z)
+
+        let sp = std.simd.f32x8.load_slice(v.spin, i)
+        let sr = std.simd.f32x8.load_slice(v.spin_rate, i)
+        let nsp = std.simd.f32x8.fma(sr, vdt, sp)
+
+        std.simd.f32x8.store_slice(cx, mut v.x, i)
+        std.simd.f32x8.store_slice(cy, mut v.y, i)
+        std.simd.f32x8.store_slice(cz, mut v.z, i)
+        std.simd.f32x8.store_slice(nvx, mut v.vx, i)
+        std.simd.f32x8.store_slice(nvy, mut v.vy, i)
+        std.simd.f32x8.store_slice(nvz, mut v.vz, i)
+        std.simd.f32x8.store_slice(nsp, mut v.spin, i)
+        i = i + 8u64
+    }
+    while i < n {
+        let r: f32 = v.radius[i]
+        let lo_x: f32 = -hx + r; let hi_x: f32 = hx - r
+        let lo_y: f32 = -hy + r; let hi_y: f32 = hy - r
+        let lo_z: f32 = -hz + r; let hi_z: f32 = hz - r
+
+        let vx: f32 = v.vx[i]; let vy: f32 = v.vy[i]; let vz: f32 = v.vz[i]
+        let nx: f32 = std.f32.fma(vx, dt, v.x[i])
+        let ny: f32 = std.f32.fma(vy, dt, v.y[i])
+        let nz: f32 = std.f32.fma(vz, dt, v.z[i])
+
+        let avx: f32 = if vx < 0.0f32 { -vx } else { vx }
+        let avy: f32 = if vy < 0.0f32 { -vy } else { vy }
+        let avz: f32 = if vz < 0.0f32 { -vz } else { vz }
+
+        v.vx[i] = if nx < lo_x { avx } else if nx > hi_x { -avx } else { vx }
+        v.vy[i] = if ny < lo_y { avy } else if ny > hi_y { -avy } else { vy }
+        v.vz[i] = if nz < lo_z { avz } else if nz > hi_z { -avz } else { vz }
+
+        v.x[i] = std.f32.min(std.f32.max(nx, lo_x), hi_x)
+        v.y[i] = std.f32.min(std.f32.max(ny, lo_y), hi_y)
+        v.z[i] = std.f32.min(std.f32.max(nz, lo_z), hi_z)
+        v.spin[i] = std.f32.fma(v.spin_rate[i], dt, v.spin[i])
+        i = i + 1u64
+    }
+}
+
+pub fn Stress3DWorld.step_tick(mut w: Stress3DWorld, dt: f32) {
+    step_bodies_avx2(mut w.bodies, w.half_x, w.half_y, w.half_z, dt)
+    w.tick_count = w.tick_count.wrapping_add(1u64)
+}
+
+pub fn Stress3DWorld.world_hash(w: Stress3DWorld) -> u64 {
+    let h = rome.core.WorldHasher.new(w.tick_count)
+    let v = w.bodies.view_of()
+    let n: u64 = v.x.len()
+    h.write_u64(n)
+    if n == 0u64 {
+        return h.finish()
+    }
+    h.write_f32_slice_raw(v.x)
+    h.write_f32_slice_raw(v.y)
+    h.write_f32_slice_raw(v.z)
+    h.write_f32_slice_raw(v.vx)
+    h.write_f32_slice_raw(v.vy)
+    h.write_f32_slice_raw(v.vz)
+    h.write_f32_slice_raw(v.spin)
+    h.finish()
+}
