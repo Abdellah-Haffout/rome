@@ -53,6 +53,8 @@ flowchart TB
         R2D["pkg/render2d (caps: [])"]
         R3D["pkg/render3d (caps: [])"]
         Assets["pkg/assets (caps: [], image)"]
+        Audio["pkg/audio (caps: [], audio.sfx)"]
+        Phys["third_party/blood-physics (physics3, MIT)"]
     end
 
     Demo --> Core
@@ -68,6 +70,8 @@ flowchart TB
     Scene3D --> Sim
     Scene3D --> R3D
     Scene3D --> Assets
+    Scene3D --> Audio
+    Scene3D --> Phys
     Scene3D --> Mcp
     Stress --> Core
     Stress --> R2D
@@ -77,10 +81,11 @@ flowchart TB
     Agent --> Core
     R2D --> Host
     R3D --> Host
+    Audio --> Host
     Sim --> Core
 ```
 
-*(الخطوط المتقطعة = حزم مخطَّطة في المراحل القادمة. صفر سهم من `pkg/*` أو `apps/*/ship` نحو `tools/*`.)*
+*(صفر سهم من `pkg/*` أو `apps/*/ship` نحو `tools/*`.)*
 
 ---
 
@@ -158,11 +163,32 @@ flowchart TB
   - [x] أحجام ثنائيات `--release`: `rome_demo` **`491K`** (`+1K`) · `rome_stress` **`192K`** (`+2K`) · `rome_stress3d` **`477K`** (`+2K`) · `rome_mini_game` **`1.1M`** · `rome_scene3d` **`1.1M`** (`175K → 1.1M` بسبب ربط `image.decode` عبر `pkg/assets`) · `rome_scene3d_dev` **`1.7M`** (`905K → 1.7M`).
   - [x] فحص بصري عبر `MCP`: صناديق `.glb` حادة الخامة ومكدّسة، ظلال `3×3 PCF` ناعمة على الأرض وفوق الصندوق السفلي بلا acne أو peter-panning، واختفاء تموّج الشطرنج البعيد، وبقاء محاور `RGB` مكشوفة بالكامل (`82` مثيلاً إجمالاً، `81` مقصوصة عند الدوران `180°`).
 
-### المرحلة E — توسّعات تالية (باستخدام المكتبات الرسمية قبل اليدوي)
-> تُنفَّذ بأقصر مسار بيانات وبلا تجريدات زائدة:
-- **`pkg/physics3d`** (تقييم `R3DIANCE/blood-physics` أولاً قبل أي كتابة يدوية).
-- **`pkg/audio`** على خيط مستقل (باستخدام `audio` / `audio.sfx` الرسمية).
-- **`Animation / Skinning`**.
+### المرحلة E — الفيزياء، الصوت، والتوسّعات التالية (باستخدام المكتبات الرسمية/المجتمعية قبل اليدوي)
+
+#### `E.1` — فيزياء `3D` عبر `R3DIANCE/blood-physics` (`v0.4.1`, MIT, Box3D) ✅ مكتملة (`87d01be`)
+- [x] اختبار ترقية `core` (`physics`) + `physics3` (`592 KB`، `caps: []`، صفر `FFI`) من `Blood 0.0.23` إلى `0.0.27` بصفر تعديل كود (`121/121` debug، `67/67` `physics3` `--release`).
+- [x] `vendor` نظيف داخل `third_party/blood-physics/` (مع `LICENSE` و`THIRD_PARTY.md` و`NOTICE.md` لأن `v0.4.1` يثبّت `toolchain: "0.0.23"` فيمنع `blood pkg add` جلبه بعيداً) وربطه فقط في `apps/scene3d/core` عبر `source: .Path` (صفر أثر على `pkg/*` أو `demo`/`mini`/`stress`/`stress3d`).
+- [x] `apps/scene3d`: يعمل `physics3.World` في إحداثيات `f32` محلية (`y = 0.0` سطح الأرض) مع رفع `WORLD_ANCHOR_X = 10000.0` في `f64` للعرض؛ `5` صناديق `.glb` ديناميكية بدوران `math.Quat` كامل وتكدس ونوم (`Space` ركل، `R` إعادة إسقاط) وكشف أحداث `hit_speed` و`tag = Entity`.
+- **بنشمارك `physics3` الفعلي (`--release`, `AMD Ryzen 7 7800X3D 8C/16T`, `60 Hz`, `4 substeps`, تطابق `hash` `100%` عبر `1T=8T=16T`):**
+  - `large_pyramid` (`4,096` جسم / `12,105` تلامس): `1T = 3,519 µs` · **`8T = 991 µs`** · `16T = 1,196 µs` (`16.2 MB`, `0 allocs` في `1T`).
+  - `many_pyramids` (`10,781` جسم / `28,420` تلامس): `1T = 8,515 µs` · **`8T = 2,216 µs`** · `16T = 2,351 µs` (`37.6 MB`).
+  - `joint_grid` (`10,000` جسم / `19,800` مفصل): `1T = 8,760 µs` · **`8T = 1,962 µs`** · `16T = 2,239 µs`.
+  - `washer` (`8,002` جسم): `1T = 10,048 µs` · `8T = 3,029 µs` · **`16T = 2,942 µs`**.
+  - `mix` (`5,001` جسم): `1T = 6,333 µs` · **`8T = 1,695 µs`** · `16T = 1,850 µs`.
+  - `heights` / `mesh` (`5,001` جسم فوق تضاريس `80k` مثلث): `1T = 6,852 / 6,867 µs` · **`8T = 1,900 / 1,930 µs`**.
+  - `sleep` (`10,126` جسم نائم): `p50 = 0.22 µs` (`1T`), `mean = 69.3 µs` (`8T`). · `rays` (`60 m`): **`1.81 µs`/شعاع**.
+- **بوابة العبور:** `blood lint pkg tools apps`: `0` · `0` `VUID-`/`SYNC-HAZARD` · `scene3d` (`MCP`): `physics_us = 11 µs` (ارتطام)، `2 µs` (نوم `4/5`)، `total_hit_events = 29`، `83/83` مقصوصة عند `180°`. · `rome_scene3d`: `1.1M → 1.4M` (`+~300 KB`).
+
+#### `E.2` — الصوت الخالص (`pkg/audio` + جسر `dlopen` غير حاجز في `pkg/host`) ✅ مكتملة
+- [x] `pkg/host/c/rome_audio.{h,c}` + `pkg/host/audio/audio.blood` (`NativeAudio` / `NullAudio`): حلقة `lock-free SPSC` (`16,384` إطار ستيريو `f32 @ 48 kHz`) على خيط `pthread` مستقل بتحميل **`dlopen("libpulse-simple.so.0")`** وقت التشغيل (يبقى `pkg/host` الحزمة الوحيدة بـ `allow_ffi: true`، و`ldd` خالٍ من أي ربط إلزامي بـ PulseAudio/PipeWire/ALSA، مع تراجع صامت تلقائي في `Offscreen/MCP`).
+- [x] `pkg/audio` (`rome.audio`, `caps: []`): توليف مسبق مرة واحدة عبر **`audio`** و**`audio.sfx`** الرسميتين (`0.1.0`: `ModalMaterial.Wood` + `sub_lock` + `whoosh`)، ومازج ستيريو مكاني (`16` صوتاً، تخفيت مسافة، `equal-power panning`، تحديد ذروة `[-0.98, +0.98]`، صفر تخصيص في `play_*`/`mix_*`).
+- [x] ربط `apps/scene3d/{ship,dev}` بأحداث `physics3.events.hits` (صوت ركل مع `Space`، وتشغيل `NullAudio` رأسياً في `dev` لقياس `audio_events`, `audio_active_voices`, `audio_peak`, `audio_mix_us`).
+- **بوابة العبور:** `ok: check` · `blood lint pkg tools apps`: `0` · `0` `VUID-`/`SYNC-HAZARD` على `audio` و`scene3d` · **`158/158`** اختباراً ناجحاً في `--release` · `MCP` (`tick 50`: `hits=10 / audio_ev=10 / voices=7 / mix_us=11 µs`؛ `tick 210`: `29/29 / voices=0 / mix_us=1 µs`). · أحجام `release/`: `rome_demo` `491K` (`+0 B`), `rome_stress` `192K` (`+0 B`), `rome_stress3d` `477K` (`+0 B`), `rome_scene3d` **`1.5M`** (`+~100 KB`), `rome_scene3d_dev` **`2.1M`** (`+~100 KB`).
+
+#### بنود المرحلة E المتبقية (مفتوحة)
+> تُنفَّذ بأقصر مسار بيانات وبلا تجريدات زائدة عند وجود مستهلك حي:
+- **`PBR`** (`metallic-roughness` + `normal maps` في `pkg/assets` و`pkg/render3d`) و**`HUD`/نص** (`text.font` الرسمية).
+- **علاقات `Parent → Child`** (مثل مركبة `.Wheel` + هيكل/عجلات) و**`Animation / Skinning`**.
 - **`mmap` + `LRU` + `Slab`** (فقط عندما تتجاوز الأصول الفعلية التحميل المباشر في الذاكرة).
 - **`GPU Compute Culling` / `GPU ID-Buffer`** (عندما تتفوّق على `BVH` في CPU بالقياس).
 - **`Command Stream` / `DrawIndirect`** (عندما يبرّر عدد الـ `draw calls` ذلك بالقياس).

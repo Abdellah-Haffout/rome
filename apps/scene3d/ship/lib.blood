@@ -206,14 +206,16 @@ pub fn render_frame(
 }
 
 pub fn main() -> u8 {
-    let ok: bool = provide { std.sys.SystemStdio, rome.host.GfxSys } {
-        provide { rome.host.NativeGfx } {
+    let ok: bool = provide { std.sys.SystemStdio, rome.host.GfxSys, rome.host.AudioSys } {
+        provide { rome.host.NativeGfx, rome.host.NativeAudio } {
             try {
                 let world = rome.scene3d.core.Scene3DWorld.new()
+                let mixer = rome.audio.AudioMixer.new()
+                let audio_dev = rome.host.Audio.open(rome.audio.SAMPLE_RATE)
                 let config = rome.host.WindowConfig {
                     width: 1280u32,
                     height: 720u32,
-                    title: "Rome 3D (Box3D Physics + glTF + Shadows) [WASD/QE | Space kick | R reset | Tab lock | ESC]",
+                    title: "Rome 3D (Box3D + glTF + Shadows + Audio) [WASD/QE | Space kick | R reset | Tab lock | ESC]",
                     present_mode: .Mailbox,
                     enable_depth: true,
                 }
@@ -243,6 +245,7 @@ pub fn main() -> u8 {
                     let space_now: bool = ps.is_key_down(rome.host.KEY_CODE_SPACE)
                     if space_now && !space_prev {
                         world.kick_crates()
+                        mixer.play_clip(rome.audio.CLIP_KICK, 0.55f32, 0.28f32, 1.0f32)
                     }
                     space_prev = space_now
 
@@ -280,11 +283,26 @@ pub fn main() -> u8 {
                             look_dy: if first_sub { look_dy } else { 0.0f64 },
                         }
                         world.step_tick(inp)
+                        let (sy, cy) = std.f32.sin_cos(world.yaw)
+                        let lpos = math.Vec3.new(
+                            (world.cam_x - rome.scene3d.core.WORLD_ANCHOR_X).to_f32(),
+                            (world.cam_y - rome.scene3d.core.WORLD_ANCHOR_Y).to_f32(),
+                            (world.cam_z - rome.scene3d.core.WORLD_ANCHOR_Z).to_f32(),
+                        )
+                        let lright = math.Vec3.new(cy, 0.0f32, -sy)
+                        let hits = world.phys.events.hits.view_of()
+                        for hi in 0u64..hits.len() {
+                            mixer.play_impact_3d(hits[hi].point, lpos, lright, hits[hi].speed)
+                        }
+                        if !audio_dev.is_live() || rome.host.Audio.queued_frames(audio_dev) < 2400u32 {
+                            let _ = mixer.pump_to_host(audio_dev, 800u32)
+                        }
                         first_sub = false
                         accum_ns = accum_ns.wrapping_sub(rome.scene3d.core.FIXED_DT_NS)
                     }
                     let _ = render_frame(world, mut rig, surf, ps.fb_width, ps.fb_height, mut empty_rb)?
                 }
+                rome.host.Audio.close(audio_dev)
                 rig.destroy(surf)
                 rome.host.Gfx.close(surf)
                 true

@@ -28,6 +28,10 @@ pub struct Inspect3DResult {
     pub total_hit_events: u64,
     pub last_hit_speed: f32,
     pub sleeping_crates: u64,
+    pub audio_events: u64,
+    pub audio_active_voices: u64,
+    pub audio_peak: f32,
+    pub audio_mix_us: u64,
 }
 
 @derive(Eq, Show, std.Json)
@@ -42,6 +46,9 @@ pub struct Capture3DResult {
     pub physics_us: u64,
     pub total_hit_events: u64,
     pub sleeping_crates: u64,
+    pub audio_events: u64,
+    pub audio_peak: f32,
+    pub audio_mix_us: u64,
     pub shadow_us: u64,
     pub render_us: u64,
     pub diff_pixels: u64,
@@ -50,6 +57,7 @@ pub struct Capture3DResult {
 
 pub struct Session3D {
     pub world: rome.scene3d.core.Scene3DWorld,
+    pub mixer: rome.audio.AudioMixer,
     pub mega: rome.render3d.MegaBuffer3D,
     pub r3d: rome.render3d.MeshRenderer3D,
     pub plane_span: rome.render3d.MeshSpan,
@@ -91,6 +99,7 @@ pub fn Session3D.new(width: u32, height: u32) -> Session3D {
     let octa_span = mega.append_octahedron()
     Session3D {
         world: rome.scene3d.core.Scene3DWorld.new(),
+        mixer: rome.audio.AudioMixer.new(),
         mega,
         r3d: rome.render3d.MeshRenderer3D.detached(512u64),
         plane_span,
@@ -285,6 +294,9 @@ pub fn Session3D.capture_frame(
         physics_us: s.world.last_physics_us,
         total_hit_events: s.world.total_hit_events,
         sleeping_crates: s.world.sleeping_crates,
+        audio_events: s.mixer.events_triggered,
+        audio_peak: s.mixer.last_peak,
+        audio_mix_us: s.mixer.last_mix_us,
         shadow_us,
         render_us,
         diff_pixels: diff_px,
@@ -349,6 +361,10 @@ priv fn build_inspect(s: Session3D) -> Inspect3DResult {
         total_hit_events: s.world.total_hit_events,
         last_hit_speed: s.world.last_hit_speed,
         sleeping_crates: s.world.sleeping_crates,
+        audio_events: s.mixer.events_triggered,
+        audio_active_voices: s.mixer.active_voices(),
+        audio_peak: s.mixer.last_peak,
+        audio_mix_us: s.mixer.last_mix_us,
     }
 }
 
@@ -413,6 +429,18 @@ pub fn Session3D.handle_mcp(
                                 look_dx: if i == 0u64 { mdx } else { 0.0f64 },
                                 look_dy: if i == 0u64 { mdy } else { 0.0f64 },
                             })
+                            let (sy, cy) = std.f32.sin_cos(s.world.yaw)
+                            let lpos = math.Vec3.new(
+                                (s.world.cam_x - rome.scene3d.core.WORLD_ANCHOR_X).to_f32(),
+                                (s.world.cam_y - rome.scene3d.core.WORLD_ANCHOR_Y).to_f32(),
+                                (s.world.cam_z - rome.scene3d.core.WORLD_ANCHOR_Z).to_f32(),
+                            )
+                            let lright = math.Vec3.new(cy, 0.0f32, -sy)
+                            let hits = s.world.phys.events.hits.view_of()
+                            for hi in 0u64..hits.len() {
+                                s.mixer.play_impact_3d(hits[hi].point, lpos, lright, hits[hi].speed)
+                            }
+                            let _ = s.mixer.mix_into_scratch(800u32)
                         }
                         rome.mcp.reply_json(build_inspect(s))
                     } catch {
@@ -421,6 +449,7 @@ pub fn Session3D.handle_mcp(
                 }
                 "reset" => {
                     s.world = rome.scene3d.core.Scene3DWorld.new()
+                    s.mixer = rome.audio.AudioMixer.new()
                     s.has_prev_frame = false
                     rome.mcp.reply_json(build_inspect(s))
                 }

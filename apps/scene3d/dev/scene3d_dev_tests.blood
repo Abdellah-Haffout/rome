@@ -49,6 +49,7 @@ test "scene3d Reverse-Z occlusion, CCW culling, Floating Origin 10km, mouse_dx/d
                 _ => assert false,
             }
             assert s.world.total_hit_events > 0u64
+            assert s.mixer.events_triggered > 0u64
             if s.world.phys.body(s.world.crate_bodies[0u64]) is .Some(bv0) {
                 assert bv0.pose.p.y < 1.2f32 && bv0.pose.p.y > 0.5f32
             } else {

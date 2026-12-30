@@ -1,0 +1,70 @@
+namespace rome.host
+
+// ============================================================================
+// Pure Hardware Audio Output Bridge (`pkg/host/audio`)
+// Non-blocking lock-free SPSC stereo `f32` PCM ring -> dedicated OS pthread.
+// Loaded at runtime via `dlopen("libpulse-simple.so.0")` (zero hard link dep).
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct AudioHandle {
+    pub raw: u64,
+}
+
+pub fn AudioHandle.none() -> AudioHandle {
+    AudioHandle { raw: 0u64 }
+}
+
+pub fn AudioHandle.is_live(h: AudioHandle) -> bool {
+    h.raw != 0u64
+}
+
+pub extern service AudioSys {
+    fn open(sample_rate: u32) -> u64 = "rome_audio_open"
+    fn close(handle: u64) = "rome_audio_close"
+    fn is_live(handle: u64) -> u32 = "rome_audio_is_live"
+    fn queued_frames(handle: u64) -> u32 = "rome_audio_queued_frames"
+    fn write_f32(
+        handle: u64,
+        @ptr interleaved_stereo: [f32],
+        frame_count: u32,
+    ) -> u32 = "rome_audio_write_f32"
+}
+
+pub service Audio {
+    fn open(sample_rate: u32) -> AudioHandle
+    fn close(handle: AudioHandle)
+    fn is_live(handle: AudioHandle) -> bool
+    fn queued_frames(handle: AudioHandle) -> u32
+    fn write_stereo_f32(handle: AudioHandle, interleaved: [f32], frames: u32) -> u32
+}
+
+pub layer NativeAudio: Audio needs { AudioSys } {
+    fn open(sample_rate: u32) -> AudioHandle {
+        AudioHandle { raw: AudioSys.open(sample_rate) }
+    }
+    fn close(handle: AudioHandle) {
+        AudioSys.close(handle.raw)
+    }
+    fn is_live(handle: AudioHandle) -> bool {
+        AudioSys.is_live(handle.raw) != 0u32
+    }
+    fn queued_frames(handle: AudioHandle) -> u32 {
+        AudioSys.queued_frames(handle.raw)
+    }
+    fn write_stereo_f32(handle: AudioHandle, interleaved: [f32], frames: u32) -> u32 {
+        if handle.raw == 0u64 || frames == 0u32 || interleaved.len() < frames.to_u64() * 2u64 {
+            return 0u32
+        }
+        AudioSys.write_f32(handle.raw, interleaved, frames)
+    }
+}
+
+/// Zero-FFI silent audio handler for headless `Offscreen`/`MCP` dev sessions & unit tests.
+pub layer NullAudio: Audio {
+    fn open(_sample_rate: u32) -> AudioHandle { AudioHandle.none() }
+    fn close(_handle: AudioHandle) {}
+    fn is_live(_handle: AudioHandle) -> bool { false }
+    fn queued_frames(_handle: AudioHandle) -> u32 { 0u32 }
+    fn write_stereo_f32(_handle: AudioHandle, _interleaved: [f32], _frames: u32) -> u32 { 0u32 }
+}

@@ -9,6 +9,7 @@ Package {
         Dep { name: "rome.host", caps: [], allow_ffi: true }
         Dep { name: "rome.render3d", caps: [] }
         Dep { name: "rome.assets", caps: [] }
+        Dep { name: "rome.audio", caps: [] }
         Dep { name: "rome.scene3d.core", caps: [] }
         Dep { name: "rome.agent", caps: [] }
         Dep { name: "rome.mcp", caps: [.Stdio] }

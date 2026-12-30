@@ -1,0 +1,47 @@
+namespace rome.audio
+
+test "audio.sfx modal synthesis, spatial distance attenuation, stereo pan, and voice stealing" {
+    let m = AudioMixer.new()
+    assert m.impact_clip.len() > 5000u64
+    assert m.kick_clip.len() > 4000u64
+
+    // Source strictly to the RIGHT of listener (+X): right channel RMS MUST dominate left channel!
+    m.play_impact_3d(
+        math.Vec3.new(4.0f32, 0.0f32, 0.0f32),
+        math.Vec3.ZERO,
+        math.Vec3.X,
+        8.0f32,
+    )
+    let buf: Vec<f32> = Vec.filled<f32>(1024u64 * 2u64, 0.0f32)
+    let peak_near = m.mix_frames(mut buf.slice_mut(0u64, 2048u64), 1024u32)
+    assert peak_near > 0.05f32 && peak_near <= 0.98f32
+
+    let e_left: f32 = 0.0f32
+    let e_right: f32 = 0.0f32
+    for i in 0u64..1024u64 {
+        let l = buf[i * 2u64]
+        let r = buf[i * 2u64 + 1u64]
+        e_left = e_left + l * l
+        e_right = e_right + r * r
+    }
+    assert e_right > e_left * 50.0f32
+
+    // Distant source must be dramatically quieter than near source.
+    let m_far = AudioMixer.new()
+    m_far.play_impact_3d(
+        math.Vec3.new(40.0f32, 0.0f32, 0.0f32),
+        math.Vec3.ZERO,
+        math.Vec3.X,
+        8.0f32,
+    )
+    let peak_far = m_far.mix_frames(mut buf.slice_mut(0u64, 2048u64), 1024u32)
+    assert peak_far > 0.005f32 && peak_far * 2.5f32 < peak_near
+
+    // Voice stealing past MAX_VOICES (16) never overflows or clips past 0.98.
+    for _ in 0u64..24u64 {
+        m.play_clip(CLIP_IMPACT, 0.8f32, 0.0f32, 1.0f32)
+    }
+    assert m.active_voices() == MAX_VOICES
+    let peak_sat = m.mix_frames(mut buf.slice_mut(0u64, 2048u64), 1024u32)
+    assert peak_sat <= 0.98f32
+}

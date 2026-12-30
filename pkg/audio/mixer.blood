@@ -1,0 +1,281 @@
+namespace rome.audio
+
+// ============================================================================
+// Pure-Blood Spatial Stereo Audio Mixer (`pkg/audio`, `caps: []`)
+// - Pre-synthesizes modal wood/sub crate impact & kick SFX ONCE at startup
+//   using official `audio` + `audio.sfx` (`ModalMaterial.Wood`, `sub_lock`, `whoosh`).
+// - Zero heap allocations inside `play_*` and `mix_frames` / `pump_frames`.
+// - Lock-free non-blocking push to `rome.host.Audio` OS playback thread.
+// ============================================================================
+
+pub const SAMPLE_RATE: u32 = 48000u32
+pub const MAX_VOICES: u64 = 16u64
+pub const CLIP_IMPACT: u32 = 0u32
+pub const CLIP_KICK: u32 = 1u32
+priv const MAX_PUSH_FRAMES: u32 = 1024u32
+
+@inline
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Converts an interleaved stereo `audio.sfx.Track` into a normalized mono `f32` clip.
+priv fn track_to_mono(tr: audio.sfx.Track) -> Vec<f32> {
+    let frames: u64 = tr.frames()
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let src = tr.samples.view_of()
+    let peak: f32 = 0.0001f32
+    for i in 0u64..frames {
+        let m: f32 = (src[i * 2u64] + src[i * 2u64 + 1u64]) * 0.5f32
+        let a: f32 = if m < 0.0f32 { -m } else { m }
+        if a > peak { peak = a }
+        out.push(m)
+    }
+    let scale: f32 = 0.85f32 / peak
+    for i in 0u64..frames {
+        out[i] = out[i] * scale
+    }
+    out
+}
+
+/// Pre-synthesizes a woody crate-thud impact using official `audio.sfx` modal resonators.
+priv fn synth_crate_impact_clip() -> Vec<f32> {
+    let tr = audio.sfx.Track.new(240000000u64, SAMPLE_RATE) // 240 ms
+    tr.sub_lock(0u64, 105.0f64, 48.0f64, 110.0f64, 0.36f64)
+    tr.strike(0u64, .Wood, 148.0f64, 185.0f64, 0.72f64, 0.0f32, 0.42f64)
+    tr.strike(0u64, .Wood, 310.0f64, 52.0f64, 0.85f64, 0.0f32, 0.24f64)
+    track_to_mono(tr)
+}
+
+/// Pre-synthesizes an upward impulse whoosh + felt tap using official `audio.sfx`.
+priv fn synth_kick_clip() -> Vec<f32> {
+    let tr = audio.sfx.Track.new(180000000u64, SAMPLE_RATE) // 180 ms
+    tr.whoosh(0u64, 150.0f64, 180.0f64, 640.0f64, 0.0f32, 0.0f32, .Accent)
+    tr.strike(0u64, .Felt, 120.0f64, 65.0f64, 0.45f64, 0.0f32, 0.22f64)
+    track_to_mono(tr)
+}
+
+@derive(Copy, Show)
+pub struct Voice {
+    pub active: bool,
+    pub clip_id: u32,
+    pub pos: f32,
+    pub rate: f32,
+    pub gain_l: f32,
+    pub gain_r: f32,
+}
+
+pub fn Voice.idle() -> Voice {
+    Voice { active: false, clip_id: CLIP_IMPACT, pos: 0.0f32, rate: 1.0f32, gain_l: 0.0f32, gain_r: 0.0f32 }
+}
+
+/// Zero-allocation-after-init spatial stereo mixer backed by official `audio.sfx` clips.
+pub struct AudioMixer {
+    pub sample_rate: u32,
+    pub impact_clip: Vec<f32>,
+    pub kick_clip: Vec<f32>,
+    pub voices: [Voice; 16],
+    pub next_steal: u64,
+    pub scratch_stereo: Vec<f32>,
+    pub events_triggered: u64,
+    pub last_peak: f32,
+    pub last_mix_us: u64,
+}
+
+pub fn AudioMixer.new() -> AudioMixer {
+    AudioMixer {
+        sample_rate: SAMPLE_RATE,
+        impact_clip: synth_crate_impact_clip(),
+        kick_clip: synth_kick_clip(),
+        voices: [Voice.idle(); 16],
+        next_steal: 0u64,
+        scratch_stereo: Vec.filled<f32>(MAX_PUSH_FRAMES.to_u64() * 2u64, 0.0f32),
+        events_triggered: 0u64,
+        last_peak: 0.0f32,
+        last_mix_us: 0u64,
+    }
+}
+
+pub fn AudioMixer.active_voices(m: AudioMixer) -> u64 {
+    let cnt: u64 = 0u64
+    for i in 0u64..MAX_VOICES {
+        if m.voices[i].active {
+            cnt = cnt.wrapping_add(1u64)
+        }
+    }
+    cnt
+}
+
+priv fn alloc_voice_slot(mut m: AudioMixer) -> u64 {
+    for i in 0u64..MAX_VOICES {
+        if !m.voices[i].active {
+            return i
+        }
+    }
+    let idx = m.next_steal & 15u64
+    m.next_steal = m.next_steal.wrapping_add(1u64)
+    idx
+}
+
+/// Plays a mono clip with equal-power stereo panning (`pan` in `[-1, +1]`).
+pub fn AudioMixer.play_clip(mut m: AudioMixer, clip_id: u32, gain: f32, pan: f32, rate: f32) {
+    let g = clamp_f32(gain, 0.0f32, 1.5f32)
+    if g <= 0.001f32 {
+        return
+    }
+    let p = clamp_f32(pan, -1.0f32, 1.0f32)
+    let angle: f32 = (p + 1.0f32) * 0.78539816f32 // [0, pi/2]
+    let gl: f32 = g * std.f32.cos(angle)
+    let gr: f32 = g * std.f32.sin(angle)
+    let r: f32 = clamp_f32(rate, 0.5f32, 2.0f32)
+    let slot = alloc_voice_slot(mut m)
+    m.voices[slot] = Voice { active: true, clip_id, pos: 0.0f32, rate: r, gain_l: gl, gain_r: gr }
+    m.events_triggered = m.events_triggered.wrapping_add(1u64)
+}
+
+/// Triggers a 3D spatialized crate impact scaled by `speed` (m/s), distance, and listener right axis.
+pub fn AudioMixer.play_impact_3d(
+    mut m: AudioMixer,
+    src_pos: math.Vec3,
+    listener_pos: math.Vec3,
+    listener_right: math.Vec3,
+    speed: f32,
+) {
+    if speed < 0.7f32 {
+        return
+    }
+    let dx = src_pos.x - listener_pos.x
+    let dy = src_pos.y - listener_pos.y
+    let dz = src_pos.z - listener_pos.z
+    let dist_sq = dx * dx + dy * dy + dz * dz
+    let dist = std.f32.sqrt(dist_sq)
+    let atten: f32 = 1.0f32 / (1.0f32 + dist * 0.08f32)
+    let vel_gain: f32 = clamp_f32((speed - 0.5f32) * 0.14f32, 0.08f32, 0.95f32)
+    let pan: f32 = if dist > 0.05f32 {
+        let inv = 1.0f32 / dist
+        clamp_f32((dx * listener_right.x + dy * listener_right.y + dz * listener_right.z) * inv, -1.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    // Harder impacts ring slightly brighter/higher in pitch.
+    let rate: f32 = clamp_f32(0.84f32 + speed * 0.03f32, 0.78f32, 1.32f32)
+    m.play_clip(CLIP_IMPACT, vel_gain * atten, pan, rate)
+}
+
+/// Mixes `frames` interleaved stereo `f32` samples into `out` (`0` heap allocations).
+pub fn AudioMixer.mix_frames(mut m: AudioMixer, mut out: [f32], frames: u32) -> f32 {
+    let t0 = std.perf.now_ns()
+    let nf: u64 = frames.to_u64()
+    if out.len() < nf * 2u64 {
+        return 0.0f32
+    }
+    for i in 0u64..(nf * 2u64) {
+        out[i] = 0.0f32
+    }
+    let imp = m.impact_clip.view_of()
+    let kck = m.kick_clip.view_of()
+    for vi in 0u64..MAX_VOICES {
+        if !m.voices[vi].active {
+            continue
+        }
+        let v = m.voices[vi]
+        let clip = if v.clip_id == CLIP_KICK { kck } else { imp }
+        let clen = clip.len()
+        let pos = v.pos
+        for fi in 0u64..nf {
+            let idx0 = pos.to_u64()
+            if idx0 + 1u64 >= clen {
+                v.active = false
+                break
+            }
+            let frac = pos - idx0.to_f32()
+            let s0 = clip[idx0]
+            let s1 = clip[idx0 + 1u64]
+            let samp = s0 + (s1 - s0) * frac
+            out[fi * 2u64] = out[fi * 2u64] + samp * v.gain_l
+            out[fi * 2u64 + 1u64] = out[fi * 2u64 + 1u64] + samp * v.gain_r
+            pos = pos + v.rate
+        }
+        v.pos = pos
+        m.voices[vi] = v
+    }
+    // Soft clamp keeps stereo output strictly within [-1, +1] with zero harsh wrap/clip.
+    let peak: f32 = 0.0f32
+    for i in 0u64..(nf * 2u64) {
+        let s = clamp_f32(out[i], -0.98f32, 0.98f32)
+        out[i] = s
+        let a = if s < 0.0f32 { -s } else { s }
+        if a > peak { peak = a }
+    }
+    m.last_peak = peak
+    m.last_mix_us = (std.perf.now_ns() - t0) / 1000u64
+    peak
+}
+
+/// Mixes `frames` directly into `m.scratch_stereo` (`0` heap allocations, zero aliasing).
+pub fn AudioMixer.mix_into_scratch(mut m: AudioMixer, frames: u32) -> f32 {
+    let clamped: u32 = if frames > MAX_PUSH_FRAMES { MAX_PUSH_FRAMES } else { frames }
+    if clamped == 0u32 {
+        return 0.0f32
+    }
+    let nf: u64 = clamped.to_u64()
+    let t0 = std.perf.now_ns()
+    for i in 0u64..(nf * 2u64) {
+        m.scratch_stereo[i] = 0.0f32
+    }
+    let imp = m.impact_clip.view_of()
+    let kck = m.kick_clip.view_of()
+    for vi in 0u64..MAX_VOICES {
+        if !m.voices[vi].active {
+            continue
+        }
+        let v = m.voices[vi]
+        let clip = if v.clip_id == CLIP_KICK { kck } else { imp }
+        let clen = clip.len()
+        let pos = v.pos
+        for fi in 0u64..nf {
+            let idx0 = pos.to_u64()
+            if idx0 + 1u64 >= clen {
+                v.active = false
+                break
+            }
+            let frac = pos - idx0.to_f32()
+            let s0 = clip[idx0]
+            let s1 = clip[idx0 + 1u64]
+            let samp = s0 + (s1 - s0) * frac
+            m.scratch_stereo[fi * 2u64] = m.scratch_stereo[fi * 2u64] + samp * v.gain_l
+            m.scratch_stereo[fi * 2u64 + 1u64] = m.scratch_stereo[fi * 2u64 + 1u64] + samp * v.gain_r
+            pos = pos + v.rate
+        }
+        v.pos = pos
+        m.voices[vi] = v
+    }
+    let peak: f32 = 0.0f32
+    for i in 0u64..(nf * 2u64) {
+        let s = clamp_f32(m.scratch_stereo[i], -0.98f32, 0.98f32)
+        m.scratch_stereo[i] = s
+        let a = if s < 0.0f32 { -s } else { s }
+        if a > peak { peak = a }
+    }
+    m.last_peak = peak
+    m.last_mix_us = (std.perf.now_ns() - t0) / 1000u64
+    peak
+}
+
+/// Mixes `frames` and pushes them non-blockingly to `rome.host.Audio` (returns accepted frames).
+pub fn AudioMixer.pump_to_host(
+    mut m: AudioMixer,
+    dev: rome.host.AudioHandle,
+    frames: u32,
+) -> u32 needs { rome.host.Audio } {
+    let clamped: u32 = if frames > MAX_PUSH_FRAMES { MAX_PUSH_FRAMES } else { frames }
+    if clamped == 0u32 {
+        return 0u32
+    }
+    let _peak = m.mix_into_scratch(clamped)
+    if dev.is_live() {
+        rome.host.Audio.write_stereo_f32(dev, m.scratch_stereo.view_of(), clamped)
+    } else {
+        clamped
+    }
+}

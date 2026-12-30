@@ -1,0 +1,11 @@
+Package {
+    name: "rome.audio"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "rome.host", caps: [], allow_ffi: true }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "audio", source: .Blood }
+        Dep { name: "audio.sfx", source: .Blood }
+    ]
+}

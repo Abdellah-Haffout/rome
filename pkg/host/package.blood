@@ -4,7 +4,7 @@ Package {
     caps: []
     test_caps: [.Stdio]
     ffi: Ffi {
-        symbols: ["rome_gfx_*"]
+        symbols: ["rome_gfx_*", "rome_audio_*"]
         linux: Link {
             c_sources: [
                 "c/rome_vk_device.c",
@@ -12,6 +12,7 @@ Package {
                 "c/rome_vk_offscreen.c",
                 "c/rome_vk_texture.c",
                 "c/rome_vk_rhi.c",
+                "c/rome_audio.c",
             ]
             include_dirs: ["c"]
             libs: ["vulkan", "glfw"]
