@@ -27,6 +27,7 @@ test "demo.app headless fixed-timestep loop handles scroll/Q/E zoom, WASD pan, a
     let app = DemoApp.new_scaled(4u32, 100u32, 2048u32)?
     provide { rome.host.HeadlessGfx, std.tasks.PoolTasks } {
         let surf = rome.host.Gfx.open(rome.host.WindowConfig.default_720p("Demo Headless"))?
+        let r2d = rome.host.CircleRenderer2D.create(surf, 4096u64)?
 
         // Frame 1: pan right + zoom in via scroll wheel + run 1 fixed step.
         let ps1 = rome.host.PollState {
@@ -40,10 +41,11 @@ test "demo.app headless fixed-timestep loop handles scroll/Q/E zoom, WASD pan, a
             scroll_y: 1.0f64,
             mouse_buttons: 0u32,
             key_bits: rome.host.KEY_D,
+            key_words: [0u64; 8],
         }
         let cam_x0 = app.camera.x
         let half_h0 = app.camera.half_height
-        let st1 = app.step_and_render(surf, ps1, FIXED_DT_NS)?
+        let st1 = app.step_and_render(surf, mut r2d, ps1, FIXED_DT_NS)?
         assert st1.sim_ticks == 1u32
         assert st1.visible_instances > 0u32
         assert app.camera.x > cam_x0
@@ -62,12 +64,14 @@ test "demo.app headless fixed-timestep loop handles scroll/Q/E zoom, WASD pan, a
             scroll_y: 0.0f64,
             mouse_buttons: 0u32,
             key_bits: rome.host.KEY_Q | rome.host.KEY_SPACE,
+            key_words: [0u64; 8],
         }
-        let st2 = app.step_and_render(surf, ps2, FIXED_DT_NS)?
+        let st2 = app.step_and_render(surf, mut r2d, ps2, FIXED_DT_NS)?
         assert app.paused
         assert st2.sim_ticks == 0u32
         assert app.camera.half_height > half_h1
 
+        r2d.destroy(surf)
         rome.host.Gfx.close(surf)
     }
 }
@@ -84,8 +88,10 @@ test "demo.app live Vulkan 164k open-world instanced render smoke (close-up + 16
                 height: 720u32,
                 title: "Rome Step 2 Live 164k Smoke",
                 present_mode: .Mailbox,
+                enable_depth: false,
             }
             let surf = rome.host.Gfx.open(config)?
+            let r2d = rome.host.CircleRenderer2D.create(surf, rome.host.MAX_INSTANCES)?
 
             // 5 close-up downtown frames (`HashGrid` path) + 5 full-map 16 km frames (`linear` fallback, 164k instances!).
             let close_gather_us: u32 = 999999u32
@@ -94,7 +100,7 @@ test "demo.app live Vulkan 164k open-world instanced render smoke (close-up + 16
             for _f in 0u64..5u64 {
                 let ps = rome.host.Gfx.poll(surf)
                 if !ps.open { break }
-                let st = app.step_and_render(surf, ps, FIXED_DT_NS)?
+                let st = app.step_and_render(surf, mut r2d, ps, FIXED_DT_NS)?
                 assert !st.cull_used_linear
                 close_vis = st.visible_instances
                 if st.gather_us < close_gather_us { close_gather_us = st.gather_us }
@@ -109,7 +115,7 @@ test "demo.app live Vulkan 164k open-world instanced render smoke (close-up + 16
             for _f in 0u64..5u64 {
                 let ps = rome.host.Gfx.poll(surf)
                 if !ps.open { break }
-                let st = app.step_and_render(surf, ps, FIXED_DT_NS)?
+                let st = app.step_and_render(surf, mut r2d, ps, FIXED_DT_NS)?
                 assert st.cull_used_linear
                 wide_vis = st.visible_instances
                 if st.sim_us < wide_sim_us { wide_sim_us = st.sim_us }
@@ -124,6 +130,7 @@ test "demo.app live Vulkan 164k open-world instanced render smoke (close-up + 16
             }
             assert close_vis > 0u32
             assert wide_vis == 164000u32
+            r2d.destroy(surf)
             rome.host.Gfx.close(surf)
         }
     }

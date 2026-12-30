@@ -150,6 +150,7 @@ pub fn DemoApp.gather_visible_instances(
 pub fn DemoApp.step_and_render(
     mut app: DemoApp,
     surf: rome.host.SurfaceHandle,
+    mut r2d: rome.host.CircleRenderer2D,
     ps: rome.host.PollState,
     dt_frame_ns: u64,
 ) -> rome.host.FrameStats needs { rome.host.Gfx, std.tasks.Tasks } fails { rome.host.Error } {
@@ -191,7 +192,7 @@ pub fn DemoApp.step_and_render(
     let min_world_r: f32 = (half_h * 2.0f32 / fb_h) * 1.5f32
 
     let t_p0: u64 = std.perf.now_ns()
-    let _rc = rome.host.Gfx.render_instances(
+    let _rc = r2d.render_instances(
         surf,
         rome.host.ClearColor.rgba(0.035f32, 0.050f32, 0.080f32, 1.0f32),
         1.0f32 / half_w,
@@ -228,8 +229,10 @@ pub fn main() -> u8 {
                     height: 720u32,
                     title: "Rome v0.1 — 164k Open World [WASD pan | Wheel/Q/E zoom | Space pause | ESC quit]",
                     present_mode: .Mailbox,
+                    enable_depth: false,
                 }
                 let surf = rome.host.Gfx.open(config)?
+                let r2d = rome.host.CircleRenderer2D.create(surf, rome.host.MAX_INSTANCES)?
                 let info = rome.host.Gfx.gpu_info(surf)
                 std.sys.Stdio.eprintln(
                     "ROME_DEMO gpu=${info.device_name} discrete=${info.is_discrete} entities=${app.world.entities.live_count()}",
@@ -247,7 +250,7 @@ pub fn main() -> u8 {
                     let dt_ns: u64 = now_ns.wrapping_sub(prev_ns)
                     prev_ns = now_ns
 
-                    let stats = app.step_and_render(surf, ps, dt_ns)?
+                    let stats = app.step_and_render(surf, mut r2d, ps, dt_ns)?
                     frames_in_sec = frames_in_sec.wrapping_add(1u64)
 
                     if now_ns.wrapping_sub(report_ns) >= 1000000000u64 {
@@ -259,10 +262,12 @@ pub fn main() -> u8 {
                         report_ns = now_ns
                     }
                 }
+                r2d.destroy(surf)
                 rome.host.Gfx.close(surf)
                 true
             } catch {
                 rome.host.Error.InitFailed {} => false,
+                rome.host.Error.ResourceFailed {} => false,
                 rome.host.Error.PresentFailed { .. } => false,
                 rome.core.TableError.InvalidTable { .. } => false,
                 rome.core.TableError.RowOutOfBounds { .. } => false,

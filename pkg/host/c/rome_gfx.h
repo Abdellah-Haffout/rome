@@ -8,7 +8,14 @@
 extern "C" {
 #endif
 
-// Key bitflags returned by `rome_gfx_poll_events`.
+// ============================================================================
+// Platform Input & Surface Constants (Dimension-Agnostic, Zero Game Schema)
+// ============================================================================
+
+// Full keyboard bitset size: 8 * 64 = 512 keys (covers all GLFW_KEY_* 0..348).
+#define ROME_KEY_WORDS 8u
+
+// Legacy compact key bitflags populated alongside full 512-key bitset.
 #define ROME_KEY_W      (1u << 0)
 #define ROME_KEY_A      (1u << 1)
 #define ROME_KEY_S      (1u << 2)
@@ -20,52 +27,109 @@ extern "C" {
 #define ROME_KEY_PLUS   (1u << 8)
 #define ROME_KEY_MINUS  (1u << 9)
 
-// Mouse button bitflags returned by `rome_gfx_poll_events`.
+// Mouse button bitflags.
 #define ROME_MOUSE_LEFT   (1u << 0)
 #define ROME_MOUSE_RIGHT  (1u << 1)
 #define ROME_MOUSE_MIDDLE (1u << 2)
 
-// Present mode preference passed to `rome_gfx_open` (falls back safely to FIFO).
+// Present mode preference for `rome_gfx_open` (falls back safely to FIFO).
 #define ROME_PRESENT_FIFO      0u
 #define ROME_PRESENT_MAILBOX   1u
 #define ROME_PRESENT_IMMEDIATE 2u
 
-// Hard per-frame instanced buffer cap (262,144 * 16 B = 4 MiB per frame-in-flight).
-#define ROME_MAX_INSTANCES 262144u
+// ============================================================================
+// Generic Vulkan 1.3 RHI Constants & Flat C ABI Descriptors
+// ============================================================================
 
-// Exact 16-byte C ABI match for `@repr(C) pub struct Instance2D` in `rome.host`.
-typedef struct RomeInstance2D {
-    float x;
-    float y;
-    float radius;
-    uint32_t rgba;
-} RomeInstance2D;
+// Buffer usage bitflags.
+#define ROME_BUF_VERTEX    (1u << 0)
+#define ROME_BUF_INDEX     (1u << 1)
+#define ROME_BUF_STORAGE   (1u << 2)
+#define ROME_BUF_PER_FRAME (1u << 3) // Double-buffered streaming (ReBAR preferred)
 
-// Returns `1` if an OS display (Wayland/X11) is available and `ROME_SKIP_LIVE_GPU != 1`, else `0`.
+// Vertex attribute formats.
+#define ROME_FMT_F32   0u // VK_FORMAT_R32_SFLOAT
+#define ROME_FMT_VEC2  1u // VK_FORMAT_R32G32_SFLOAT
+#define ROME_FMT_VEC3  2u // VK_FORMAT_R32G32B32_SFLOAT
+#define ROME_FMT_VEC4  3u // VK_FORMAT_R32G32B32A32_SFLOAT
+#define ROME_FMT_U32   4u // VK_FORMAT_R32_UINT
+#define ROME_FMT_RGBA8 5u // VK_FORMAT_R8G8B8A8_UNORM
+
+// Vertex input rate.
+#define ROME_RATE_VERTEX   0u
+#define ROME_RATE_INSTANCE 1u
+
+// Primitive topology.
+#define ROME_TOPO_TRIANGLES  0u
+#define ROME_TOPO_LINES      1u
+#define ROME_TOPO_LINE_STRIP 2u
+#define ROME_TOPO_POINTS     3u
+
+// Blend mode.
+#define ROME_BLEND_NONE  0u
+#define ROME_BLEND_ALPHA 1u
+#define ROME_BLEND_ADD   2u
+
+// Cull mode.
+#define ROME_CULL_NONE  0u
+#define ROME_CULL_BACK  1u
+#define ROME_CULL_FRONT 2u
+
+// Pass clear flags.
+#define ROME_CLEAR_COLOR (1u << 0)
+#define ROME_CLEAR_DEPTH (1u << 1)
+
+// Index buffer element types.
+#define ROME_INDEX_U16 0u
+#define ROME_INDEX_U32 1u
+
+#define ROME_MAX_PUSH_BYTES 128u
+
+typedef struct RomeVertexBinding {
+    uint32_t binding;
+    uint32_t stride;
+    uint32_t input_rate;
+} RomeVertexBinding;
+
+typedef struct RomeVertexAttr {
+    uint32_t location;
+    uint32_t binding;
+    uint32_t format;
+    uint32_t offset;
+} RomeVertexAttr;
+
+typedef struct RomePipelineConfig {
+    uint32_t topology;
+    uint32_t blend_mode;
+    uint32_t cull_mode;
+    uint32_t depth_test;
+    uint32_t depth_write;
+    uint32_t push_constant_size;
+} RomePipelineConfig;
+
+// ============================================================================
+// Surface Lifecycle, Input & Hardware Inspection
+// ============================================================================
+
 int32_t rome_gfx_has_display(void);
 
-// Opens a GLFW window and initializes Vulkan (`DISCRETE_GPU` preferred) + swapchain + instanced pipeline.
-// Set `ROME_VK_VALIDATION=1` in the environment to request `VK_LAYER_KHRONOS_validation`.
-// Returns opaque non-zero handle on success, or `0` on failure.
 uint64_t rome_gfx_open(
     uint32_t width,
     uint32_t height,
     const uint8_t *title,
     size_t title_len,
-    uint32_t present_mode
+    uint32_t present_mode,
+    uint32_t enable_depth
 );
 
-// Opens a headless offscreen Vulkan target (ZERO GLFW, ZERO X11/Wayland display needed!).
-// Uses the exact same 2D instanced SDF pipeline and prefers `R8G8B8A8_SRGB` to match screen color.
-// Returns opaque non-zero handle on success, or `0` on failure.
-uint64_t rome_gfx_open_offscreen(uint32_t width, uint32_t height);
+uint64_t rome_gfx_open_offscreen(
+    uint32_t width,
+    uint32_t height,
+    uint32_t enable_depth
+);
 
-// Cleanly destroys buffers, pipeline, swapchain/offscreen target, Vulkan device/instance, and GLFW window (if any). Safe with `0`.
 void rome_gfx_close(uint64_t handle);
 
-// Polls OS window/input events and drains accumulated vertical mouse scroll since last poll.
-// `out_mouse_ndc_x/y` are HiDPI-safe normalized window coords in `[-1, +1]` (+X right, +Y up).
-// Returns `1` while window remains open, `0` when closing.
 int32_t rome_gfx_poll_events(
     uint64_t handle,
     uint32_t *out_fb_w,
@@ -76,49 +140,11 @@ int32_t rome_gfx_poll_events(
     float *out_mouse_ndc_y,
     double *out_scroll_y,
     uint32_t *out_mouse_buttons,
-    uint32_t *out_key_bits
+    uint32_t *out_key_bits,
+    uint64_t *out_key_words,
+    size_t out_key_words_len
 );
 
-// Acquires swapchain image, clears to `(r, g, b, a)`, submits, and presents (0 instances).
-int32_t rome_gfx_clear_present(uint64_t handle, float r, float g, float b, float a);
-
-// Uploads `instance_count` `RomeInstance2D` records via persistent-mapped VkBuffer,
-// draws all circles in one `vkCmdDraw(6, instance_count)` pass (`gl_VertexIndex`, zero vertex buffer),
-// and presents. Returns `0` on success, `1` if skipped/rebuilt, `< 0` on fatal error.
-int32_t rome_gfx_render_instances(
-    uint64_t handle,
-    float clear_r,
-    float clear_g,
-    float clear_b,
-    float clear_a,
-    float inv_half_w,
-    float inv_half_h,
-    float min_world_r,
-    const RomeInstance2D *instances,
-    uint64_t instance_count
-);
-
-// Renders `instance_count` `RomeInstance2D` records into the headless offscreen `VkImage`.
-// If `out_rgba != NULL && out_rgba_len >= width * height * 4`, copies raw `RGBA8` pixels back to CPU.
-// If `out_rgba == NULL || out_rgba_len == 0`, skips GPU->CPU readback completely (`0` readback cost).
-// Returns `0` on success, `< 0` on error.
-int32_t rome_gfx_render_offscreen_rgba(
-    uint64_t handle,
-    float clear_r,
-    float clear_g,
-    float clear_b,
-    float clear_a,
-    float inv_half_w,
-    float inv_half_h,
-    float min_world_r,
-    const RomeInstance2D *instances,
-    uint64_t instance_count,
-    uint8_t *out_rgba,
-    size_t out_rgba_len
-);
-
-// Copies selected Vulkan physical device metadata into caller-owned buffers.
-// Returns byte length written to `out_name`.
 uint64_t rome_gfx_device_info(
     uint64_t handle,
     uint32_t *out_vendor_id,
@@ -129,9 +155,94 @@ uint64_t rome_gfx_device_info(
     size_t out_name_cap
 );
 
-// Zero-copy `@ptr` SoA verification probe: reads raw `const float *` slices directly from Blood
-// without allocation or copy and returns an exact IEEE-754 bit XOR checksum.
 uint64_t rome_gfx_probe_soa_ptr(const float *xs, const float *ys, uint64_t count);
+
+// ============================================================================
+// Generic Vulkan 1.3 RHI (Buffers, Dynamic Pipelines, Passes & Draw)
+// ============================================================================
+
+uint32_t rome_gfx_create_buffer(uint64_t handle, uint64_t byte_size, uint32_t usage_flags);
+int32_t rome_gfx_upload_buffer_raw(
+    uint64_t handle,
+    uint32_t buf_id,
+    uint64_t offset,
+    const void *data,
+    uint64_t byte_len
+);
+void rome_gfx_destroy_buffer(uint64_t handle, uint32_t buf_id);
+
+uint32_t rome_gfx_create_pipeline(
+    uint64_t handle,
+    const uint8_t *vert_spv,
+    size_t vert_spv_len,
+    const uint8_t *frag_spv,
+    size_t frag_spv_len,
+    const RomeVertexBinding *bindings,
+    size_t binding_count,
+    const RomeVertexAttr *attrs,
+    size_t attr_count,
+    const RomePipelineConfig *config
+);
+void rome_gfx_destroy_pipeline(uint64_t handle, uint32_t pipe_id);
+
+// Returns: 0 = ready, 1 = frame skipped (minimized/resized; skip end_frame), < 0 = error.
+int32_t rome_gfx_begin_frame(uint64_t handle);
+
+int32_t rome_gfx_begin_pass(
+    uint64_t handle,
+    float clear_r,
+    float clear_g,
+    float clear_b,
+    float clear_a,
+    float clear_depth,
+    uint32_t clear_flags
+);
+
+void rome_gfx_bind_pipeline(uint64_t handle, uint32_t pipe_id);
+
+void rome_gfx_push_constants_raw(
+    uint64_t handle,
+    uint32_t offset,
+    const void *data,
+    uint32_t byte_len
+);
+
+void rome_gfx_bind_vertex_buffer(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t buf_id,
+    uint64_t offset
+);
+
+void rome_gfx_bind_index_buffer(
+    uint64_t handle,
+    uint32_t buf_id,
+    uint64_t offset,
+    uint32_t index_type
+);
+
+void rome_gfx_draw(
+    uint64_t handle,
+    uint32_t vertex_count,
+    uint32_t instance_count,
+    uint32_t first_vertex,
+    uint32_t first_instance
+);
+
+void rome_gfx_draw_indexed(
+    uint64_t handle,
+    uint32_t index_count,
+    uint32_t instance_count,
+    uint32_t first_index,
+    int32_t vertex_offset,
+    uint32_t first_instance
+);
+
+void rome_gfx_end_pass(uint64_t handle);
+
+// Ends command buffer, transitions target image, submits, and presents (windowed)
+// or optionally copies raw RGBA8 pixels back to `out_rgba` (offscreen; 0 cost if empty/NULL).
+int32_t rome_gfx_end_frame(uint64_t handle, uint8_t *out_rgba, size_t out_rgba_len);
 
 #ifdef __cplusplus
 }

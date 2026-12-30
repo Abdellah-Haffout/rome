@@ -31,7 +31,7 @@ flowchart TB
     subgraph Engine["pkg/* — المحرك الخالص المشحون مع اللعبة (نقاء عتادي + سطح شفاف)"]
         Core["pkg/core (rome.core, caps: [] — النواة المغلقة)\n• الذاكرة والهوية: Entities (12B + restore_raw), Table, ChunkedTable, DoubleBuffer, FrameArena\n• الزمن والحتمية: SimClock (dt_ns), InputLog, CounterRng, WorldHasher, CommandQueue, HardwareBudget\n• التوازي الشرطي (parallel.blood, ~60 سطراً): عتبة عمل + work-stealing + اختزال بترتيب الشريحة\n• سطح شفاف: slots_view, chunks_view, DirtyBits, InputLog views, PerfProbe"]
         Sim["pkg/sim (rome.sim, caps: [] — إضافات مكانية نقية بلا خيوط)\n• grid2d/3d (CSR محدود) · sector (عالم مفتوح + Floating Origin + LOD)\n• hash2d/3d (CSR Spatial Hash لا نهائي + dropped_count) · bvh (TLAS/BLAS + pick_at + Frustum Cull)\n• سطح شفاف: استعلامات قراءة حتمية مفتوحة لأي أداة"]
-        Host["pkg/host (rome.host — الوحيدة بـ allow_ffi: true، المرحلة 4)\n• غلاف rome_gfx رقيق بمشاركة نفس VkPipeline + SRGB بوضعين:\n  1) Windowed (GLFW + Swapchain) للاعب النهائي واختبارات دخان النافذة\n  2) Offscreen (Vulkan خالص بلا GLFW/X11/Wayland) + قراءة RGBA8 خام عند الطلب فقط\n• مدخلات خام (بلا فرض سياسة ESC) + PresentMode + تحقق Vulkan اختياري"]
+        Host["pkg/host (rome.host — الوحيدة بـ allow_ffi: true)\n• طبقة C مقسّمة فوق Vulkan 1.3 Dynamic Rendering + GLFW (rome_vk_{device,swapchain,offscreen,rhi}.c):\n  1) Windowed (GLFW + Swapchain + 512-key Raw Input) و Offscreen (Vulkan خالص بلا GLFW)\n  2) RHI عام (Buffers ReBAR + Dynamic Pipelines من أي SPIR-V في Blood + Depth اختياري)\n• رسّامو الألعاب (pkg/host/2d/CircleRenderer2D وغيرها) تُكتب في Blood بلا تعديل C"]
     end
 
     Game --> Core
@@ -61,7 +61,7 @@ rome/
 ├── pkg/                 # === المحرك الخالص المشحون مع اللعبة (صفر أدوات تطوير أو طرف ثالث) ===
 │   ├── core/            # rome.core  (caps: [] — storage/ · determinism/ · execution/ · tests/)
 │   ├── sim/             # rome.sim   (caps: [] — shared/ · 2d/ · 3d/ · tests/ — فصل تام بين 2D و3D)
-│   └── host/            # rome.host  (الوحيدة بـ allow_ffi: true — lib.blood · c/ · shaders/2d/ · tests/)
+│   └── host/            # rome.host  (الوحيدة بـ allow_ffi: true — platform/ · rhi/ · 2d/ · c/ · shaders/2d/ · tests/)
 ├── tools/               # === أدوات التطوير والطرف الثالث (تُبنى فوق pkg/* وتُنزع عند الشحن) ===
 │   └── agent/           # rome.agent (caps: [] — semantic/ · interactive/ · tests/)
 └── apps/                # === الألعاب (نمط موحّد: core/ منطق نقي · ship/ شحن بلا tools/* · dev/ تطوير للوكيل) ===

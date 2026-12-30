@@ -155,8 +155,10 @@ test "mini live Vulkan smoke: runs playable mini-game frames on GPU (skips headl
                 height: 720u32,
                 title: "Rome Step 3 Mini-Game Smoke",
                 present_mode: .Mailbox,
+                enable_depth: false,
             }
             let surf = rome.host.Gfx.open(config)?
+            let r2d = rome.host.CircleRenderer2D.create(surf, 4096u64)?
             let best_sim_us: u32 = 999999u32
             let best_gather_us: u32 = 999999u32
             let best_present_us: u32 = 999999u32
@@ -164,7 +166,7 @@ test "mini live Vulkan smoke: runs playable mini-game frames on GPU (skips headl
             for _f in 0u64..10u64 {
                 let ps = rome.host.Gfx.poll(surf)
                 if !ps.open { break }
-                let st = app.step_and_render(surf, ps, rome.mini.core.FIXED_DT_NS)?
+                let st = app.step_and_render(surf, mut r2d, ps, rome.mini.core.FIXED_DT_NS)?
                 last_vis = st.visible_instances
                 if st.sim_us < best_sim_us { best_sim_us = st.sim_us }
                 if st.gather_us < best_gather_us { best_gather_us = st.gather_us }
@@ -176,6 +178,7 @@ test "mini live Vulkan smoke: runs playable mini-game frames on GPU (skips headl
                 )
             }
             assert last_vis > 10u32
+            r2d.destroy(surf)
             rome.host.Gfx.close(surf)
         }
     }

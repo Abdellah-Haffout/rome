@@ -1,0 +1,144 @@
+namespace rome.host
+
+// ============================================================================
+// Platform Raw Input (`512`-key full bitset + mouse + legacy compact flags)
+// Any game in Blood can read any keyboard key with ZERO C edits!
+// ============================================================================
+
+/// Compact bitflags populated alongside `key_words` for fast 10-key checks & `InputLog` parity.
+pub const KEY_W: u32 = 1u32 << 0u32
+pub const KEY_A: u32 = 1u32 << 1u32
+pub const KEY_S: u32 = 1u32 << 2u32
+pub const KEY_D: u32 = 1u32 << 3u32
+pub const KEY_SPACE: u32 = 1u32 << 4u32
+pub const KEY_ESC: u32 = 1u32 << 5u32
+pub const KEY_Q: u32 = 1u32 << 6u32
+pub const KEY_E: u32 = 1u32 << 7u32
+pub const KEY_PLUS: u32 = 1u32 << 8u32
+pub const KEY_MINUS: u32 = 1u32 << 9u32
+
+pub const MOUSE_LEFT: u32 = 1u32 << 0u32
+pub const MOUSE_RIGHT: u32 = 1u32 << 1u32
+pub const MOUSE_MIDDLE: u32 = 1u32 << 2u32
+
+// Standard GLFW key codes usable directly with `PollState.is_key_down(code)`.
+pub const KEY_CODE_SPACE: u32 = 32u32
+pub const KEY_CODE_MINUS: u32 = 45u32
+pub const KEY_CODE_0: u32 = 48u32
+pub const KEY_CODE_1: u32 = 49u32
+pub const KEY_CODE_2: u32 = 50u32
+pub const KEY_CODE_3: u32 = 51u32
+pub const KEY_CODE_4: u32 = 52u32
+pub const KEY_CODE_5: u32 = 53u32
+pub const KEY_CODE_6: u32 = 54u32
+pub const KEY_CODE_7: u32 = 55u32
+pub const KEY_CODE_8: u32 = 56u32
+pub const KEY_CODE_9: u32 = 57u32
+pub const KEY_CODE_EQUAL: u32 = 61u32
+pub const KEY_CODE_A: u32 = 65u32
+pub const KEY_CODE_B: u32 = 66u32
+pub const KEY_CODE_C: u32 = 67u32
+pub const KEY_CODE_D: u32 = 68u32
+pub const KEY_CODE_E: u32 = 69u32
+pub const KEY_CODE_F: u32 = 70u32
+pub const KEY_CODE_G: u32 = 71u32
+pub const KEY_CODE_H: u32 = 72u32
+pub const KEY_CODE_I: u32 = 73u32
+pub const KEY_CODE_J: u32 = 74u32
+pub const KEY_CODE_K: u32 = 75u32
+pub const KEY_CODE_L: u32 = 76u32
+pub const KEY_CODE_M: u32 = 77u32
+pub const KEY_CODE_N: u32 = 78u32
+pub const KEY_CODE_O: u32 = 79u32
+pub const KEY_CODE_P: u32 = 80u32
+pub const KEY_CODE_Q: u32 = 81u32
+pub const KEY_CODE_R: u32 = 82u32
+pub const KEY_CODE_S: u32 = 83u32
+pub const KEY_CODE_T: u32 = 84u32
+pub const KEY_CODE_U: u32 = 85u32
+pub const KEY_CODE_V: u32 = 86u32
+pub const KEY_CODE_W: u32 = 87u32
+pub const KEY_CODE_X: u32 = 88u32
+pub const KEY_CODE_Y: u32 = 89u32
+pub const KEY_CODE_Z: u32 = 90u32
+pub const KEY_CODE_ESCAPE: u32 = 256u32
+pub const KEY_CODE_ENTER: u32 = 257u32
+pub const KEY_CODE_TAB: u32 = 258u32
+pub const KEY_CODE_BACKSPACE: u32 = 259u32
+pub const KEY_CODE_RIGHT: u32 = 262u32
+pub const KEY_CODE_LEFT: u32 = 263u32
+pub const KEY_CODE_DOWN: u32 = 264u32
+pub const KEY_CODE_UP: u32 = 265u32
+pub const KEY_CODE_F1: u32 = 290u32
+pub const KEY_CODE_F2: u32 = 291u32
+pub const KEY_CODE_F3: u32 = 292u32
+pub const KEY_CODE_F4: u32 = 293u32
+pub const KEY_CODE_F5: u32 = 294u32
+pub const KEY_CODE_F6: u32 = 295u32
+pub const KEY_CODE_F7: u32 = 296u32
+pub const KEY_CODE_F8: u32 = 297u32
+pub const KEY_CODE_F9: u32 = 298u32
+pub const KEY_CODE_F10: u32 = 299u32
+pub const KEY_CODE_F11: u32 = 300u32
+pub const KEY_CODE_F12: u32 = 301u32
+pub const KEY_CODE_LEFT_SHIFT: u32 = 340u32
+pub const KEY_CODE_LEFT_CTRL: u32 = 341u32
+pub const KEY_CODE_LEFT_ALT: u32 = 342u32
+pub const KEY_CODE_RIGHT_SHIFT: u32 = 344u32
+pub const KEY_CODE_RIGHT_CTRL: u32 = 345u32
+pub const KEY_CODE_RIGHT_ALT: u32 = 346u32
+
+/// Raw OS window & input snapshot returned each frame (transparent surface for games & `tools/*`).
+/// `mouse_ndc_x/y` are HiDPI-safe normalized window coords in `[-1, +1]` (+X right, +Y up).
+/// `key_words` holds all 512 raw key bits (`is_key_down(KEY_CODE_*)`).
+@derive(Eq, Show)
+pub struct PollState {
+    pub open: bool,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub mouse_x: f64,
+    pub mouse_y: f64,
+    pub mouse_ndc_x: f32,
+    pub mouse_ndc_y: f32,
+    pub scroll_y: f64,
+    pub mouse_buttons: u32,
+    pub key_bits: u32,
+    pub key_words: [u64; 8],
+}
+
+pub fn PollState.empty_open(fb_width: u32, fb_height: u32) -> PollState {
+    PollState {
+        open: true,
+        fb_width,
+        fb_height,
+        mouse_x: (fb_width / 2u32).to_f64(),
+        mouse_y: (fb_height / 2u32).to_f64(),
+        mouse_ndc_x: 0.0f32,
+        mouse_ndc_y: 0.0f32,
+        scroll_y: 0.0f64,
+        mouse_buttons: 0u32,
+        key_bits: 0u32,
+        key_words: [0u64; 8],
+    }
+}
+
+/// Queries any of the 512 raw keyboard codes (`KEY_CODE_*`) in `O(1)` with zero C edits.
+@inline
+pub fn PollState.is_key_down(ps: PollState, key_code: u32) -> bool {
+    if key_code >= 512u32 {
+        return false
+    }
+    let word: u64 = (key_code >> 6u32).to_u64()
+    let bit: u64 = (key_code & 63u32).to_u64()
+    (ps.key_words[word] & (1u64 << bit)) != 0u64
+}
+
+/// Sets a raw key code bit in a `PollState` (for synthetic tests / virtual input).
+@inline
+pub fn PollState.set_key_down(mut ps: PollState, key_code: u32) {
+    if key_code < 512u32 {
+        let word: u64 = (key_code >> 6u32).to_u64()
+        let bit: u64 = (key_code & 63u32).to_u64()
+        ps.key_words[word] = ps.key_words[word] | (1u64 << bit)
+    }
+}

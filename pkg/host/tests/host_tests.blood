@@ -1,19 +1,31 @@
 namespace rome.host
 
-test "host HeadlessGfx runs cleanly with zero FFI and zero window" {
+test "host HeadlessGfx and 512-key PollState run cleanly with zero FFI and zero window" {
     provide { HeadlessGfx } {
         let config = WindowConfig.default_720p("Rome Headless")
         let surf = Gfx.open(config)?
         assert surf.raw == 1u64
         let ps = Gfx.poll(surf)
         assert ps.open && ps.fb_width == 1280u32 && ps.fb_height == 720u32
-        let rc = Gfx.clear_present(surf, ClearColor.rgba(0.08f32, 0.10f32, 0.14f32, 1.0f32))?
+        assert !ps.is_key_down(KEY_CODE_R)
+        assert !ps.is_key_down(KEY_CODE_LEFT_SHIFT)
+        ps.set_key_down(KEY_CODE_R)
+        ps.set_key_down(KEY_CODE_LEFT_SHIFT)
+        ps.set_key_down(KEY_CODE_F12)
+        assert ps.is_key_down(KEY_CODE_R)
+        assert ps.is_key_down(KEY_CODE_LEFT_SHIFT)
+        assert ps.is_key_down(KEY_CODE_F12)
+        assert !ps.is_key_down(KEY_CODE_ENTER)
+
+        let rc = clear_present(surf, ClearColor.rgba(0.08f32, 0.10f32, 0.14f32, 1.0f32))?
         assert rc == 0i32
+
+        let r2d = CircleRenderer2D.create(surf, 64u64)?
         let insts: [Instance2D; 2] = [
             Instance2D { x: 0.0f32, y: 0.0f32, radius: 10.0f32, rgba: pack_rgba(255u8, 180u8, 64u8, 255u8) },
             Instance2D { x: 25.0f32, y: -15.0f32, radius: 4.0f32, rgba: pack_rgba(80u8, 200u8, 255u8, 255u8) },
         ]
-        let rc2 = Gfx.render_instances(
+        let rc2 = r2d.render_instances(
             surf,
             ClearColor.rgba(0.05f32, 0.07f32, 0.11f32, 1.0f32),
             0.01f32,
@@ -22,6 +34,8 @@ test "host HeadlessGfx runs cleanly with zero FFI and zero window" {
             insts,
         )?
         assert rc2 == 0i32
+        r2d.destroy(surf)
+
         let info = Gfx.gpu_info(surf)
         assert info.device_name == "HeadlessGfx"
         Gfx.close(surf)
@@ -53,7 +67,7 @@ test "host FFI @ptr SoA float slice crosses Blood->C with 0 allocs, 0 copies, an
     assert copies == 0u64
 }
 
-test "host live Vulkan + GLFW smoke: skips headlessly if no display, otherwise presents 5 clean frames" {
+test "host live Vulkan 1.3 + GLFW smoke: skips headlessly if no display, otherwise presents 5 clean frames" {
     provide { GfxSys } {
         if !has_display() {
             provide { std.sys.SystemStdio } {
@@ -65,8 +79,9 @@ test "host live Vulkan + GLFW smoke: skips headlessly if no display, otherwise p
             let config = WindowConfig {
                 width: 640u32,
                 height: 360u32,
-                title: "Rome Step 4.1 Vulkan Smoke",
+                title: "Rome Vulkan 1.3 Dynamic RHI Smoke",
                 present_mode: .Mailbox,
+                enable_depth: false,
             }
             let surf = Gfx.open(config)?
             assert surf.raw != 0u64
@@ -78,6 +93,8 @@ test "host live Vulkan + GLFW smoke: skips headlessly if no display, otherwise p
             }
             assert !info.device_name.is_empty()
             assert info.api_version != 0u32
+
+            let r2d = CircleRenderer2D.create(surf, 128u64)?
             let insts: Vec<Instance2D> = Vec.with_capacity<Instance2D>(64u64)
             for i in 0u64..64u64 {
                 let ang: f32 = (i.to_f32() / 64.0f32) * 6.2831853f32
@@ -94,7 +111,7 @@ test "host live Vulkan + GLFW smoke: skips headlessly if no display, otherwise p
                     break
                 }
                 let shade: f32 = 0.04f32 + (f.to_f32() * 0.01f32)
-                let rc = Gfx.render_instances(
+                let rc = r2d.render_instances(
                     surf,
                     ClearColor.rgba(shade, 0.06f32, 0.10f32, 1.0f32),
                     1.0f32 / 80.0f32,
@@ -104,21 +121,23 @@ test "host live Vulkan + GLFW smoke: skips headlessly if no display, otherwise p
                 )?
                 assert rc >= 0i32
             }
+            r2d.destroy(surf)
             Gfx.close(surf)
         }
     }
 }
 
-test "host headless Offscreen Vulkan renders instanced circles with ZERO GLFW and reads back non-empty RGBA8" {
+test "host headless Offscreen Vulkan 1.3 RHI renders Blood-driven 2D circles with ZERO GLFW and reads back RGBA8" {
     provide { GfxSys } {
         provide { NativeGfx } {
             let w: u32 = 320u32
             let h: u32 = 180u32
-            let surf = Gfx.open_offscreen(w, h)?
+            let surf = Gfx.open_offscreen_depth(w, h, true)?
             assert surf.raw != 0u64
             let info = Gfx.gpu_info(surf)
             assert !info.device_name.is_empty()
 
+            let r2d = CircleRenderer2D.create(surf, 64u64)?
             let insts: [Instance2D; 2] = [
                 Instance2D { x: 0.0f32, y: 0.0f32, radius: 12.0f32, rgba: pack_rgba(64u8, 230u8, 120u8, 255u8) },
                 Instance2D { x: 25.0f32, y: 0.0f32, radius: 8.0f32, rgba: pack_rgba(255u8, 90u8, 80u8, 255u8) },
@@ -129,7 +148,7 @@ test "host headless Offscreen Vulkan renders instanced circles with ZERO GLFW an
             // 1) Render with empty readback slice (0 readback cost).
             let empty_rb: [u8; 0] = []
             let t0 = std.perf.now_ns()
-            let rc0 = Gfx.render_offscreen_rgba(
+            let rc0 = r2d.render_offscreen_rgba(
                 surf,
                 ClearColor.rgba(0.02f32, 0.03f32, 0.05f32, 1.0f32),
                 1.0f32 / 64.0f32,
@@ -142,7 +161,7 @@ test "host headless Offscreen Vulkan renders instanced circles with ZERO GLFW an
 
             // 2) Render + GPU->CPU RGBA8 readback.
             let t1 = std.perf.now_ns()
-            let rc1 = Gfx.render_offscreen_rgba(
+            let rc1 = r2d.render_offscreen_rgba(
                 surf,
                 ClearColor.rgba(0.02f32, 0.03f32, 0.05f32, 1.0f32),
                 1.0f32 / 64.0f32,
@@ -174,6 +193,8 @@ test "host headless Offscreen Vulkan renders instanced circles with ZERO GLFW an
             assert center_g > 150u8
             assert center_g > center_r && center_g > center_b
             assert center_a == 255u8
+
+            r2d.destroy(surf)
             Gfx.close(surf)
         }
     }

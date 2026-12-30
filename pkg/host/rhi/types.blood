@@ -1,0 +1,83 @@
+namespace rome.host
+
+// ============================================================================
+// Generic Vulkan 1.3 RHI Descriptors & Handles (100% Dimension-Agnostic)
+// Matches `pkg/host/c/rome_gfx.h` C ABI exactly (`@repr(C)`).
+// ============================================================================
+
+pub const BUF_VERTEX: u32 = 1u32 << 0u32
+pub const BUF_INDEX: u32 = 1u32 << 1u32
+pub const BUF_STORAGE: u32 = 1u32 << 2u32
+pub const BUF_PER_FRAME: u32 = 1u32 << 3u32
+
+pub const FMT_F32: u32 = 0u32
+pub const FMT_VEC2: u32 = 1u32
+pub const FMT_VEC3: u32 = 2u32
+pub const FMT_VEC4: u32 = 3u32
+pub const FMT_U32: u32 = 4u32
+pub const FMT_RGBA8: u32 = 5u32
+
+pub const RATE_VERTEX: u32 = 0u32
+pub const RATE_INSTANCE: u32 = 1u32
+
+pub const TOPO_TRIANGLES: u32 = 0u32
+pub const TOPO_LINES: u32 = 1u32
+pub const TOPO_LINE_STRIP: u32 = 2u32
+pub const TOPO_POINTS: u32 = 3u32
+
+pub const BLEND_NONE: u32 = 0u32
+pub const BLEND_ALPHA: u32 = 1u32
+pub const BLEND_ADD: u32 = 2u32
+
+pub const CULL_NONE: u32 = 0u32
+pub const CULL_BACK: u32 = 1u32
+pub const CULL_FRONT: u32 = 2u32
+
+pub const CLEAR_COLOR: u32 = 1u32 << 0u32
+pub const CLEAR_DEPTH: u32 = 1u32 << 1u32
+
+pub const INDEX_U16: u32 = 0u32
+pub const INDEX_U32: u32 = 1u32
+
+/// Opaque GPU buffer handle (`0` = invalid).
+@derive(Copy, Eq, Show)
+pub struct BufferHandle {
+    pub id: u32,
+}
+
+/// Opaque GPU graphics pipeline handle (`0` = invalid).
+@derive(Copy, Eq, Show)
+pub struct PipelineHandle {
+    pub id: u32,
+}
+
+/// Exact C ABI match for `RomeVertexBinding`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct VertexBinding {
+    pub binding: u32,
+    pub stride: u32,
+    pub input_rate: u32,
+}
+
+/// Exact C ABI match for `RomeVertexAttr`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct VertexAttr {
+    pub location: u32,
+    pub binding: u32,
+    pub format: u32,
+    pub offset: u32,
+}
+
+/// Exact C ABI match for `RomePipelineConfig`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct PipelineConfig {
+    pub topology: u32,
+    pub blend_mode: u32,
+    pub cull_mode: u32,
+    pub depth_test: u32,
+    pub depth_write: u32,
+    pub push_constant_size: u32,
+}

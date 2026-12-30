@@ -1,0 +1,206 @@
+namespace rome.host
+
+// ============================================================================
+// Pure-Blood 2D Instanced Circle Renderer (`pkg/host/2d/` — ZERO C knowledge!)
+// Built 100% on top of the generic `Gfx` Vulkan 1.3 RHI (`create_pipeline`,
+// `create_buffer`, `upload_buffer_u32`, `begin_frame/pass/draw/end_frame`).
+// ============================================================================
+
+/// Default maximum instanced circles per frame (`262,144 * 16 B = 4 MiB`).
+pub const MAX_INSTANCES: u64 = 262144u64
+
+/// 16-byte camera-relative 2D circle instance record (`(x, y)` in Floating Origin meters).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Instance2D {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub rgba: u32,
+}
+
+@inline
+pub fn pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
+/// 2D Floating-Origin camera (`f64` world center for sub-millimeter precision across 16+ km).
+@derive(Copy, Eq, Show)
+pub struct Camera2D {
+    pub x: f64,
+    pub y: f64,
+    pub half_height: f32,
+}
+
+/// Reusable 2D instanced SDF circle renderer written entirely in Blood over the generic `Gfx` RHI.
+pub struct CircleRenderer2D {
+    pub pipeline: PipelineHandle,
+    pub inst_buf: BufferHandle,
+    pub max_instances: u64,
+    pub queued: u64,
+    pub staging_words: Vec<u32>,
+}
+
+/// Creates the 2D SDF instanced pipeline and per-frame persistent ReBAR buffer through `Gfx`.
+pub fn CircleRenderer2D.create(
+    surf: SurfaceHandle,
+    max_instances: u64,
+) -> CircleRenderer2D needs { Gfx } fails { Error } {
+    let cap: u64 = if max_instances == 0u64 { 1024u64 } else { max_instances }
+    let bindings: [VertexBinding; 1] = [
+        VertexBinding { binding: 0u32, stride: 16u32, input_rate: RATE_INSTANCE },
+    ]
+    let attrs: [VertexAttr; 3] = [
+        VertexAttr { location: 0u32, binding: 0u32, format: FMT_VEC2, offset: 0u32 },
+        VertexAttr { location: 1u32, binding: 0u32, format: FMT_F32, offset: 8u32 },
+        VertexAttr { location: 2u32, binding: 0u32, format: FMT_U32, offset: 12u32 },
+    ]
+    let config = PipelineConfig {
+        topology: TOPO_TRIANGLES,
+        blend_mode: BLEND_ALPHA,
+        cull_mode: CULL_NONE,
+        depth_test: 0u32,
+        depth_write: 0u32,
+        push_constant_size: 16u32,
+    }
+    let pipeline = Gfx.create_pipeline(
+        surf,
+        INST2D_VERT_SPV,
+        INST2D_FRAG_SPV,
+        bindings,
+        attrs,
+        config,
+    )?
+    let inst_buf = Gfx.create_buffer(surf, cap * 16u64, BUF_VERTEX | BUF_PER_FRAME)?
+    CircleRenderer2D {
+        pipeline,
+        inst_buf,
+        max_instances: cap,
+        queued: 0u64,
+        staging_words: Vec.filled<u32>(cap * 4u64, 0u32),
+    }
+}
+
+pub fn CircleRenderer2D.destroy(mut r: CircleRenderer2D, surf: SurfaceHandle) needs { Gfx } {
+    Gfx.destroy_pipeline(surf, r.pipeline)
+    Gfx.destroy_buffer(surf, r.inst_buf)
+    r.pipeline = PipelineHandle { id: 0u32 }
+    r.inst_buf = BufferHandle { id: 0u32 }
+    r.queued = 0u64
+}
+
+/// Resets the pre-allocated staging buffer for a new frame (`0 allocs / 0 copies`).
+@inline
+pub fn CircleRenderer2D.clear(mut r: CircleRenderer2D) {
+    r.queued = 0u64
+}
+
+/// Appends one circle directly into the contiguous GPU staging words (`0 allocs / 0 copies`).
+@inline
+pub fn CircleRenderer2D.push(mut r: CircleRenderer2D, x: f32, y: f32, radius: f32, rgba: u32) {
+    let q: u64 = r.queued
+    if q < r.max_instances {
+        let base: u64 = q << 2u64
+        let dst = r.staging_words.slice_mut(base, base + 4u64)
+        if dst.len() >= 4u64 {
+            dst[0u64] = std.f32.to_bits(x)
+            dst[1u64] = std.f32.to_bits(y)
+            dst[2u64] = std.f32.to_bits(radius)
+            dst[3u64] = rgba
+            r.queued = q + 1u64
+        }
+    }
+}
+
+/// Number of queued circles in the staging buffer.
+@inline
+pub fn CircleRenderer2D.queued_count(r: CircleRenderer2D) -> u64 {
+    r.queued
+}
+
+/// Packs an `[Instance2D]` slice into `r.staging_words` with tight slice stores (`0 allocs / 0 copies`).
+pub fn CircleRenderer2D.pack_instances(mut r: CircleRenderer2D, instances: [Instance2D]) -> u64 {
+    let n: u64 = if instances.len() <= r.max_instances { instances.len() } else { r.max_instances }
+    let need_words: u64 = n << 2u64
+    let dst = r.staging_words.slice_mut(0u64, need_words)
+    if dst.len() < need_words {
+        r.queued = 0u64
+        return 0u64
+    }
+    let w: u64 = 0u64
+    for i in 0u64..n {
+        let inst = instances[i]
+        dst[w] = std.f32.to_bits(inst.x)
+        dst[w + 1u64] = std.f32.to_bits(inst.y)
+        dst[w + 2u64] = std.f32.to_bits(inst.radius)
+        dst[w + 3u64] = inst.rgba
+        w = w + 4u64
+    }
+    r.queued = n
+    n
+}
+
+/// Records one full frame (upload -> dynamic pass -> draw -> present/readback) for queued circles.
+pub fn CircleRenderer2D.submit_queued(
+    r: CircleRenderer2D,
+    surf: SurfaceHandle,
+    clear: ClearColor,
+    inv_half_w: f32,
+    inv_half_h: f32,
+    min_world_r: f32,
+    mut out_rgba: [u8],
+) -> i32 needs { Gfx } fails { Error } {
+    let st = Gfx.begin_frame(surf)?
+    if st != 0i32 {
+        return st
+    }
+    let count: u64 = r.queued
+    if count > 0u64 {
+        let words_view = r.staging_words.view_of()[0u64..(count << 2u64)]
+        let _ = Gfx.upload_buffer_u32(surf, r.inst_buf, 0u64, words_view)?
+    }
+    let _ = Gfx.begin_pass(surf, clear, 1.0f32, CLEAR_COLOR)?
+    if count > 0u64 {
+        Gfx.bind_pipeline(surf, r.pipeline)
+        let push_cam: [f32; 4] = [inv_half_w, inv_half_h, min_world_r, 0.0f32]
+        Gfx.push_constants_f32(surf, 0u32, push_cam)
+        Gfx.bind_vertex_buffer(surf, 0u32, r.inst_buf, 0u64)
+        Gfx.draw(surf, 6u32, count.to_u32(), 0u32, 0u32)
+    }
+    Gfx.end_pass(surf)
+    if out_rgba.len() > 0u64 {
+        Gfx.end_frame_readback(surf, mut out_rgba)?
+    } else {
+        Gfx.end_frame(surf)?
+    }
+}
+
+/// Convenience: packs `instances`, draws, and presents to a windowed surface.
+pub fn CircleRenderer2D.render_instances(
+    mut r: CircleRenderer2D,
+    surf: SurfaceHandle,
+    clear: ClearColor,
+    inv_half_w: f32,
+    inv_half_h: f32,
+    min_world_r: f32,
+    instances: [Instance2D],
+) -> i32 needs { Gfx } fails { Error } {
+    let _ = r.pack_instances(instances)
+    let empty: [u8; 0] = []
+    r.submit_queued(surf, clear, inv_half_w, inv_half_h, min_world_r, mut empty)?
+}
+
+/// Convenience: packs `instances`, draws offscreen, and reads back `out_rgba` when non-empty.
+pub fn CircleRenderer2D.render_offscreen_rgba(
+    mut r: CircleRenderer2D,
+    surf: SurfaceHandle,
+    clear: ClearColor,
+    inv_half_w: f32,
+    inv_half_h: f32,
+    min_world_r: f32,
+    instances: [Instance2D],
+    mut out_rgba: [u8],
+) -> i32 needs { Gfx } fails { Error } {
+    let _ = r.pack_instances(instances)
+    r.submit_queued(surf, clear, inv_half_w, inv_half_h, min_world_r, mut out_rgba)?
+}

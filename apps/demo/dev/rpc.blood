@@ -239,6 +239,7 @@ pub fn AgentSession.handle_rpc(
 pub fn AgentSession.handle_rpc_gfx(
     mut s: AgentSession,
     surf: rome.host.SurfaceHandle,
+    mut r2d: rome.host.CircleRenderer2D,
     req: rome.agent.RpcRequest,
 ) -> str needs { std.tasks.Tasks, rome.host.Gfx, std.sys.Fs } {
     if req.method == "capture_frame" {
@@ -249,11 +250,12 @@ pub fn AgentSession.handle_rpc_gfx(
             let cy = cur.f64_or("camera_y", -8064.0f64)?
             let hh = cur.f64_or("half_height", 200.0f64)?.to_f32()
             let out_path: str = if cur.get_field("out_path")? is .Some(pc) { pc.as_str()? } else { "" }
-            let res = s.capture_frame(surf, cx, cy, hh, out_path)?
+            let res = s.capture_frame(surf, mut r2d, cx, cy, hh, out_path)?
             rome.agent.format_rpc_ok(req.id, std.json.encode(res))
         } catch {
             std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid capture_frame params"),
             rome.host.Error.InitFailed {} => rome.agent.format_rpc_err(req.id, -32000i64, "offscreen gpu init failed"),
+            rome.host.Error.ResourceFailed {} => rome.agent.format_rpc_err(req.id, -32000i64, "offscreen gpu resource failed"),
             rome.host.Error.PresentFailed { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "offscreen gpu render failed"),
             std.sys.IoError { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "failed to write png"),
         }
@@ -268,13 +270,16 @@ pub fn main() -> u8 {
             try {
                 let session = AgentSession.new_scaled(4u32, 200u32, 2048u32)?
                 let surf = rome.host.Gfx.open_offscreen(session.off_width, session.off_height)?
+                let r2d = rome.host.CircleRenderer2D.create(surf, rome.host.MAX_INSTANCES)?
                 let _handled = rome.agent.serve_stdio_ndjson() { req =>
-                    session.handle_rpc_gfx(surf, req)
+                    session.handle_rpc_gfx(surf, mut r2d, req)
                 }?
+                r2d.destroy(surf)
                 rome.host.Gfx.close(surf)
                 true
             } catch {
                 rome.host.Error.InitFailed {} => false,
+                rome.host.Error.ResourceFailed {} => false,
                 rome.host.Error.PresentFailed { .. } => false,
                 std.sys.IoError { .. } => false,
                 rome.core.TableError.InvalidTable { .. } => false,

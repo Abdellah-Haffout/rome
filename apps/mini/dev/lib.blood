@@ -323,6 +323,7 @@ priv fn gather_mini_into(
 pub fn Session.capture_frame(
     mut s: Session,
     surf: rome.host.SurfaceHandle,
+    mut r2d: rome.host.CircleRenderer2D,
     alpha: f32,
     out_path: str,
 ) -> CaptureResult needs { rome.host.Gfx, std.sys.Fs } fails { rome.host.Error, std.sys.IoError } {
@@ -349,7 +350,7 @@ pub fn Session.capture_frame(
     let min_world_r: f32 = (half_h * 2.0f32 / s.height.to_f32()) * 1.2f32
     let byte_len: u64 = s.width.to_u64() * s.height.to_u64() * 4u64
     let t_r0 = std.perf.now_ns()
-    let _rc = rome.host.Gfx.render_offscreen_rgba(
+    let _rc = r2d.render_offscreen_rgba(
         surf,
         rome.host.ClearColor.rgba(0.032f32, 0.045f32, 0.068f32, 1.0f32),
         1.0f32 / half_w,
@@ -619,6 +620,7 @@ priv fn parse_virtual_input(cur: std.json.Cursor) -> rome.agent.VirtualInput fai
 pub fn Session.handle_rpc(
     mut s: Session,
     surf: rome.host.SurfaceHandle,
+    mut r2d: rome.host.CircleRenderer2D,
     req: rome.agent.RpcRequest,
 ) -> str needs { rome.host.Gfx, std.sys.Fs } {
     let p_bytes: [u8] = req.params_json
@@ -693,11 +695,12 @@ pub fn Session.handle_rpc(
         return try {
             let alpha: f32 = cur.f64_or("alpha", 1.0f64)?.to_f32()
             let out_path: str = if cur.get_field("out_path")? is .Some(pc) { pc.as_str()? } else { "" }
-            let res = s.capture_frame(surf, alpha, out_path)?
+            let res = s.capture_frame(surf, mut r2d, alpha, out_path)?
             rome.agent.format_rpc_ok(req.id, std.json.encode(res))
         } catch {
             std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid capture_frame params"),
             rome.host.Error.InitFailed {} => rome.agent.format_rpc_err(req.id, -32000i64, "offscreen gpu init failed"),
+            rome.host.Error.ResourceFailed {} => rome.agent.format_rpc_err(req.id, -32000i64, "offscreen gpu resource failed"),
             rome.host.Error.PresentFailed { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "offscreen gpu render failed"),
             std.sys.IoError { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "failed to write png"),
         }
@@ -790,13 +793,16 @@ pub fn main() -> u8 {
             try {
                 let session = Session.new(0x524F4D45u64, DEFAULT_WIDTH, DEFAULT_HEIGHT)?
                 let surf = rome.host.Gfx.open_offscreen(session.width, session.height)?
+                let r2d = rome.host.CircleRenderer2D.create(surf, 8192u64)?
                 let _handled = rome.agent.serve_stdio_ndjson() { req =>
-                    session.handle_rpc(surf, req)
+                    session.handle_rpc(surf, mut r2d, req)
                 }?
+                r2d.destroy(surf)
                 rome.host.Gfx.close(surf)
                 true
             } catch {
                 rome.host.Error.InitFailed {} => false,
+                rome.host.Error.ResourceFailed {} => false,
                 rome.host.Error.PresentFailed { .. } => false,
                 std.sys.IoError { .. } => false,
                 rome.core.TableError.InvalidTable { .. } => false,

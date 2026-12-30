@@ -1,0 +1,87 @@
+namespace rome.host
+
+// ============================================================================
+// Platform Surface, Window, Device & Frame Telemetry Types (Dimension-Agnostic)
+// ============================================================================
+
+/// Transparent read-only per-frame telemetry exposed by games & consumable by `tools/*`.
+@derive(Copy, Eq, Show)
+pub struct FrameStats {
+    pub frame_index: u64,
+    pub sim_ticks: u32,
+    pub visible_instances: u32,
+    pub sim_us: u32,
+    pub gather_us: u32,
+    pub present_us: u32,
+    pub frame_us: u32,
+    pub cull_used_linear: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InitFailed,
+    ResourceFailed,
+    PresentFailed { code: i32 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum PresentMode {
+    Fifo,
+    Mailbox,
+    Immediate,
+}
+
+pub fn PresentMode.to_u32(mode: PresentMode) -> u32 {
+    match mode {
+        .Fifo => 0u32,
+        .Mailbox => 1u32,
+        .Immediate => 2u32,
+    }
+}
+
+@derive(Eq, Show)
+pub struct WindowConfig {
+    pub width: u32,
+    pub height: u32,
+    pub title: str,
+    pub present_mode: PresentMode,
+    pub enable_depth: bool,
+}
+
+pub fn WindowConfig.default_720p(title: str) -> WindowConfig {
+    WindowConfig {
+        width: 1280u32,
+        height: 720u32,
+        title: title.clone(),
+        present_mode: .Fifo,
+        enable_depth: false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClearColor {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+pub fn ClearColor.rgba(r: f32, g: f32, b: f32, a: f32) -> ClearColor {
+    ClearColor { r, g, b, a }
+}
+
+/// Selected Vulkan GPU metadata reported to Blood for honest hardware verification.
+@derive(Eq, Show)
+pub struct GpuInfo {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub api_version: u32,
+    pub is_discrete: bool,
+    pub device_name: str,
+}
+
+/// Opaque window/offscreen Vulkan context handle (`0` = closed/invalid).
+@derive(Copy, Eq, Show)
+pub struct SurfaceHandle {
+    pub raw: u64,
+}

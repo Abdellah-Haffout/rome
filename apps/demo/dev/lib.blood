@@ -586,6 +586,7 @@ priv fn gather_open_world_into(
 pub fn AgentSession.capture_frame(
     mut s: AgentSession,
     surf: rome.host.SurfaceHandle,
+    mut r2d: rome.host.CircleRenderer2D,
     cam_x: f64,
     cam_y: f64,
     half_h: f32,
@@ -599,7 +600,7 @@ pub fn AgentSession.capture_frame(
     let min_world_r: f32 = (hh * 2.0f32 / s.off_height.to_f32()) * 1.5f32
     let byte_len: u64 = s.off_width.to_u64() * s.off_height.to_u64() * 4u64
     let t0 = std.perf.now_ns()
-    let _rc = rome.host.Gfx.render_offscreen_rgba(
+    let _rc = r2d.render_offscreen_rgba(
         surf,
         rome.host.ClearColor.rgba(0.035f32, 0.050f32, 0.080f32, 1.0f32),
         1.0f32 / half_w,

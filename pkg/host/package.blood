@@ -6,13 +6,17 @@ Package {
     ffi: Ffi {
         symbols: ["rome_gfx_*"]
         linux: Link {
-            c_sources: ["c/rome_gfx.c"]
+            c_sources: [
+                "c/rome_vk_device.c",
+                "c/rome_vk_swapchain.c",
+                "c/rome_vk_offscreen.c",
+                "c/rome_vk_rhi.c",
+            ]
             include_dirs: ["c"]
             libs: ["vulkan", "glfw"]
         }
     }
-    deps: [
+    test_deps: [
         Dep { name: "rome.core", caps: [] }
-        Dep { name: "rome.sim", caps: [] }
     ]
 }
