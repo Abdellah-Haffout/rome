@@ -8,7 +8,8 @@ test "scene3d Reverse-Z occlusion, CCW culling, Floating Origin 10km, mouse_dx/d
             s.attach_gpu(surf)?
 
             let c0 = s.capture_frame(surf)?
-            assert c0.instances == 79u64
+            assert c0.instances + c0.culled_instances == 79u64
+            assert c0.instances > 20u64
             assert c0.stats.non_bg_pixels > 15000u64
 
             // Center pixel MUST be the NEAR coral-red cube occluding the FAR deep-blue cube!
@@ -35,6 +36,18 @@ test "scene3d Reverse-Z occlusion, CCW culling, Floating Origin 10km, mouse_dx/d
                 }
                 _ => assert false,
             }
+
+            // Rotate 180 degrees away (1260 * 0.0025 = 3.15 rad): Frustum3D MUST cull all 78 objects!
+            match s.handle_mcp(surf, rome.mcp.Request.Tool {
+                name: "step_input",
+                arguments_raw: "{\"keys\":\"\",\"mouse_dx\":1260.0,\"mouse_dy\":0.0,\"steps\":1}",
+            }) {
+                .Tool(rome.mcp.ToolReply.Json(_)) => {}
+                _ => assert false,
+            }
+            let c_back = s.capture_frame(surf)?
+            assert c_back.instances == 1u64 // ground plane only
+            assert c_back.culled_instances == 78u64
 
             s.destroy_gpu(surf)
             rome.host.Gfx.close(surf)

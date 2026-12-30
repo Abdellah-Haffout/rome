@@ -62,7 +62,49 @@ pub fn Scene3DRig.destroy(mut rig: Scene3DRig, surf: rome.host.SurfaceHandle) ne
     rig.checker_tex = rome.host.TextureHandle { id: 0u32 }
 }
 
-/// Renders one Reverse-Z 3D frame (groups plane -> cubes -> octahedrons for 3 indexed draws total!).
+priv fn mat4_to_cols(m: math.Mat4) -> [f32; 16] {
+    [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w,
+        m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w,
+        m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w,
+        m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w,
+    ]
+}
+
+priv fn gather_culled_kind(
+    w: rome.scene3d.core.Scene3DWorld,
+    cam: rome.render3d.Camera3D,
+    frust: rome.sim.frustum3d.Frustum3D,
+    tex_idx: u32,
+    target_kind: u32,
+    mut r3d: rome.render3d.MeshRenderer3D,
+) -> (u32, u32) {
+    let vis: u32 = 0u32
+    let culled: u32 = 0u32
+    rome.scene3d.core.for_each_scene_item(w) { kind, wx, wy, wz, ry, sx, sy, sz, rgba, textured =>
+        if kind == target_kind {
+            let rel = cam.relative_pos(math.DVec3.new(wx, wy, wz))
+            let rad: f32 = 0.5f32 * std.f32.sqrt(sx * sx + sy * sy + sz * sz)
+            if target_kind == rome.scene3d.core.MESH_PLANE || frust.intersects_sphere(rel.x, rel.y, rel.z, rad) {
+                let tid = if textured { tex_idx } else { rome.render3d.NO_TEXTURE_IDX }
+                let _ = r3d.push_trs_relative(
+                    cam,
+                    math.DVec3.new(wx, wy, wz),
+                    math.Quat.from_rotation_y(ry),
+                    math.Vec3.new(sx, sy, sz),
+                    rgba,
+                    tid,
+                )
+                vis = vis.wrapping_add(1u32)
+            } else {
+                culled = culled.wrapping_add(1u32)
+            }
+        }
+    }
+    (vis, culled)
+}
+
+/// Renders one Reverse-Z 3D frame with CPU `Frustum3D` culling (groups plane -> cubes -> octahedrons).
 pub fn render_frame(
     world: rome.scene3d.core.Scene3DWorld,
     mut rig: Scene3DRig,
@@ -80,57 +122,16 @@ pub fn render_frame(
         Z_NEAR,
     )
     let vp = cam.vp_matrix(aspect)
+    let frust = rome.sim.frustum3d.Frustum3D.from_vp_reverse_z(mat4_to_cols(vp))
     let tex_idx = rig.checker_tex.bindless_idx()
 
     rig.r3d.clear()
     let plane_first: u32 = rig.r3d.queued_count().to_u32()
-    let plane_cnt: u32 = 0u32
-    rome.scene3d.core.for_each_scene_item(world) { kind, wx, wy, wz, ry, sx, sy, sz, rgba, textured =>
-        if kind == rome.scene3d.core.MESH_PLANE {
-            let tid = if textured { tex_idx } else { rome.render3d.NO_TEXTURE_IDX }
-            let _ = rig.r3d.push_trs_relative(
-                cam,
-                math.DVec3.new(wx, wy, wz),
-                math.Quat.from_rotation_y(ry),
-                math.Vec3.new(sx, sy, sz),
-                rgba,
-                tid,
-            )
-            plane_cnt = plane_cnt.wrapping_add(1u32)
-        }
-    }
+    let (plane_cnt, _pc) = gather_culled_kind(world, cam, frust, tex_idx, rome.scene3d.core.MESH_PLANE, mut rig.r3d)
     let cube_first: u32 = rig.r3d.queued_count().to_u32()
-    let cube_cnt: u32 = 0u32
-    rome.scene3d.core.for_each_scene_item(world) { kind, wx, wy, wz, ry, sx, sy, sz, rgba, textured =>
-        if kind == rome.scene3d.core.MESH_CUBE {
-            let tid = if textured { tex_idx } else { rome.render3d.NO_TEXTURE_IDX }
-            let _ = rig.r3d.push_trs_relative(
-                cam,
-                math.DVec3.new(wx, wy, wz),
-                math.Quat.from_rotation_y(ry),
-                math.Vec3.new(sx, sy, sz),
-                rgba,
-                tid,
-            )
-            cube_cnt = cube_cnt.wrapping_add(1u32)
-        }
-    }
+    let (cube_cnt, _cc) = gather_culled_kind(world, cam, frust, tex_idx, rome.scene3d.core.MESH_CUBE, mut rig.r3d)
     let octa_first: u32 = rig.r3d.queued_count().to_u32()
-    let octa_cnt: u32 = 0u32
-    rome.scene3d.core.for_each_scene_item(world) { kind, wx, wy, wz, ry, sx, sy, sz, rgba, textured =>
-        if kind == rome.scene3d.core.MESH_OCTA {
-            let tid = if textured { tex_idx } else { rome.render3d.NO_TEXTURE_IDX }
-            let _ = rig.r3d.push_trs_relative(
-                cam,
-                math.DVec3.new(wx, wy, wz),
-                math.Quat.from_rotation_y(ry),
-                math.Vec3.new(sx, sy, sz),
-                rgba,
-                tid,
-            )
-            octa_cnt = octa_cnt.wrapping_add(1u32)
-        }
-    }
+    let (octa_cnt, _oc) = gather_culled_kind(world, cam, frust, tex_idx, rome.scene3d.core.MESH_OCTA, mut rig.r3d)
 
     let st = rome.host.Gfx.begin_frame(surf)?
     if st == 0i32 {

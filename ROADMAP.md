@@ -126,15 +126,18 @@ flowchart TB
 - [x] فك أيقونة `SHIP_ICON_PNG` (`169 B`) عبر **`image.decode`** الرسمية داخل `apps/mini/ship` و`apps/mini/dev` مع تحقق GPU لاتجاه الـ PNG ودورانها وتلاشي الألفا وتطابق `sRGB`.
 - **بوابة العبور:** `0` أخطاء `VUID-` و`0` `SYNC-HAZARD` تحت `ROME_VK_VALIDATION=1 ROME_VK_SYNC_VALIDATION=1`، `blood lint`: `0`، `0` تبعيات ممنوعة. *(متحقَّق بالكامل.)*
 
-### المرحلة C (`v0.4`) — مشهد `3D` مقيس فوق `math` الرسمية (`pkg/sim/3d` + `pkg/render3d`) 🟡 `C.1` مكتملة / `C.2` قادمة
+### المرحلة C (`v0.4`) — مشهد `3D` مقيس فوق `math` الرسمية (`pkg/sim/3d` + `pkg/render3d`) ✅ مكتملة
 **الهدف:** إثبات مسار `3D` كامل ومقيس على `RX 9060 XT` بعزل تام عن `2d/` — **بلا إعادة اختراع رياضيات الكاميرا أو توسيع `pkg/sim/3d/` بلا مستهلك**.
 - [x] **`C.1`** تأسيس **`pkg/render3d`** (`caps: []`، تبعيات `rome.host` + `math` الرسمية `[pure]` فقط، صفر تعديل C في `pkg/host`):
   - `Camera3D` (`Floating Origin` `f64` + **`math.Mat4.perspective_infinite_reverse_rh`** + **`look_to_rh`** + عكس `Y` الوحيد `P[1][1] = -P[1][1]`).
   - `MegaBuffer3D` (`32 B` `Vertex3D` + فهارس `u32` موحّدة: `unit_plane`, `unit_cube`, `octahedron` بترتيب RH `CCW`).
   - `MeshRenderer3D` (`80 B` `std430` عبر `BDA` مزدوج الإطار + `96 B` push constants محزومة بالبايتات الخام + `Bindless Set 0` + `CULL_BACK` + `FRONT_FACE_CCW` + `Reverse-Z GREATER_OR_EQUAL`).
   - مشهد **`apps/scene3d/{core,ship,dev}`** عند نقطة ارتكاز `10 km` (`10000, 0, 0`): زوج حجب `Reverse-Z` (أحمر قريب أمام أزرق بعيد)، محاور `RGB`، برج بعيد `450 m`، و`36` عموداً + `36` مثمنات طافية دوّارة مع كاميرا حرة (`mouse_dx/dy` + `cursor_locked`) وخادم `MCP`.
-- [ ] **`C.2`** توسيع `pkg/sim/3d` بما يستهلكه المشهد فعلياً (`Frustum3D` + تعميم `seen[16]` على `hash3d`) + بنشمارك `open_world_3d` مقيس على `--release` وربطه بـ `apps/scene3d`.
-- **بوابة العبور:** `0` `VUID-` و`0` `SYNC-HAZARD` لـ `C.1` (متحقَّق) · أرقام `--release` لـ `hash3d`/`Bvh3D`/`Frustum3D` في `C.2`.
+- [x] **`C.2`** توسيع `pkg/sim/3d` بما يستهلكه المشهد فعلياً + بنشمارك `open_world_3d` مقيس على `--release` (`100,000` عنصر `3D`):
+  - **`Frustum3D`** (`pkg/sim/3d/frustum3d.blood`, `caps: []`, صفر تبعيات): استخراج Gribb-Hartmann لـ **Vulkan Infinite Reverse-Z** (`Near = row3 - row2`, `Far = row2`) + `p-vertex AABB` + `sphere` — مدمج في `apps/scene3d/{ship,dev}` (يقص **`78/78`** كائناً عند الدوران `180°`).
+  - **قياس `seen[32]` على `hash3d` (رفض بالقياس!):** قبل `seen[32]` = **`274 ns`** · بعد `seen[32]` = **`388–392 ns`** (`+42%` أبطأ بسبب المسح الخطي على `27` خلية مقابل ندرة التصادمات!). أُبقِي مسار `floor_cell_3d` الأصلي الأسرع.
+  - **أرقام `open_world_3d` (`100k`, `--release`):** `hash3d`: بناء `2,213 µs` / استعلام `274 ns` · `bvh3d`: بناء `4,646 µs` / شعاع `2,650 ns` (`1,901/2,000` إصابة) · `Frustum3D`: قص `100k` كرة في **`120 µs`** (`1.2 ns`/كرة، `25,366` مرئياً).
+- **بوابة العبور:** ✅ مكتملة (`0` `VUID-`، `0` `SYNC-HAZARD`، `0` `lint`، أرقام `--release` موثَّقة).
 
 ### المرحلة D (`v0.5`) — تحميل `glTF` (`.glb`) المباشر والظلال (`pkg/assets` + `Shadow Map`)
 **الهدف:** تحميل أصول `3D` حقيقية وخامات ببساطة وموثوقية (**يُؤجَّل `mmap` + `AccessAdvice` + `LRU` + `Slab` حتى تكبر الأصول فعلياً لتتجاوز سعة التحميل المباشر**).

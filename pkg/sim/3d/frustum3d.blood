@@ -1,0 +1,111 @@
+namespace rome.sim.frustum3d
+
+// ============================================================================
+// Pure 3D Frustum Culling (`pkg/sim/3d`, `caps: []`, ZERO external deps)
+// Matches Rome's permanent Vulkan Infinite Reverse-Z contract (`z_ndc ∈ [0, 1]`):
+//   - Near (`-z_near -> 1`): `row3 - row2 >= 0`
+//   - Far  (`-inf    -> 0`): `row2 >= 0` (also handles finite Reverse-Z!)
+//   - Invariant under the single Y-flip (`P[1][1] = -P[1][1]`).
+// ============================================================================
+
+/// Normalized half-space plane: `nx*x + ny*y + nz*z + d >= 0` is inside.
+@derive(Copy, Eq, Show)
+pub struct Plane3D {
+    pub nx: f32,
+    pub ny: f32,
+    pub nz: f32,
+    pub d: f32,
+}
+
+priv fn make_plane(nx: f32, ny: f32, nz: f32, d: f32) -> Plane3D {
+    let len_sq: f32 = nx * nx + ny * ny + nz * nz
+    if len_sq > 0.000000000001f32 {
+        let inv: f32 = 1.0f32 / std.f32.sqrt(len_sq)
+        Plane3D { nx: nx * inv, ny: ny * inv, nz: nz * inv, d: d * inv }
+    } else {
+        // Infinite far plane (`row2 = (0, 0, 0, z_near)`): keep unnormalized so d > 0 passes all.
+        Plane3D { nx, ny, nz, d }
+    }
+}
+
+/// Six frustum planes extracted directly from a column-major VP matrix (`[f32; 16]`).
+@derive(Eq, Show)
+pub struct Frustum3D {
+    pub left: Plane3D,
+    pub right: Plane3D,
+    pub bottom: Plane3D,
+    pub top: Plane3D,
+    pub near_p: Plane3D,
+    pub far_p: Plane3D,
+}
+
+/// Extracts Gribb-Hartmann planes for **Vulkan Reverse-Z** (`z_ndc ∈ [0, 1]`, near=`1`, far=`0`).
+pub fn Frustum3D.from_vp_reverse_z(m: [f32; 16]) -> Frustum3D {
+    let r0x: f32 = m[0]; let r0y: f32 = m[4]; let r0z: f32 = m[8];  let r0w: f32 = m[12]
+    let r1x: f32 = m[1]; let r1y: f32 = m[5]; let r1z: f32 = m[9];  let r1w: f32 = m[13]
+    let r2x: f32 = m[2]; let r2y: f32 = m[6]; let r2z: f32 = m[10]; let r2w: f32 = m[14]
+    let r3x: f32 = m[3]; let r3y: f32 = m[7]; let r3z: f32 = m[11]; let r3w: f32 = m[15]
+
+    Frustum3D {
+        left:   make_plane(r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w),
+        right:  make_plane(r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w),
+        bottom: make_plane(r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w),
+        top:    make_plane(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w),
+        near_p: make_plane(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w),
+        far_p:  make_plane(r2x, r2y, r2z, r2w),
+    }
+}
+
+@inline
+priv fn sphere_outside(p: Plane3D, cx: f32, cy: f32, cz: f32, neg_r: f32) -> bool {
+    std.f32.fma(p.nz, cz, std.f32.fma(p.ny, cy, std.f32.fma(p.nx, cx, p.d))) < neg_r
+}
+
+/// Fast conservative sphere-vs-frustum test (`0 allocs`).
+@inline
+pub fn Frustum3D.intersects_sphere(f: Frustum3D, cx: f32, cy: f32, cz: f32, radius: f32) -> bool {
+    let nr: f32 = -radius
+    if sphere_outside(f.left, cx, cy, cz, nr) { return false }
+    if sphere_outside(f.right, cx, cy, cz, nr) { return false }
+    if sphere_outside(f.bottom, cx, cy, cz, nr) { return false }
+    if sphere_outside(f.top, cx, cy, cz, nr) { return false }
+    if sphere_outside(f.near_p, cx, cy, cz, nr) { return false }
+    if sphere_outside(f.far_p, cx, cy, cz, nr) { return false }
+    true
+}
+
+@inline
+priv fn aabb_outside(
+    p: Plane3D,
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+) -> bool {
+    let px: f32 = if p.nx >= 0.0f32 { max_x } else { min_x }
+    let py: f32 = if p.ny >= 0.0f32 { max_y } else { min_y }
+    let pz: f32 = if p.nz >= 0.0f32 { max_z } else { min_z }
+    std.f32.fma(p.nz, pz, std.f32.fma(p.ny, py, std.f32.fma(p.nx, px, p.d))) < 0.0f32
+}
+
+/// Fast p-vertex AABB-vs-frustum test (`0 allocs`, zero false negatives).
+@inline
+pub fn Frustum3D.intersects_aabb(
+    f: Frustum3D,
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+) -> bool {
+    if aabb_outside(f.left, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if aabb_outside(f.right, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if aabb_outside(f.bottom, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if aabb_outside(f.top, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if aabb_outside(f.near_p, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if aabb_outside(f.far_p, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    true
+}

@@ -1,0 +1,146 @@
+namespace rome.sim
+
+// ============================================================================
+// Phase C.2 `open_world_3d` Benchmark (`100,000` 3D objects, `--release`)
+// Measures `hash3d` (build + radius query), `bvh3d` (build + ray pick),
+// and `Frustum3D` culling (`0 allocs`, `0 copies`).
+// ============================================================================
+
+@derive(Copy, std.SoA)
+priv struct BenchPt3D {
+    x: f32,
+    y: f32,
+    z: f32,
+    r: f32,
+}
+
+priv struct BenchWorld3D {
+    pts: BenchPt3D.SoA,
+}
+
+impl rome.sim.Spatial3DView for BenchWorld3D {
+    fn bounds_3d(w: Self, loc: rome.core.Location) -> Bounds3D {
+        let v = w.pts.view_of()
+        let row = loc.row.to_u64()
+        Bounds3D.Sphere { cx: v.x[row], cy: v.y[row], cz: v.z[row], radius: v.r[row] }
+    }
+}
+
+priv fn hash_unit_f32(seed: u64) -> f32 {
+    let z: u64 = seed.wrapping_add(0x9E3779B97F4A7C15u64)
+    let a: u64 = (z ^ (z >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let b: u64 = (a ^ (a >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    let c: u64 = b ^ (b >> 31u64)
+    (c >> 40u64).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+test "open_world_3d benchmark: hash3d, bvh3d, and Frustum3D across 100k 3D entities" {
+    let n: u64 = 100000u64
+    let pts = BenchPt3D.SoA.with_capacity(n)
+    for i in 0u64..n {
+        let rx = hash_unit_f32(i * 3u64 + 1u64) * 1000.0f32 - 500.0f32
+        let ry = hash_unit_f32(i * 3u64 + 2u64) * 128.0f32 - 64.0f32
+        let rz = hash_unit_f32(i * 3u64 + 3u64) * 1000.0f32 - 500.0f32
+        pts.push(BenchPt3D { x: rx, y: ry, z: rz, r: 1.5f32 })
+    }
+    let w = BenchWorld3D { pts }
+    let v = w.pts.view_of()
+
+    // 1) `hash3d` build + 10,000 radius queries (r=6.0 with cell_size=6.0 -> 3x3x3 = 27 cells!)
+    let hg = rome.sim.hash3d.HashGrid.with_capacity(
+        rome.sim.hash3d.Config { cell_size: 6.0f32, bucket_count: 0u32 },
+        n.to_u32(),
+    )
+    let t_hb0 = std.perf.now_ns()
+    hg.begin_build()
+    hg.count_points(v.x, v.y, v.z)
+    hg.finish_counts()
+    hg.scatter_points(0u32, 0u32, v.x, v.y, v.z)
+    let hash_build_us: u64 = (std.perf.now_ns() - t_hb0) / 1000u64
+
+    let q_count: u64 = 10000u64
+    let t_hq0 = std.perf.now_ns()
+    let hash_hits: u64 = 0u64
+    for q in 0u64..q_count {
+        hash_hits = hash_hits.wrapping_add(hg.count_in_radius(v.x[q], v.y[q], v.z[q], 6.0f32))
+    }
+    let hash_query_ns: u64 = (std.perf.now_ns() - t_hq0) / q_count
+    assert hash_hits >= q_count
+
+    // 2) `bvh3d` build + 2,000 ray picks
+    let bvh = rome.sim.bvh.Bvh3D.with_capacity(n.to_u32())
+    let t_bb0 = std.perf.now_ns()
+    bvh.begin_build()
+    for i in 0u64..n {
+        bvh.push_sphere(v.x[i], v.y[i], v.z[i], v.r[i], rome.core.Location.new(0u32, i.to_u32()))
+    }
+    bvh.finish_build()
+    let bvh_build_us: u64 = (std.perf.now_ns() - t_bb0) / 1000u64
+
+    let r_count: u64 = 2000u64
+    let t_br0 = std.perf.now_ns()
+    let ray_hits: u64 = 0u64
+    for k in 0u64..r_count {
+        let ang: f32 = k.to_f32() * 0.01745329f32
+        let ray = Ray3D.new(0.0f32, 0.0f32, 0.0f32, std.f32.cos(ang), 0.0f32, std.f32.sin(ang), 600.0f32)
+        if bvh.pick_at(w, ray) is .Some(_) {
+            ray_hits = ray_hits.wrapping_add(1u64)
+        }
+    }
+    let bvh_ray_ns: u64 = (std.perf.now_ns() - t_br0) / r_count
+    assert ray_hits > 0u64
+
+    // 3) `Frustum3D` cull across all 100,000 spheres (infinite Reverse-Z 60 deg 16:9, Y-flipped)
+    let f_val: f32 = 1.7320508f32
+    let aspect: f32 = 16.0f32 / 9.0f32
+    let vp: [f32; 16] = [
+        f_val / aspect, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, -f_val, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, -1.0f32,
+        0.0f32, 0.0f32, 0.25f32, 0.0f32,
+    ]
+    let frust = rome.sim.frustum3d.Frustum3D.from_vp_reverse_z(vp)
+    let t_fc0 = std.perf.now_ns()
+    let vis: u64 = 0u64
+    for i in 0u64..n {
+        if frust.intersects_sphere(v.x[i], v.y[i], v.z[i], v.r[i]) {
+            vis = vis.wrapping_add(1u64)
+        }
+    }
+    let frust_cull_us: u64 = (std.perf.now_ns() - t_fc0) / 1000u64
+    assert vis > 1000u64 && vis < n
+
+    provide { std.sys.SystemStdio } {
+        std.sys.Stdio.eprintln(
+            "OPEN_WORLD_3D n=${n} hash_build_us=${hash_build_us} hash_q_ns=${hash_query_ns} hash_hits=${hash_hits} bvh_build_us=${bvh_build_us} bvh_ray_ns=${bvh_ray_ns} ray_hits=${ray_hits} frust_cull_us=${frust_cull_us} frust_vis=${vis}",
+        )
+    }
+}
+
+test "frustum3d Vulkan Infinite Reverse-Z planes handle z_near, 10km far, behind, sides, and Y-flip" {
+    let f_val: f32 = 1.7320508f32 // cot(30 deg)
+    let aspect: f32 = 16.0f32 / 9.0f32
+    let z_near: f32 = 0.25f32
+    // Column-major Infinite Reverse-Z with single Y-flip in P[1][1]
+    let vp: [f32; 16] = [
+        f_val / aspect, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, -f_val, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, -1.0f32,
+        0.0f32, 0.0f32, z_near, 0.0f32,
+    ]
+    let fr = rome.sim.frustum3d.Frustum3D.from_vp_reverse_z(vp)
+    assert fr.intersects_sphere(0.0f32, 0.0f32, -1.0f32, 0.1f32)
+    assert fr.intersects_sphere(0.0f32, 0.0f32, -450.0f32, 2.0f32)
+    assert fr.intersects_sphere(0.0f32, 0.0f32, -10000.0f32, 1.0f32)
+    // Behind camera or closer than z_near MUST be culled!
+    assert !fr.intersects_sphere(0.0f32, 0.0f32, 2.0f32, 0.5f32)
+    assert !fr.intersects_sphere(0.0f32, 0.0f32, -0.05f32, 0.05f32)
+    // Far outside left/right/top/bottom MUST be culled!
+    assert !fr.intersects_sphere(50.0f32, 0.0f32, -10.0f32, 1.0f32)
+    assert !fr.intersects_sphere(-50.0f32, 0.0f32, -10.0f32, 1.0f32)
+    assert !fr.intersects_sphere(0.0f32, 50.0f32, -10.0f32, 1.0f32)
+    assert !fr.intersects_sphere(0.0f32, -50.0f32, -10.0f32, 1.0f32)
+    // AABB straddling near plane or side plane MUST pass (zero false negatives).
+    assert fr.intersects_aabb(-1.0f32, -1.0f32, -2.0f32, 1.0f32, 1.0f32, 1.0f32)
+    assert !fr.intersects_aabb(20.0f32, -1.0f32, -5.0f32, 25.0f32, 1.0f32, -3.0f32)
+}
