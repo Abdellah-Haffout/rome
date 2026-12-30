@@ -10,6 +10,7 @@ pub const BUF_INDEX: u32 = 1u32 << 1u32
 pub const BUF_STORAGE: u32 = 1u32 << 2u32
 pub const BUF_PER_FRAME: u32 = 1u32 << 3u32
 pub const BUF_DEVICE_ADDRESS: u32 = 1u32 << 4u32
+pub const BUF_STATIC: u32 = 1u32 << 5u32
 
 // Texture formats (matches `ROME_TEX_FMT_*`).
 pub const TEX_FMT_RGBA8_UNORM: u32 = 0u32

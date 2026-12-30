@@ -95,3 +95,99 @@ test "load_glb rejects invalid magic cleanly" {
     }
     assert failed
 }
+
+priv fn pack_glb_for_test(json_str: str, bin: [u8]) -> Vec<u8> {
+    let jbytes: Vec<u8> = Vec.new<u8>()
+    jbytes.push_bytes(json_str)
+    while (jbytes.len() & 3u64) != 0u64 { jbytes.push(32u8) }
+    let bpad: Vec<u8> = Vec.new<u8>()
+    bpad.push_bytes(bin)
+    while (bpad.len() & 3u64) != 0u64 { bpad.push(0u8) }
+
+    let total_len: u32 = (12u64 + 8u64 + jbytes.len() + 8u64 + bpad.len()).to_u32()
+    let glb: Vec<u8> = Vec.new<u8>()
+    push_u32_le(mut glb, 0x46546C67u32)
+    push_u32_le(mut glb, 2u32)
+    push_u32_le(mut glb, total_len)
+    push_u32_le(mut glb, jbytes.len().to_u32())
+    push_u32_le(mut glb, 0x4E4F534Au32)
+    glb.push_bytes(jbytes.view_of())
+    push_u32_le(mut glb, bpad.len().to_u32())
+    push_u32_le(mut glb, 0x004E4942u32)
+    glb.push_bytes(bpad.view_of())
+    glb
+}
+
+test "load_glb accumulates area-weighted normals on shared vertices and deduplicates shared image sources" {
+    let px: Vec<u8> = [
+        40u8, 180u8, 220u8, 255u8,  40u8, 180u8, 220u8, 255u8,
+        40u8, 180u8, 220u8, 255u8,  40u8, 180u8, 220u8, 255u8,
+    ]
+    let png = image.png_encode(image.Image { w: 2u32, h: 2u32, pixels: px })?
+
+    // 4 vertices shared by 2 orthogonal equal-area triangles:
+    //   Tri 0: (0,0,0), (1,0,0), (0,1,0) -> normal +Z (0,0,1)
+    //   Tri 1: (0,0,0), (0,0,1), (1,0,0) -> normal +Y (0,1,0)
+    // Shared edge vertices 0 and 1 MUST have averaged normal (0, 1/sqrt(2), 1/sqrt(2)).
+    let bin: Vec<u8> = Vec.new<u8>()
+    push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 0.0f32)
+    push_f32_le(mut bin, 1.0f32); push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 0.0f32)
+    push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 1.0f32); push_f32_le(mut bin, 0.0f32)
+    push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 1.0f32)
+    push_u16_le(mut bin, 0u16); push_u16_le(mut bin, 1u16); push_u16_le(mut bin, 2u16)
+    push_u16_le(mut bin, 0u16); push_u16_le(mut bin, 3u16); push_u16_le(mut bin, 1u16)
+    let png_off = bin.len()
+    let png_len = png.len()
+    bin.push_bytes(png.view_of())
+
+    let json_str: str = "{\"asset\":{\"version\":\"2.0\"},\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":48,\"byteLength\":12},{\"buffer\":0,\"byteOffset\":${png_off},\"byteLength\":${png_len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}],\"images\":[{\"bufferView\":2,\"mimeType\":\"image/png\"}],\"textures\":[{\"source\":0},{\"source\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}"
+    let glb = pack_glb_for_test(json_str, bin.view_of())
+    let asset = load_glb(glb.view_of())?
+
+    assert asset.textures.len() == 2u64
+    assert asset.textures[0u64].width == 2u32 && asset.textures[1u64].width == 2u32
+    assert asset.textures[1u64].pixels[0u64] == 40u8 && asset.textures[1u64].pixels[1u64] == 180u8
+
+    let p = asset.primitives[0u64]
+    let inv_sqrt2: f32 = 0.70710678f32
+    let n0y = std.f32.from_bits(p.vert_words[4u64])
+    let n0z = std.f32.from_bits(p.vert_words[5u64])
+    assert std.f32.abs(n0y - inv_sqrt2) < 0.001f32
+    assert std.f32.abs(n0z - inv_sqrt2) < 0.001f32
+    // Unshared vertex 2 keeps pure +Z; unshared vertex 3 keeps pure +Y.
+    assert std.f32.abs(std.f32.from_bits(p.vert_words[2u64 * 8u64 + 5u64]) - 1.0f32) < 0.001f32
+    assert std.f32.abs(std.f32.from_bits(p.vert_words[3u64 * 8u64 + 4u64]) - 1.0f32) < 0.001f32
+}
+
+test "load_glb rejects overflowing bufferView offsets and short byteStride cleanly" {
+    let bin: Vec<u8> = Vec.filled<u8>(36u64, 0u8)
+    let json_overflow: str = "{\"asset\":{\"version\":\"2.0\"},\"bufferViews\":[{\"buffer\":0,\"byteOffset\":18446744073709551610,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}"
+    let glb_ov = pack_glb_for_test(json_overflow, bin.view_of())
+    let ov_ok: bool = try {
+        let _ = load_glb(glb_ov.view_of())?
+        false
+    } catch {
+        AssetError.TruncatedBuffer => true,
+        AssetError.InvalidHeader
+        | AssetError.InvalidChunk
+        | AssetError.UnsupportedAccessor
+        | AssetError.JsonError
+        | AssetError.ImageError => false,
+    }
+    assert ov_ok
+
+    let json_stride: str = "{\"asset\":{\"version\":\"2.0\"},\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"byteStride\":4}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}"
+    let glb_st = pack_glb_for_test(json_stride, bin.view_of())
+    let st_ok: bool = try {
+        let _ = load_glb(glb_st.view_of())?
+        false
+    } catch {
+        AssetError.UnsupportedAccessor => true,
+        AssetError.InvalidHeader
+        | AssetError.InvalidChunk
+        | AssetError.TruncatedBuffer
+        | AssetError.JsonError
+        | AssetError.ImageError => false,
+    }
+    assert st_ok
+}

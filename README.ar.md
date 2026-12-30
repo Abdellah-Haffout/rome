@@ -202,13 +202,13 @@ blood build --release -o release/rome_scene3d_dev apps/scene3d/dev
 printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"probe","version":"0.1"}}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"capture_frame","arguments":{}}}\n' \
   | env -u DISPLAY -u WAYLAND_DISPLAY ./release/rome_mini_dev
 ```
-*(اختبار `mcp.process.connect` داخل `tools/mcp` يختبر `release/rome_*_dev` عند وجودها ويتخطّى بأمان بعد استنساخ جديد. حزم `pkg/*` و`apps/*/ship` بلا أي تبعيات حزم Blood خارجية؛ `package.lock` تخصّ `tools/*` فقط.)*
+*(اختبار `mcp.process.connect` داخل `tools/mcp` يختبر `release/rome_*_dev` عند وجودها ويتخطّى بأمان بعد استنساخ جديد. حزم `pkg/core` و`pkg/sim` و`pkg/host` بلا أي تبعيات حزم Blood خارجية؛ بينما تخصّ `package.lock` الحزم الرسمية لكل من `pkg/render3d` (`math`) و`pkg/assets` (`image`) و`pkg/audio` (`math`/`audio`/`audio.sfx`) و`apps/mini/ship` (`image`) و`tools/*` (`mcp*`/`jsonrpc`/`image`).)*
 
 ---
 
 ## الحالة الحالية وما لم يُبنَ بعد
 
-- **مكتمل (`v0.1` ← `E.2`، اجتياز `158/158` اختباراً في `--release`، `0` ملاحظات `lint` على `pkg tools apps`):**
+- **مكتمل (`v0.1` ← `E.2`، اجتياز `161/161` اختباراً في `--release`، `0` ملاحظات `lint` على `pkg tools apps`):**
   - `v0.1`: `pkg/core`, `pkg/sim` (`2d/`/`3d/`), `pkg/host`, `pkg/render2d`, `apps/demo`, `apps/mini`, `apps/stress`.
   - المرحلة `A` (`v0.2`): `tools/mcp` (`mcp`/`mcp.stdio`/`image.png_encode`/`image.diff`).
   - المرحلة `B` (`v0.3`): عقد `pkg/host` الدائم (`Bindless Set 0` + `BDA` + `PassDesc MRT`) + `SpriteRenderer2D` + `image.decode` في `apps/mini`.

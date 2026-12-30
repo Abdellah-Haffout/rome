@@ -37,11 +37,20 @@ test "audio.sfx modal synthesis, spatial distance attenuation, stereo pan, and v
     let peak_far = m_far.mix_frames(mut buf.slice_mut(0u64, 2048u64), 1024u32)
     assert peak_far > 0.005f32 && peak_far * 2.5f32 < peak_near
 
-    // Voice stealing past MAX_VOICES (16) never overflows or clips past 0.98.
+    // Voice stealing past MAX_VOICES (16) never overflows and soft-clips strictly below 0.98.
     for _ in 0u64..24u64 {
         m.play_clip(CLIP_IMPACT, 0.8f32, 0.0f32, 1.0f32)
     }
     assert m.active_voices() == MAX_VOICES
     let peak_sat = m.mix_frames(mut buf.slice_mut(0u64, 2048u64), 1024u32)
-    assert peak_sat <= 0.98f32
+    assert peak_sat > 0.70f32 && peak_sat < 0.98f32
+
+    // Reset clears active voices and counters while retaining pre-synthesized clips.
+    m.reset()
+    assert m.active_voices() == 0u64
+    assert m.events_triggered == 0u64
+    assert m.impact_clip.len() > 5000u64
+    assert m.kick_clip.len() > 4000u64
+    assert soft_clip(0.5f32) == 0.5f32
+    assert soft_clip(10.0f32) < 0.98f32 && soft_clip(-10.0f32) > -0.98f32
 }

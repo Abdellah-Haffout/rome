@@ -2,14 +2,12 @@ namespace rome.scene3d.dev
 
 // ============================================================================
 // Headless Offscreen Vulkan 3D + MCP Dev Harness (`apps/scene3d/dev`)
-// Proves Reverse-Z occlusion, CCW + CULL_BACK winding, Floating Origin at 10 km,
-// Mega-Buffer multi-mesh instancing, and BDA instance transforms — zero window!
+// Thin MCP wrapper over the EXACT same `rome.scene3d.core` rig, renderer,
+// and audio-hit pipeline — zero duplicated rendering/asset/audio logic!
 // ============================================================================
 
 pub const DEFAULT_WIDTH: u32 = 640u32
 pub const DEFAULT_HEIGHT: u32 = 360u32
-priv const FOV_Y_RAD: f32 = 1.0471976f32
-priv const Z_NEAR: f32 = 0.25f32
 
 @derive(Eq, Show, std.Json)
 pub struct Inspect3DResult {
@@ -58,15 +56,7 @@ pub struct Capture3DResult {
 pub struct Session3D {
     pub world: rome.scene3d.core.Scene3DWorld,
     pub mixer: rome.audio.AudioMixer,
-    pub mega: rome.render3d.MegaBuffer3D,
-    pub r3d: rome.render3d.MeshRenderer3D,
-    pub plane_span: rome.render3d.MeshSpan,
-    pub cube_span: rome.render3d.MeshSpan,
-    pub octa_span: rome.render3d.MeshSpan,
-    pub crate_span: rome.render3d.MeshSpan,
-    pub checker_tex: rome.host.TextureHandle,
-    pub crate_tex: rome.host.TextureHandle,
-    pub glb_load_us: u64,
+    pub rig: rome.scene3d.core.Scene3DRig,
     pub rgba_buf: Vec<u8>,
     pub prev_rgba_buf: Vec<u8>,
     pub has_prev_frame: bool,
@@ -74,41 +64,14 @@ pub struct Session3D {
     pub height: u32,
 }
 
-priv fn build_checker_pixels() -> Vec<u8> {
-    let px: Vec<u8> = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
-    for y in 0u32..16u32 {
-        for x in 0u32..16u32 {
-            let dark: bool = ((x / 4u32) + (y / 4u32)) % 2u32 == 0u32
-            if dark {
-                px.push(48u8); px.push(56u8); px.push(68u8); px.push(255u8)
-            } else {
-                px.push(84u8); px.push(96u8); px.push(114u8); px.push(255u8)
-            }
-        }
-    }
-    px
-}
-
 pub fn Session3D.new(width: u32, height: u32) -> Session3D {
     let w: u32 = if width == 0u32 { DEFAULT_WIDTH } else { width }
     let h: u32 = if height == 0u32 { DEFAULT_HEIGHT } else { height }
     let byte_len: u64 = w.to_u64() * h.to_u64() * 4u64
-    let mega = rome.render3d.MegaBuffer3D.new()
-    let plane_span = mega.append_unit_plane(32.0f32)
-    let cube_span = mega.append_unit_cube()
-    let octa_span = mega.append_octahedron()
     Session3D {
         world: rome.scene3d.core.Scene3DWorld.new(),
         mixer: rome.audio.AudioMixer.new(),
-        mega,
-        r3d: rome.render3d.MeshRenderer3D.detached(512u64),
-        plane_span,
-        cube_span,
-        octa_span,
-        crate_span: rome.render3d.MeshSpan { first_index: 0u32, index_count: 0u32, vertex_offset: 0i32 },
-        checker_tex: rome.host.TextureHandle { id: 0u32 },
-        crate_tex: rome.host.TextureHandle { id: 0u32 },
-        glb_load_us: 0u64,
+        rig: rome.scene3d.core.Scene3DRig.detached(),
         rgba_buf: Vec.filled<u8>(byte_len, 0u8),
         prev_rgba_buf: Vec.filled<u8>(byte_len, 0u8),
         has_prev_frame: false,
@@ -118,154 +81,26 @@ pub fn Session3D.new(width: u32, height: u32) -> Session3D {
 }
 
 pub fn Session3D.attach_gpu(mut s: Session3D, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } fails { rome.host.Error } {
-    let t_glb = std.perf.now_ns()
-    let glb = try {
-        rome.assets.load_glb(rome.scene3d.core.SAMPLE_CRATE_GLB)?
-    } catch {
-        _ => fail rome.host.Error.ResourceFailed {},
-    }
-    s.glb_load_us = (std.perf.now_ns() - t_glb) / 1000u64
-    if glb.primitives.len() == 0u64 || glb.textures.len() == 0u64 {
-        fail rome.host.Error.ResourceFailed {}
-    }
-    let p0 = glb.primitives[0u64]
-    s.crate_span = s.mega.append_raw(p0.vert_words.view_of(), p0.indices.view_of())
-
-    s.mega.upload_gpu(surf)?
-    s.r3d.attach_gpu(surf)?
-    s.r3d.attach_shadows(surf)?
-    let checker = build_checker_pixels()
-    let tex = rome.host.Gfx.create_texture(
-        surf,
-        16u32,
-        16u32,
-        rome.host.TEX_FMT_RGBA8_SRGB,
-        rome.host.TEX_SAMPLED | rome.host.TEX_GEN_MIPS,
-        checker.view_of(),
-    )?
-    let gtex = glb.textures[0u64]
-    let ctex = rome.host.Gfx.create_texture(
-        surf,
-        gtex.width,
-        gtex.height,
-        rome.host.TEX_FMT_RGBA8_SRGB,
-        rome.host.TEX_SAMPLED | rome.host.TEX_GEN_MIPS,
-        gtex.pixels.view_of(),
-    )?
-    s.checker_tex = tex
-    s.crate_tex = ctex
+    s.rig = rome.scene3d.core.Scene3DRig.attach_gpu(surf)?
 }
 
 pub fn Session3D.destroy_gpu(mut s: Session3D, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
-    rome.host.Gfx.destroy_texture(surf, s.crate_tex)
-    rome.host.Gfx.destroy_texture(surf, s.checker_tex)
-    s.r3d.destroy(surf)
-    s.mega.destroy(surf)
-    s.crate_tex = rome.host.TextureHandle { id: 0u32 }
-    s.checker_tex = rome.host.TextureHandle { id: 0u32 }
-}
-
-priv fn mat4_to_cols(m: math.Mat4) -> [f32; 16] {
-    [
-        m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w,
-        m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w,
-        m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w,
-        m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w,
-    ]
-}
-
-priv fn gather_mesh_kind(
-    w: rome.scene3d.core.Scene3DWorld,
-    cam: rome.render3d.Camera3D,
-    frust: rome.sim.frustum3d.Frustum3D,
-    tex_idx: u32,
-    target_kind: u32,
-    mut r3d: rome.render3d.MeshRenderer3D,
-) -> (u32, u32) {
-    let vis: u32 = 0u32
-    let culled: u32 = 0u32
-    rome.scene3d.core.for_each_scene_item(w) { kind, wx, wy, wz, rot, sx, sy, sz, rgba, textured =>
-        if kind == target_kind {
-            let rel = cam.relative_pos(math.DVec3.new(wx, wy, wz))
-            let rad: f32 = 0.5f32 * std.f32.sqrt(sx * sx + sy * sy + sz * sz)
-            if target_kind == rome.scene3d.core.MESH_PLANE || frust.intersects_sphere(rel.x, rel.y, rel.z, rad) {
-                let tid = if textured { tex_idx } else { rome.render3d.NO_TEXTURE_IDX }
-                let _ = r3d.push_trs_relative(cam, math.DVec3.new(wx, wy, wz), rot, math.Vec3.new(sx, sy, sz), rgba, tid)
-                vis = vis.wrapping_add(1u32)
-            } else {
-                culled = culled.wrapping_add(1u32)
-            }
-        }
-    }
-    (vis, culled)
+    s.rig.destroy(surf)
 }
 
 pub fn Session3D.capture_frame(
     mut s: Session3D,
     surf: rome.host.SurfaceHandle,
 ) -> Capture3DResult needs { rome.host.Gfx } fails { rome.host.Error } {
-    let aspect: f32 = s.width.to_f32() / s.height.to_f32()
-    let cam = rome.render3d.Camera3D.new(
-        math.DVec3.new(s.world.cam_x, s.world.cam_y, s.world.cam_z),
-        s.world.yaw,
-        s.world.pitch,
-        FOV_Y_RAD,
-        Z_NEAR,
-    )
-    let vp = cam.vp_matrix(aspect)
-    let frust = rome.sim.frustum3d.Frustum3D.from_vp_reverse_z(mat4_to_cols(vp))
-    let checker_idx = s.checker_tex.bindless_idx()
-    let crate_idx = s.crate_tex.bindless_idx()
-    let sun_dir = math.Vec3.new(0.55f32, 0.72f32, 0.42f32)
-    let light_vp = rome.render3d.compute_light_vp_relative(
-        cam,
-        math.DVec3.new(rome.scene3d.core.WORLD_ANCHOR_X, 0.0f64, rome.scene3d.core.WORLD_ANCHOR_Z - 14.0f64),
-        sun_dir,
-        32.0f32,
-        1.0f32,
-        140.0f32,
-    )
-
-    s.r3d.clear()
-    let plane_first: u32 = s.r3d.queued_count().to_u32()
-    let (plane_cnt, p_culled) = gather_mesh_kind(s.world, cam, frust, checker_idx, rome.scene3d.core.MESH_PLANE, mut s.r3d)
-    let cube_first: u32 = s.r3d.queued_count().to_u32()
-    let (cube_cnt, c_culled) = gather_mesh_kind(s.world, cam, frust, checker_idx, rome.scene3d.core.MESH_CUBE, mut s.r3d)
-    let octa_first: u32 = s.r3d.queued_count().to_u32()
-    let (octa_cnt, o_culled) = gather_mesh_kind(s.world, cam, frust, checker_idx, rome.scene3d.core.MESH_OCTA, mut s.r3d)
-    let crate_first: u32 = s.r3d.queued_count().to_u32()
-    let (crate_cnt, k_culled) = gather_mesh_kind(s.world, cam, frust, crate_idx, rome.scene3d.core.MESH_CRATE, mut s.r3d)
-    let total_culled: u64 = p_culled.to_u64() + c_culled.to_u64() + o_culled.to_u64() + k_culled.to_u64()
-
     let byte_len: u64 = s.width.to_u64() * s.height.to_u64() * 4u64
-    let shadow_us: u64 = 0u64
-    let t0 = std.perf.now_ns()
-    let st = rome.host.Gfx.begin_frame(surf)?
-    if st == 0i32 {
-        s.r3d.upload_frame(surf, vp, light_vp, sun_dir, 0.28f32)?
-        let ts0 = std.perf.now_ns()
-        if s.r3d.begin_shadow_pass(surf, s.mega)? {
-            s.r3d.draw_span(surf, s.cube_span, cube_first, cube_cnt)
-            s.r3d.draw_span(surf, s.octa_span, octa_first, octa_cnt)
-            s.r3d.draw_span(surf, s.crate_span, crate_first, crate_cnt)
-            rome.host.Gfx.end_pass(surf)
-        }
-        shadow_us = (std.perf.now_ns() - ts0) / 1000u64
-        let _ = rome.host.Gfx.begin_pass(
-            surf,
-            rome.host.ClearColor.rgba(0.06f32, 0.09f32, 0.14f32, 1.0f32),
-            0.0f32,
-            rome.host.CLEAR_COLOR | rome.host.CLEAR_DEPTH,
-        )?
-        s.r3d.begin_draw(surf, s.mega)
-        s.r3d.draw_span(surf, s.plane_span, plane_first, plane_cnt)
-        s.r3d.draw_span(surf, s.cube_span, cube_first, cube_cnt)
-        s.r3d.draw_span(surf, s.octa_span, octa_first, octa_cnt)
-        s.r3d.draw_span(surf, s.crate_span, crate_first, crate_cnt)
-        rome.host.Gfx.end_pass(surf)
-        let _ = rome.host.Gfx.end_frame_readback(surf, mut s.rgba_buf.slice_mut(0u64, byte_len))?
-    }
-    let render_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+    let m = rome.scene3d.core.render_frame_metrics(
+        s.world,
+        mut s.rig,
+        surf,
+        s.width,
+        s.height,
+        mut s.rgba_buf.slice_mut(0u64, byte_len),
+    )?
 
     let raw = s.rgba_buf.view_of()
     let bg_r: u8 = if byte_len >= 4u64 { raw[0u64] } else { 0u8 }
@@ -288,17 +123,17 @@ pub fn Session3D.capture_frame(
         world_hash: s.world.world_hash(),
         width: s.width,
         height: s.height,
-        instances: s.r3d.queued_count(),
-        culled_instances: total_culled,
-        glb_load_us: s.glb_load_us,
+        instances: m.instances,
+        culled_instances: m.culled_instances,
+        glb_load_us: s.rig.glb_load_us,
         physics_us: s.world.last_physics_us,
         total_hit_events: s.world.total_hit_events,
         sleeping_crates: s.world.sleeping_crates,
         audio_events: s.mixer.events_triggered,
         audio_peak: s.mixer.last_peak,
         audio_mix_us: s.mixer.last_mix_us,
-        shadow_us,
-        render_us,
+        shadow_us: m.shadow_us,
+        render_us: m.render_us,
         diff_pixels: diff_px,
         stats,
     }
@@ -354,9 +189,9 @@ priv fn build_inspect(s: Session3D) -> Inspect3DResult {
         yaw: s.world.yaw,
         pitch: s.world.pitch,
         spin_rad: s.world.spin_rad,
-        mega_verts: s.mega.vertex_count(),
-        mega_indices: s.mega.indices.len(),
-        glb_load_us: s.glb_load_us,
+        mega_verts: s.rig.mega.vertex_count(),
+        mega_indices: s.rig.mega.indices.len(),
+        glb_load_us: s.rig.glb_load_us,
         physics_us: s.world.last_physics_us,
         total_hit_events: s.world.total_hit_events,
         last_hit_speed: s.world.last_hit_speed,
@@ -422,24 +257,13 @@ pub fn Session3D.handle_mcp(
                         if keys.contains("E") || keys.contains("e") { my = my + 1i8 }
                         if keys.contains("Q") || keys.contains("q") { my = my - 1i8 }
                         for i in 0u64..steps {
-                            s.world.step_tick(rome.scene3d.core.Input3D {
+                            rome.scene3d.core.step_world_audio(mut s.world, mut s.mixer, rome.scene3d.core.Input3D {
                                 move_x: mx,
                                 move_y: my,
                                 move_z: mz,
                                 look_dx: if i == 0u64 { mdx } else { 0.0f64 },
                                 look_dy: if i == 0u64 { mdy } else { 0.0f64 },
                             })
-                            let (sy, cy) = std.f32.sin_cos(s.world.yaw)
-                            let lpos = math.Vec3.new(
-                                (s.world.cam_x - rome.scene3d.core.WORLD_ANCHOR_X).to_f32(),
-                                (s.world.cam_y - rome.scene3d.core.WORLD_ANCHOR_Y).to_f32(),
-                                (s.world.cam_z - rome.scene3d.core.WORLD_ANCHOR_Z).to_f32(),
-                            )
-                            let lright = math.Vec3.new(cy, 0.0f32, -sy)
-                            let hits = s.world.phys.events.hits.view_of()
-                            for hi in 0u64..hits.len() {
-                                s.mixer.play_impact_3d(hits[hi].point, lpos, lright, hits[hi].speed)
-                            }
                             let _ = s.mixer.mix_into_scratch(800u32)
                         }
                         rome.mcp.reply_json(build_inspect(s))
@@ -449,7 +273,7 @@ pub fn Session3D.handle_mcp(
                 }
                 "reset" => {
                     s.world = rome.scene3d.core.Scene3DWorld.new()
-                    s.mixer = rome.audio.AudioMixer.new()
+                    s.mixer.reset()
                     s.has_prev_frame = false
                     rome.mcp.reply_json(build_inspect(s))
                 }

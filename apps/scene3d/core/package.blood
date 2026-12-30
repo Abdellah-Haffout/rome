@@ -4,6 +4,11 @@ Package {
     caps: []
     deps: [
         Dep { name: "rome.core", caps: [] }
+        Dep { name: "rome.sim", caps: [] }
+        Dep { name: "rome.host", caps: [] }
+        Dep { name: "rome.render3d", caps: [] }
+        Dep { name: "rome.assets", caps: [] }
+        Dep { name: "rome.audio", caps: [] }
         Dep { name: "math", source: .Blood }
         Dep { name: "physics", source: .Path { path: "../../../third_party/blood-physics/core" }, caps: [] }
         Dep { name: "physics3", source: .Path { path: "../../../third_party/blood-physics/physics3" }, caps: [] }

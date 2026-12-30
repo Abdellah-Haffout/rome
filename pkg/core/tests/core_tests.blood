@@ -1154,7 +1154,7 @@ test "parallel choose_batch enforces no-6-potatoes threshold and PoolTasks match
     assert std.f32.to_bits(sum_s) == std.f32.to_bits(sum_p)
 }
 
-test "chunked table recycled spare chunk clears stale all_dirty before push_with" {
+test "chunked table recycled spare chunk clears stale all_dirty and scratch before push_with" {
     let ents = Entities.with_capacity(2048u32)
     let tbl = ChunkedTable.with_capacity(0u32, 2048u32) { c =>
         TestMoverRow.SoA.with_capacity(c)
@@ -1164,6 +1164,8 @@ test "chunked table recycled spare chunk clears stale all_dirty before push_with
     }?
     let chunks_m = tbl.chunks_mut()
     chunks_m[0u64].mark_all_dirty()
+    chunks_m[0u64].scratch_u64 = 777u64
+    chunks_m[0u64].scratch_f32 = 42.5f32
     assert tbl.chunks_view()[0u64].dirty.all_dirty
 
     let _ = tbl.despawn_entity(mut ents, e0)?
@@ -1178,4 +1180,18 @@ test "chunked table recycled spare chunk clears stale all_dirty before push_with
     assert !ch0.dirty.all_dirty
     assert ch0.dirty.is_lane_dirty(0u64)
     assert !ch0.dirty.is_lane_dirty(1u64)
+    assert ch0.scratch_u64 == 0u64
+    assert ch0.scratch_f32 == 0.0f32
+}
+
+test "frame_arena rejects huge overflow requests cleanly without trapping" {
+    let arena = FrameArena.with_capacity(64u64)
+    let _ = arena.alloc_bytes(8u64, 8u64)?
+    let oom: bool = try {
+        let _ = arena.alloc_bytes(std.u64.MAX, 16u64)?
+        false
+    } catch {
+        FrameArenaError.OutOfMemory { needed, cap } => needed == std.u64.MAX && cap == 64u64,
+    }
+    assert oom
 }

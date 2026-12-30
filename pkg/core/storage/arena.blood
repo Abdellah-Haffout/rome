@@ -45,6 +45,12 @@ pub fn FrameArena.high_water(a: FrameArena) -> u64 {
 }
 
 @inline
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    let s: u64 = a.wrapping_add(b)
+    if s < a { std.u64.MAX } else { s }
+}
+
+@inline
 priv fn align_up(offset: u64, align: u64) -> u64 {
     if align <= 1u64 {
         return offset
@@ -53,7 +59,7 @@ priv fn align_up(offset: u64, align: u64) -> u64 {
     if rem == 0u64 {
         offset
     } else {
-        offset + (align - rem)
+        saturating_add_u64(offset, align - rem)
     }
 }
 
@@ -65,7 +71,7 @@ pub fn FrameArena.alloc_bytes(
 ) -> [u8] fails { FrameArenaError } {
     let start: u64 = align_up(a.cursor, align)
     if size > a.cap || start > a.cap - size {
-        fail FrameArenaError.OutOfMemory { needed: start + size, cap: a.cap }
+        fail FrameArenaError.OutOfMemory { needed: saturating_add_u64(start, size), cap: a.cap }
     }
     let end: u64 = start + size
     a.cursor = end

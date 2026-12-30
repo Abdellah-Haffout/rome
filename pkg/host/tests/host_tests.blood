@@ -372,11 +372,14 @@ test "host headless Offscreen + Depth + Multi-pass + Deferred Free passes Vulkan
             let rgba: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
             let empty_rb: [u8; 0] = []
 
-            // 1) Allocate & destroy a per-frame buffer across consecutive non-readback frames
-            //    to stress double-buffered off_images[fi]/depth_images[fi] and Deferred Free!
+            // 1) Allocate & destroy both a per-frame buffer and a pure DEVICE_LOCAL static buffer
+            //    to stress double-buffered off_images[fi]/depth_images[fi], staged copy, and Deferred Free!
             let tmp_buf = Gfx.create_buffer(surf, 1024u64, BUF_VERTEX | BUF_PER_FRAME)?
+            let static_buf = Gfx.create_buffer(surf, 256u64, BUF_VERTEX | BUF_DEVICE_ADDRESS | BUF_STATIC)?
+            assert Gfx.get_buffer_address(surf, static_buf) != 0u64
             let payload: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
             let _ = Gfx.upload_buffer_f32(surf, tmp_buf, 0u64, payload)?
+            let _ = Gfx.upload_buffer_f32(surf, static_buf, 0u64, payload)?
 
             for f in 0u64..4u64 {
                 let st = Gfx.begin_frame(surf)?
@@ -406,6 +409,7 @@ test "host headless Offscreen + Depth + Multi-pass + Deferred Free passes Vulkan
                 if f == 1u64 {
                     // Destroy while frames are in flight -> must use Deferred Free (no vkDeviceWaitIdle!).
                     Gfx.destroy_buffer(surf, tmp_buf)
+                    Gfx.destroy_buffer(surf, static_buf)
                 }
 
                 if f == 3u64 {

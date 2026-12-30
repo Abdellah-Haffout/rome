@@ -202,13 +202,13 @@ blood build --release -o release/rome_scene3d_dev apps/scene3d/dev
 printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"probe","version":"0.1"}}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"capture_frame","arguments":{}}}\n' \
   | env -u DISPLAY -u WAYLAND_DISPLAY ./release/rome_mini_dev
 ```
-*(In `tools/mcp`, `mcp.process.connect` tests run against `release/rome_*_dev` when built and skip cleanly on a fresh clone. `pkg/*` and `apps/*/ship` have zero external Blood package dependencies; `package.lock` holds official `mcp*`/`jsonrpc`/`image` for `tools/*` only.)*
+*(In `tools/mcp`, `mcp.process.connect` tests run against `release/rome_*_dev` when built and skip cleanly on a fresh clone. `pkg/core`, `pkg/sim`, and `pkg/host` have zero external Blood package dependencies; `package.lock` holds official packages for `pkg/render3d` (`math`), `pkg/assets` (`image`), `pkg/audio` (`math`/`audio`/`audio.sfx`), `apps/mini/ship` (`image`), and `tools/*` (`mcp*`/`jsonrpc`/`image`).)*
 
 ---
 
 ## Current Status and Roadmap
 
-- **Completed (`v0.1` → `E.2`, `158/158` passing `--release` tests, `0` lint findings on `pkg tools apps`):**
+- **Completed (`v0.1` → `E.2`, `161/161` passing `--release` tests, `0` lint findings on `pkg tools apps`):**
   - `v0.1` (`pkg/core`, `pkg/sim` `2d/`/`3d/`, `pkg/host`, `pkg/render2d`, `apps/demo`, `apps/mini`, `apps/stress`).
   - Phase `A` (`v0.2`): `tools/mcp` (`mcp`/`mcp.stdio`/`image.png_encode`/`image.diff`).
   - Phase `B` (`v0.3`): permanent `pkg/host` contract (`Bindless Set 0`, `BDA`, `PassDesc MRT`), `SpriteRenderer2D`, `image.decode` sprite in `apps/mini`.

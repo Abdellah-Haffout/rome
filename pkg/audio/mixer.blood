@@ -19,6 +19,53 @@ priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }
 
+/// C1-continuous soft-knee limiter: transparent inside `[-0.70, +0.70]`, smoothly compresses
+/// peaks asymptotically into `(-0.98, +0.98)` with zero trig/exp calls.
+@inline
+priv fn soft_clip(x: f32) -> f32 {
+    let ax: f32 = if x < 0.0f32 { -x } else { x }
+    if ax <= 0.70f32 {
+        return x
+    }
+    let d: f32 = ax - 0.70f32
+    let mag: f32 = 0.70f32 + 0.28f32 * (d / (d + 0.28f32))
+    if x < 0.0f32 { -mag } else { mag }
+}
+
+@inline
+priv fn mix_voice_into(v: Voice, clip: [f32], mut out: [f32], nf: u64) -> Voice {
+    let clen = clip.len()
+    let pos = v.pos
+    let active = v.active
+    for fi in 0u64..nf {
+        let idx0 = pos.to_u64()
+        if idx0 + 1u64 >= clen {
+            active = false
+            break
+        }
+        let frac = pos - idx0.to_f32()
+        let s0 = clip[idx0]
+        let s1 = clip[idx0 + 1u64]
+        let samp = s0 + (s1 - s0) * frac
+        out[fi * 2u64] = out[fi * 2u64] + samp * v.gain_l
+        out[fi * 2u64 + 1u64] = out[fi * 2u64 + 1u64] + samp * v.gain_r
+        pos = pos + v.rate
+    }
+    Voice { active, clip_id: v.clip_id, pos, rate: v.rate, gain_l: v.gain_l, gain_r: v.gain_r }
+}
+
+@inline
+priv fn soft_clip_and_peak(mut out: [f32], nf: u64) -> f32 {
+    let peak: f32 = 0.0f32
+    for i in 0u64..(nf * 2u64) {
+        let s = soft_clip(out[i])
+        out[i] = s
+        let a = if s < 0.0f32 { -s } else { s }
+        if a > peak { peak = a }
+    }
+    peak
+}
+
 /// Converts an interleaved stereo `audio.sfx.Track` into a normalized mono `f32` clip.
 priv fn track_to_mono(tr: audio.sfx.Track) -> Vec<f32> {
     let frames: u64 = tr.frames()
@@ -94,6 +141,14 @@ pub fn AudioMixer.new() -> AudioMixer {
         last_peak: 0.0f32,
         last_mix_us: 0u64,
     }
+}
+
+pub fn AudioMixer.reset(mut m: AudioMixer) {
+    m.voices = [Voice.idle(); 16]
+    m.next_steal = 0u64
+    m.events_triggered = 0u64
+    m.last_peak = 0.0f32
+    m.last_mix_us = 0u64
 }
 
 pub fn AudioMixer.active_voices(m: AudioMixer) -> u64 {
@@ -180,33 +235,9 @@ pub fn AudioMixer.mix_frames(mut m: AudioMixer, mut out: [f32], frames: u32) -> 
         }
         let v = m.voices[vi]
         let clip = if v.clip_id == CLIP_KICK { kck } else { imp }
-        let clen = clip.len()
-        let pos = v.pos
-        for fi in 0u64..nf {
-            let idx0 = pos.to_u64()
-            if idx0 + 1u64 >= clen {
-                v.active = false
-                break
-            }
-            let frac = pos - idx0.to_f32()
-            let s0 = clip[idx0]
-            let s1 = clip[idx0 + 1u64]
-            let samp = s0 + (s1 - s0) * frac
-            out[fi * 2u64] = out[fi * 2u64] + samp * v.gain_l
-            out[fi * 2u64 + 1u64] = out[fi * 2u64 + 1u64] + samp * v.gain_r
-            pos = pos + v.rate
-        }
-        v.pos = pos
-        m.voices[vi] = v
+        m.voices[vi] = mix_voice_into(v, clip, mut out, nf)
     }
-    // Soft clamp keeps stereo output strictly within [-1, +1] with zero harsh wrap/clip.
-    let peak: f32 = 0.0f32
-    for i in 0u64..(nf * 2u64) {
-        let s = clamp_f32(out[i], -0.98f32, 0.98f32)
-        out[i] = s
-        let a = if s < 0.0f32 { -s } else { s }
-        if a > peak { peak = a }
-    }
+    let peak = soft_clip_and_peak(mut out, nf)
     m.last_peak = peak
     m.last_mix_us = (std.perf.now_ns() - t0) / 1000u64
     peak
@@ -223,40 +254,15 @@ pub fn AudioMixer.mix_into_scratch(mut m: AudioMixer, frames: u32) -> f32 {
     for i in 0u64..(nf * 2u64) {
         m.scratch_stereo[i] = 0.0f32
     }
-    let imp = m.impact_clip.view_of()
-    let kck = m.kick_clip.view_of()
     for vi in 0u64..MAX_VOICES {
         if !m.voices[vi].active {
             continue
         }
         let v = m.voices[vi]
-        let clip = if v.clip_id == CLIP_KICK { kck } else { imp }
-        let clen = clip.len()
-        let pos = v.pos
-        for fi in 0u64..nf {
-            let idx0 = pos.to_u64()
-            if idx0 + 1u64 >= clen {
-                v.active = false
-                break
-            }
-            let frac = pos - idx0.to_f32()
-            let s0 = clip[idx0]
-            let s1 = clip[idx0 + 1u64]
-            let samp = s0 + (s1 - s0) * frac
-            m.scratch_stereo[fi * 2u64] = m.scratch_stereo[fi * 2u64] + samp * v.gain_l
-            m.scratch_stereo[fi * 2u64 + 1u64] = m.scratch_stereo[fi * 2u64 + 1u64] + samp * v.gain_r
-            pos = pos + v.rate
-        }
-        v.pos = pos
-        m.voices[vi] = v
+        let clip = if v.clip_id == CLIP_KICK { m.kick_clip.view_of() } else { m.impact_clip.view_of() }
+        m.voices[vi] = mix_voice_into(v, clip, mut m.scratch_stereo.slice_mut(0u64, nf * 2u64), nf)
     }
-    let peak: f32 = 0.0f32
-    for i in 0u64..(nf * 2u64) {
-        let s = clamp_f32(m.scratch_stereo[i], -0.98f32, 0.98f32)
-        m.scratch_stereo[i] = s
-        let a = if s < 0.0f32 { -s } else { s }
-        if a > peak { peak = a }
-    }
+    let peak = soft_clip_and_peak(mut m.scratch_stereo.slice_mut(0u64, nf * 2u64), nf)
     m.last_peak = peak
     m.last_mix_us = (std.perf.now_ns() - t0) / 1000u64
     peak

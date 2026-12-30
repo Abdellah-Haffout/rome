@@ -11,9 +11,9 @@ test "scene3d Reverse-Z occlusion, CCW culling, Floating Origin 10km, mouse_dx/d
             assert c0.instances + c0.culled_instances == 84u64
             assert c0.instances > 23u64
             assert c0.stats.non_bg_pixels > 15000u64
-            assert s.crate_span.index_count > 0u32
-            assert s.crate_tex.id != 0u32
-            assert s.r3d.shadow_tex.id != 0u32
+            assert s.rig.crate_span.index_count > 0u32
+            assert s.rig.crate_tex.id != 0u32
+            assert s.rig.r3d.shadow_tex.id != 0u32
 
             // Center pixel MUST be the NEAR coral-red cube occluding the FAR deep-blue cube!
             let raw0 = s.rgba_buf.view_of()

@@ -35,6 +35,7 @@ extern "C" {
 #define ROME_BUF_STORAGE        (1u << 2) // Automatically enables BDA
 #define ROME_BUF_PER_FRAME      (1u << 3) // Double-buffered streaming (ReBAR preferred)
 #define ROME_BUF_DEVICE_ADDRESS (1u << 4) // Explicit 64-bit GPU BDA pointer
+#define ROME_BUF_STATIC         (1u << 5) // Pure DEVICE_LOCAL VRAM uploaded via staging copy
 
 // Texture formats.
 #define ROME_TEX_FMT_RGBA8_UNORM  0u

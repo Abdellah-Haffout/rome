@@ -184,8 +184,12 @@ pub fn InputLog.push_tick(
         fail InputLogError.TickCapReached { cap: log.tick_cap }
     }
     let payload_len: u64 = payload.len()
-    let needed: u64 = log.bytes.len() + INPUT_HEADER_BYTES + payload_len
-    if needed > log.byte_cap {
+    let cur_len: u64 = log.bytes.len()
+    let sum1: u64 = cur_len.wrapping_add(INPUT_HEADER_BYTES)
+    let sum2: u64 = sum1.wrapping_add(payload_len)
+    let overflowed: bool = sum1 < cur_len || sum2 < sum1
+    if overflowed || sum2 > log.byte_cap {
+        let needed: u64 = if overflowed { std.u64.MAX } else { sum2 }
         fail InputLogError.BufferFull { needed, cap: log.byte_cap }
     }
     push_u64_le(mut log.bytes, tick)

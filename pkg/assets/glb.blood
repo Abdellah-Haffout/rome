@@ -181,9 +181,66 @@ priv fn parse_accessors(root: std.json.Cursor) -> Vec<AccessorDesc> fails { Asse
     out
 }
 
+@inline
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { AssetError } {
+    let s: u64 = a.wrapping_add(b)
+    if s < a {
+        fail AssetError.TruncatedBuffer
+    }
+    s
+}
+
+@inline
+priv fn checked_mul_u64(a: u64, b: u64) -> u64 fails { AssetError } {
+    if a != 0u64 && b > (0xFFFFFFFFFFFFFFFFu64 / a) {
+        fail AssetError.TruncatedBuffer
+    }
+    a * b
+}
+
+@derive(Copy, Eq, Show)
+priv struct FloatAccessor {
+    base: u64,
+    stride: u64,
+    count: u64,
+}
+
+priv fn prepare_float_accessor(
+    acc: AccessorDesc,
+    bvs: [BufferViewDesc],
+    bin_len: u64,
+    want_type: u32,
+    elem_bytes: u64,
+) -> FloatAccessor fails { AssetError } {
+    if acc.component_type != COMP_FLOAT || acc.type_code != want_type || acc.buffer_view >= bvs.len() {
+        fail AssetError.UnsupportedAccessor
+    }
+    let bv = bvs[acc.buffer_view]
+    let bv_end: u64 = checked_add_u64(bv.byte_offset, bv.byte_length)?
+    if bv_end > bin_len {
+        fail AssetError.TruncatedBuffer
+    }
+    let stride: u64 = if bv.byte_stride > 0u64 { bv.byte_stride } else { elem_bytes }
+    if stride < elem_bytes {
+        fail AssetError.UnsupportedAccessor
+    }
+    let base: u64 = checked_add_u64(bv.byte_offset, acc.byte_offset)?
+    if acc.count > 0u64 {
+        let span: u64 = checked_mul_u64(acc.count - 1u64, stride)?
+        let last_start: u64 = checked_add_u64(base, span)?
+        let acc_end: u64 = checked_add_u64(last_start, elem_bytes)?
+        if acc_end > bv_end {
+            fail AssetError.TruncatedBuffer
+        }
+    } else if base > bv_end {
+        fail AssetError.TruncatedBuffer
+    }
+    FloatAccessor { base, stride, count: acc.count }
+}
+
 priv fn slice_buffer_view(bin: [u8], bv: BufferViewDesc) -> [u8] fails { AssetError } {
-    let end: u64 = bv.byte_offset.wrapping_add(bv.byte_length)
-    if end < bv.byte_offset || end > bin.len() {
+    let end: u64 = checked_add_u64(bv.byte_offset, bv.byte_length)?
+    if end > bin.len() {
         fail AssetError.TruncatedBuffer
     }
     bin[bv.byte_offset..end]
@@ -206,6 +263,8 @@ priv fn parse_textures(
         }
     }
 
+    // Deduplicate `image.decode` when multiple `textures` entries share the same `source`.
+    let decoded_for_img: Vec<Option<u64>> = Vec.filled<Option<u64>>(img_bvs.len(), .None)
     let out: Vec<DecodedTexture> = Vec.new<DecodedTexture>()
     let tex_opt = try { root.opt_field("textures")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
     let Some(tarr) = tex_opt else { return out }
@@ -217,6 +276,15 @@ priv fn parse_textures(
         let Some(src_idx) = src_opt else { fail AssetError.ImageError }
         if src_idx >= img_bvs.len() {
             fail AssetError.ImageError
+        }
+        if decoded_for_img[src_idx] is .Some(existing_idx) {
+            let prev = out[existing_idx]
+            out.push(DecodedTexture {
+                width: prev.width,
+                height: prev.height,
+                pixels: prev.pixels.clone(),
+            })
+            continue
         }
         let Some(bv_idx) = img_bvs[src_idx] else { fail AssetError.ImageError }
         if bv_idx >= bvs.len() {
@@ -230,11 +298,13 @@ priv fn parse_textures(
                 fail AssetError.ImageError
             }
         }
+        let new_idx: u64 = out.len()
         out.push(DecodedTexture {
             width: decoded.w,
             height: decoded.h,
             pixels: decoded.pixels,
         })
+        decoded_for_img[src_idx] = .Some(new_idx)
     }
     out
 }
@@ -272,48 +342,6 @@ priv fn parse_materials(root: std.json.Cursor) -> Vec<MaterialDesc> fails { Asse
     out
 }
 
-priv fn read_vec3_accessor(
-    acc: AccessorDesc,
-    bvs: [BufferViewDesc],
-    bin: [u8],
-    elem_idx: u64,
-) -> (f32, f32, f32) fails { AssetError } {
-    if acc.component_type != COMP_FLOAT || acc.type_code != TYPE_VEC3 || elem_idx >= acc.count {
-        fail AssetError.UnsupportedAccessor
-    }
-    if acc.buffer_view >= bvs.len() {
-        fail AssetError.TruncatedBuffer
-    }
-    let bv = bvs[acc.buffer_view]
-    let stride: u64 = if bv.byte_stride > 0u64 { bv.byte_stride } else { 12u64 }
-    let off: u64 = bv.byte_offset + acc.byte_offset + elem_idx * stride
-    if off + 12u64 > bin.len() {
-        fail AssetError.TruncatedBuffer
-    }
-    (read_f32_le(bin, off), read_f32_le(bin, off + 4u64), read_f32_le(bin, off + 8u64))
-}
-
-priv fn read_vec2_accessor(
-    acc: AccessorDesc,
-    bvs: [BufferViewDesc],
-    bin: [u8],
-    elem_idx: u64,
-) -> (f32, f32) fails { AssetError } {
-    if acc.component_type != COMP_FLOAT || acc.type_code != TYPE_VEC2 || elem_idx >= acc.count {
-        fail AssetError.UnsupportedAccessor
-    }
-    if acc.buffer_view >= bvs.len() {
-        fail AssetError.TruncatedBuffer
-    }
-    let bv = bvs[acc.buffer_view]
-    let stride: u64 = if bv.byte_stride > 0u64 { bv.byte_stride } else { 8u64 }
-    let off: u64 = bv.byte_offset + acc.byte_offset + elem_idx * stride
-    if off + 8u64 > bin.len() {
-        fail AssetError.TruncatedBuffer
-    }
-    (read_f32_le(bin, off), read_f32_le(bin, off + 4u64))
-}
-
 priv fn read_indices(
     acc: AccessorDesc,
     bvs: [BufferViewDesc],
@@ -323,36 +351,58 @@ priv fn read_indices(
         fail AssetError.UnsupportedAccessor
     }
     let bv = bvs[acc.buffer_view]
+    let bv_end: u64 = checked_add_u64(bv.byte_offset, bv.byte_length)?
+    if bv_end > bin.len() {
+        fail AssetError.TruncatedBuffer
+    }
+    let elem_bytes: u64 = match acc.component_type {
+        COMP_UBYTE => 1u64,
+        COMP_USHORT => 2u64,
+        COMP_UINT => 4u64,
+        _ => fail AssetError.UnsupportedAccessor,
+    }
+    let stride: u64 = if bv.byte_stride > 0u64 { bv.byte_stride } else { elem_bytes }
+    if stride < elem_bytes {
+        fail AssetError.UnsupportedAccessor
+    }
+    let base: u64 = checked_add_u64(bv.byte_offset, acc.byte_offset)?
+    if acc.count > 0u64 {
+        let span: u64 = checked_mul_u64(acc.count - 1u64, stride)?
+        let last_start: u64 = checked_add_u64(base, span)?
+        let acc_end: u64 = checked_add_u64(last_start, elem_bytes)?
+        if acc_end > bv_end {
+            fail AssetError.TruncatedBuffer
+        }
+    } else if base > bv_end {
+        fail AssetError.TruncatedBuffer
+    }
+
     let out: Vec<u32> = Vec.with_capacity<u32>(acc.count)
-    let base: u64 = bv.byte_offset + acc.byte_offset
     if acc.component_type == COMP_USHORT {
-        let stride: u64 = if bv.byte_stride > 0u64 { bv.byte_stride } else { 2u64 }
         for i in 0u64..acc.count {
-            let off: u64 = base + i * stride
-            if off + 2u64 > bin.len() { fail AssetError.TruncatedBuffer }
-            out.push(read_u16_le(bin, off).to_u32())
+            out.push(read_u16_le(bin, base + i * stride).to_u32())
         }
     } else if acc.component_type == COMP_UINT {
-        let stride: u64 = if bv.byte_stride > 0u64 { bv.byte_stride } else { 4u64 }
         for i in 0u64..acc.count {
-            let off: u64 = base + i * stride
-            if off + 4u64 > bin.len() { fail AssetError.TruncatedBuffer }
-            out.push(read_u32_le(bin, off))
-        }
-    } else if acc.component_type == COMP_UBYTE {
-        let stride: u64 = if bv.byte_stride > 0u64 { bv.byte_stride } else { 1u64 }
-        for i in 0u64..acc.count {
-            let off: u64 = base + i * stride
-            if off + 1u64 > bin.len() { fail AssetError.TruncatedBuffer }
-            out.push(bin[off].to_u32())
+            out.push(read_u32_le(bin, base + i * stride))
         }
     } else {
-        fail AssetError.UnsupportedAccessor
+        for i in 0u64..acc.count {
+            out.push(bin[base + i * stride].to_u32())
+        }
     }
     out
 }
 
-priv fn compute_flat_normals_if_missing(mut vert_words: Vec<u32>, indices: [u32]) {
+priv fn add_normal_at(mut vert_words: Vec<u32>, base: u64, nx: f32, ny: f32, nz: f32) {
+    vert_words[base + 3u64] = std.f32.to_bits(std.f32.from_bits(vert_words[base + 3u64]) + nx)
+    vert_words[base + 4u64] = std.f32.to_bits(std.f32.from_bits(vert_words[base + 4u64]) + ny)
+    vert_words[base + 5u64] = std.f32.to_bits(std.f32.from_bits(vert_words[base + 5u64]) + nz)
+}
+
+/// Accumulates area-weighted normals (`ab x ac`, magnitude = `2 * area`) across shared vertices
+/// (expects missing normal slots pre-initialized to `(0, 0, 0)`), then normalizes once per vertex.
+priv fn compute_area_weighted_normals_if_missing(mut vert_words: Vec<u32>, indices: [u32]) {
     let n_tri: u64 = indices.len() / 3u64
     let v_count: u64 = vert_words.len() / 8u64
     for t in 0u64..n_tri {
@@ -369,12 +419,26 @@ priv fn compute_flat_normals_if_missing(mut vert_words: Vec<u32>, indices: [u32]
         let nx = aby * acz - abz * acy
         let ny = abz * acx - abx * acz
         let nz = abx * acy - aby * acx
+        add_normal_at(mut vert_words, b0, nx, ny, nz)
+        add_normal_at(mut vert_words, b1, nx, ny, nz)
+        add_normal_at(mut vert_words, b2, nx, ny, nz)
+    }
+    for vi in 0u64..v_count {
+        let b = vi * 8u64
+        let nx = std.f32.from_bits(vert_words[b + 3u64])
+        let ny = std.f32.from_bits(vert_words[b + 4u64])
+        let nz = std.f32.from_bits(vert_words[b + 5u64])
         let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
-        let inv = if len > 0.000001f32 { 1.0f32 / len } else { 0.0f32 }
-        let ux = std.f32.to_bits(nx * inv); let uy = std.f32.to_bits(ny * inv); let uz = std.f32.to_bits(nz * inv)
-        vert_words[b0 + 3u64] = ux; vert_words[b0 + 4u64] = uy; vert_words[b0 + 5u64] = uz
-        vert_words[b1 + 3u64] = ux; vert_words[b1 + 4u64] = uy; vert_words[b1 + 5u64] = uz
-        vert_words[b2 + 3u64] = ux; vert_words[b2 + 4u64] = uy; vert_words[b2 + 5u64] = uz
+        if len > 0.000001f32 {
+            let inv = 1.0f32 / len
+            vert_words[b + 3u64] = std.f32.to_bits(nx * inv)
+            vert_words[b + 4u64] = std.f32.to_bits(ny * inv)
+            vert_words[b + 5u64] = std.f32.to_bits(nz * inv)
+        } else {
+            vert_words[b + 3u64] = std.f32.to_bits(0.0f32)
+            vert_words[b + 4u64] = std.f32.to_bits(1.0f32)
+            vert_words[b + 5u64] = std.f32.to_bits(0.0f32)
+        }
     }
 }
 
@@ -406,23 +470,45 @@ priv fn parse_primitives(
                 let idx_opt = try { prim.opt_u64("indices")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
                 let mat_opt = try { prim.opt_u64("material")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
 
-                let pos_acc = accs[pos_i]
-                let v_count = pos_acc.count
-                let vert_words: Vec<u32> = Vec.with_capacity<u32>(v_count * 8u64)
-                let has_norm = norm_opt is .Some(ni) && ni < accs.len()
-                let norm_i: u64 = if norm_opt is .Some(ni) { ni } else { 0u64 }
-                let has_uv = uv_opt is .Some(ui) && ui < accs.len()
-                let uv_i: u64 = if uv_opt is .Some(ui) { ui } else { 0u64 }
+                let pos_fa = prepare_float_accessor(accs[pos_i], bvs, bin.len(), TYPE_VEC3, 12u64)?
+                let v_count = pos_fa.count
+                let vert_cap: u64 = checked_mul_u64(v_count, 8u64)?
+                let vert_words: Vec<u32> = Vec.with_capacity<u32>(vert_cap)
+
+                let zero_fa = FloatAccessor { base: 0u64, stride: 0u64, count: 0u64 }
+                let has_norm = false
+                let norm_fa = zero_fa
+                if norm_opt is .Some(ni) {
+                    if ni >= accs.len() { fail AssetError.UnsupportedAccessor }
+                    let nfa = prepare_float_accessor(accs[ni], bvs, bin.len(), TYPE_VEC3, 12u64)?
+                    if nfa.count < v_count { fail AssetError.UnsupportedAccessor }
+                    norm_fa = nfa
+                    has_norm = true
+                }
+                let has_uv = false
+                let uv_fa = zero_fa
+                if uv_opt is .Some(ui) {
+                    if ui >= accs.len() { fail AssetError.UnsupportedAccessor }
+                    let ufa = prepare_float_accessor(accs[ui], bvs, bin.len(), TYPE_VEC2, 8u64)?
+                    if ufa.count < v_count { fail AssetError.UnsupportedAccessor }
+                    uv_fa = ufa
+                    has_uv = true
+                }
 
                 for vi in 0u64..v_count {
-                    let (px, py, pz) = read_vec3_accessor(pos_acc, bvs, bin, vi)?
+                    let po: u64 = pos_fa.base + vi * pos_fa.stride
+                    let px = read_f32_le(bin, po)
+                    let py = read_f32_le(bin, po + 4u64)
+                    let pz = read_f32_le(bin, po + 8u64)
                     let (nx, ny, nz) = if has_norm {
-                        read_vec3_accessor(accs[norm_i], bvs, bin, vi)?
+                        let no: u64 = norm_fa.base + vi * norm_fa.stride
+                        (read_f32_le(bin, no), read_f32_le(bin, no + 4u64), read_f32_le(bin, no + 8u64))
                     } else {
-                        (0.0f32, 1.0f32, 0.0f32)
+                        (0.0f32, 0.0f32, 0.0f32)
                     }
                     let (u, v) = if has_uv {
-                        read_vec2_accessor(accs[uv_i], bvs, bin, vi)?
+                        let uo: u64 = uv_fa.base + vi * uv_fa.stride
+                        (read_f32_le(bin, uo), read_f32_le(bin, uo + 4u64))
                     } else {
                         (0.0f32, 0.0f32)
                     }
@@ -448,7 +534,7 @@ priv fn parse_primitives(
                     }
                 }
                 if !has_norm {
-                    compute_flat_normals_if_missing(mut vert_words, indices.view_of())
+                    compute_area_weighted_normals_if_missing(mut vert_words, indices.view_of())
                 }
                 let mat_u32: Option<u32> = match mat_opt {
                     .Some(mi) => .Some(mi.to_u32()),
@@ -516,20 +602,23 @@ pub fn load_glb(bytes: [u8]) -> GlbAsset fails { AssetError } {
 
     let json_len = read_u32_le(bytes, 12u64).to_u64()
     let json_type = read_u32_le(bytes, 16u64)
-    if json_type != CHUNK_JSON || 20u64 + json_len > total_len {
+    let json_end: u64 = checked_add_u64(20u64, json_len)?
+    if json_type != CHUNK_JSON || json_end > total_len {
         fail AssetError.InvalidChunk
     }
-    let json_slice = bytes[20u64..(20u64 + json_len)]
+    let json_slice = bytes[20u64..json_end]
 
-    let bin_off: u64 = 20u64 + json_len
+    let bin_off: u64 = json_end
     let empty_bin: [u8; 0] = []
-    let bin_slice: [u8] = if bin_off + 8u64 <= total_len {
+    let bin_slice: [u8] = if bin_off <= total_len && (total_len - bin_off) >= 8u64 {
         let blen = read_u32_le(bytes, bin_off).to_u64()
         let btype = read_u32_le(bytes, bin_off + 4u64)
-        if btype != CHUNK_BIN || bin_off + 8u64 + blen > total_len {
+        let bstart: u64 = checked_add_u64(bin_off, 8u64)?
+        let bend: u64 = checked_add_u64(bstart, blen)?
+        if btype != CHUNK_BIN || bend > total_len {
             fail AssetError.InvalidChunk
         }
-        bytes[(bin_off + 8u64)..(bin_off + 8u64 + blen)]
+        bytes[bstart..bend]
     } else {
         empty_bin
     }

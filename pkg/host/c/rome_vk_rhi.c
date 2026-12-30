@@ -169,10 +169,14 @@ uint32_t rome_gfx_create_buffer(uint64_t handle, uint64_t byte_size, uint32_t us
     slot->byte_size = byte_size;
 
     uint32_t copies = (usage_flags & ROME_BUF_PER_FRAME) ? ROME_MAX_FRAMES_IN_FLIGHT : 1u;
+    int is_static = ((usage_flags & ROME_BUF_STATIC) != 0u) && ((usage_flags & ROME_BUF_PER_FRAME) == 0u);
     int want_bda = (usage_flags & (ROME_BUF_STORAGE | ROME_BUF_DEVICE_ADDRESS)) != 0u;
     VkBufferUsageFlags vk_usage = map_buffer_usage(usage_flags);
     if (want_bda) {
         vk_usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
+    if (is_static) {
+        vk_usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     }
 
     for (uint32_t i = 0; i < copies; ++i) {
@@ -191,20 +195,31 @@ uint32_t rome_gfx_create_buffer(uint64_t handle, uint64_t byte_size, uint32_t us
         VkMemoryRequirements mr;
         vkGetBufferMemoryRequirements(ctx->device, slot->bufs[i], &mr);
 
-        // Prefer ReBAR (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT) for zero-copy streaming.
-        int mt = rome_vk_find_memory_type(
-            ctx->phys_device,
-            mr.memoryTypeBits,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-        );
-        if (mt >= 0) {
-            slot->is_rebar = 1;
-        } else {
+        int mt = -1;
+        if (is_static) {
+            // Pure DEVICE_LOCAL VRAM: never consumes limited host-visible ReBAR aperture
+            // and never silently falls back to system RAM over PCIe.
             mt = rome_vk_find_memory_type(
                 ctx->phys_device,
                 mr.memoryTypeBits,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
             );
+        } else {
+            // Prefer ReBAR (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT) for zero-copy streaming.
+            mt = rome_vk_find_memory_type(
+                ctx->phys_device,
+                mr.memoryTypeBits,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+            );
+            if (mt >= 0) {
+                slot->is_rebar = 1;
+            } else {
+                mt = rome_vk_find_memory_type(
+                    ctx->phys_device,
+                    mr.memoryTypeBits,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                );
+            }
         }
         if (mt < 0) {
             free_buffer_slot_immediate(ctx, slot);
@@ -223,10 +238,15 @@ uint32_t rome_gfx_create_buffer(uint64_t handle, uint64_t byte_size, uint32_t us
         mai.allocationSize = mr.size;
         mai.memoryTypeIndex = (uint32_t)mt;
         if (vkAllocateMemory(ctx->device, &mai, NULL, &slot->mems[i]) != VK_SUCCESS ||
-            vkBindBufferMemory(ctx->device, slot->bufs[i], slot->mems[i], 0u) != VK_SUCCESS ||
-            vkMapMemory(ctx->device, slot->mems[i], 0u, (VkDeviceSize)byte_size, 0u, &slot->mapped[i]) != VK_SUCCESS) {
+            vkBindBufferMemory(ctx->device, slot->bufs[i], slot->mems[i], 0u) != VK_SUCCESS) {
             free_buffer_slot_immediate(ctx, slot);
             return 0u;
+        }
+        if (!is_static) {
+            if (vkMapMemory(ctx->device, slot->mems[i], 0u, (VkDeviceSize)byte_size, 0u, &slot->mapped[i]) != VK_SUCCESS) {
+                free_buffer_slot_immediate(ctx, slot);
+                return 0u;
+            }
         }
         if (want_bda) {
             VkBufferDeviceAddressInfo bdai;
@@ -248,6 +268,89 @@ uint64_t rome_gfx_get_buffer_address(uint64_t handle, uint32_t buf_id) {
     if (!slot->alive || !slot->has_bda) return 0u;
     uint32_t copy_idx = (slot->usage_flags & ROME_BUF_PER_FRAME) ? ctx->current_frame : 0u;
     return (uint64_t)slot->addrs[copy_idx];
+}
+
+static int32_t upload_static_buffer_staged(
+    RomeGfxContext *ctx,
+    VkBuffer dst_buf,
+    uint64_t offset,
+    const void *data,
+    uint64_t byte_len
+) {
+    if (ctx->pass_in_progress) return -4;
+
+    VkBuffer staging_buf = VK_NULL_HANDLE;
+    VkDeviceMemory staging_mem = VK_NULL_HANDLE;
+    void *mapped = NULL;
+
+    VkBufferCreateInfo bci;
+    memset(&bci, 0, sizeof(bci));
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = (VkDeviceSize)byte_len;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(ctx->device, &bci, NULL, &staging_buf) != VK_SUCCESS) {
+        return -5;
+    }
+
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(ctx->device, staging_buf, &mr);
+    int mt = rome_vk_find_memory_type(
+        ctx->phys_device,
+        mr.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+    );
+    if (mt < 0) {
+        vkDestroyBuffer(ctx->device, staging_buf, NULL);
+        return -5;
+    }
+
+    VkMemoryAllocateInfo mai;
+    memset(&mai, 0, sizeof(mai));
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = (uint32_t)mt;
+    if (vkAllocateMemory(ctx->device, &mai, NULL, &staging_mem) != VK_SUCCESS ||
+        vkBindBufferMemory(ctx->device, staging_buf, staging_mem, 0u) != VK_SUCCESS ||
+        vkMapMemory(ctx->device, staging_mem, 0u, (VkDeviceSize)byte_len, 0u, &mapped) != VK_SUCCESS) {
+        if (staging_buf != VK_NULL_HANDLE) vkDestroyBuffer(ctx->device, staging_buf, NULL);
+        if (staging_mem != VK_NULL_HANDLE) vkFreeMemory(ctx->device, staging_mem, NULL);
+        return -5;
+    }
+    memcpy(mapped, data, (size_t)byte_len);
+    vkUnmapMemory(ctx->device, staging_mem);
+
+    VkCommandBuffer cb = ctx->upload_cmd;
+    vkResetCommandBuffer(cb, 0u);
+    VkCommandBufferBeginInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+
+    int32_t rc = -6;
+    if (vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS) {
+        VkBufferCopy region;
+        region.srcOffset = 0u;
+        region.dstOffset = (VkDeviceSize)offset;
+        region.size = (VkDeviceSize)byte_len;
+        vkCmdCopyBuffer(cb, staging_buf, dst_buf, 1u, &region);
+        if (vkEndCommandBuffer(cb) == VK_SUCCESS) {
+            VkSubmitInfo sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            sub.commandBufferCount = 1u;
+            sub.pCommandBuffers = &cb;
+            if (vkResetFences(ctx->device, 1u, &ctx->upload_fence) == VK_SUCCESS &&
+                vkQueueSubmit(ctx->graphics_queue, 1u, &sub, ctx->upload_fence) == VK_SUCCESS &&
+                vkWaitForFences(ctx->device, 1u, &ctx->upload_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) {
+                rc = 0;
+            }
+        }
+    }
+
+    vkDestroyBuffer(ctx->device, staging_buf, NULL);
+    vkFreeMemory(ctx->device, staging_mem, NULL);
+    return rc;
 }
 
 int32_t rome_gfx_upload_buffer_raw(
@@ -275,6 +378,8 @@ int32_t rome_gfx_upload_buffer_raw(
             }
             ctx->slot_busy[copy_idx] = 0;
         }
+    } else if (slot->usage_flags & ROME_BUF_STATIC) {
+        return upload_static_buffer_staged(ctx, slot->bufs[0], offset, data, byte_len);
     }
     if (slot->mapped[copy_idx] == NULL) return -1;
     memcpy((uint8_t *)slot->mapped[copy_idx] + offset, data, (size_t)byte_len);

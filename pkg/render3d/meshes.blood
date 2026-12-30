@@ -213,8 +213,8 @@ pub fn MegaBuffer3D.upload_gpu(
     }
     let v_bytes: u64 = m.vert_words.len() * 4u64
     let i_bytes: u64 = m.indices.len() * 4u64
-    let vb = rome.host.Gfx.create_buffer(surf, v_bytes, rome.host.BUF_VERTEX)?
-    let ib = rome.host.Gfx.create_buffer(surf, i_bytes, rome.host.BUF_INDEX)?
+    let vb = rome.host.Gfx.create_buffer(surf, v_bytes, rome.host.BUF_VERTEX | rome.host.BUF_STATIC)?
+    let ib = rome.host.Gfx.create_buffer(surf, i_bytes, rome.host.BUF_INDEX | rome.host.BUF_STATIC)?
     let _ = rome.host.Gfx.upload_buffer_u32(surf, vb, 0u64, m.vert_words.view_of())?
     let _ = rome.host.Gfx.upload_buffer_u32(surf, ib, 0u64, m.indices.view_of())?
     m.vert_buf = vb
