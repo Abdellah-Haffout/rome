@@ -186,39 +186,8 @@ test "O(changed) diff skips clean rows via SIMD u64x4 and filters all_dirty tabl
     assert d_filtered.changed_rows.is_empty()
 }
 
-test "JSON-RPC 2.0 stdio server handles NDJSON requests end-to-end via Stdio.Capture" {
-    let out_text: str = ""
-    let count: u64 = 0u64
-    provide { std.sys.Stdio.Capture } {
-        std.sys.Stdio.Capture.feed_text(
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"k\":7}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"echo\",\"params\":{\"msg\":\"rome\"}}\n",
-        )
-        count = serve_stdio_ndjson() { req =>
-            if req.method == "ping" {
-                format_rpc_ok(req.id, "{\"pong\":true}")
-            } else if req.method == "echo" {
-                format_rpc_ok(req.id, req.params_json)
-            } else {
-                format_rpc_err(req.id, -32601i64, "method not found")
-            }
-        }?
-        out_text = std.sys.Stdio.Capture.stdout_text()?
-    }
-    assert count == 2u64
-    assert out_text.contains("\"id\":1,\"result\":{\"pong\":true}")
-    assert out_text.contains("\"id\":2,\"result\":{\"msg\":\"rome\"}")
-}
-
-test "visual CRC-32, Adler-32, PixelStats, pure-Blood PNG encoder, VirtualInput, and DebugOverlay" {
-    // 1) Standard RFC checksum vectors
-    let v_crc: [u8; 9] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]
-    assert crc32_ieee(v_crc) == 0xCBF43926u32
-    let v_iend: [u8; 4] = [73u8, 69u8, 78u8, 68u8]
-    assert crc32_ieee(v_iend) == 0xAE426082u32
-    let v_wiki: [u8; 9] = [87u8, 105u8, 107u8, 105u8, 112u8, 101u8, 100u8, 105u8, 97u8]
-    assert adler32_bytes(v_wiki) == 0x11E60398u32
-
-    // 2) Synthetic 4x3 RGBA8 frame: dark background (10, 12, 16) + 2 bright pixels at (1, 1) and (3, 2)
+test "visual PixelStats, official image.diff, official image.png_encode, VirtualInput, and DebugOverlay" {
+    // 1) Synthetic 4x3 RGBA8 frame: dark background (10, 12, 16) + 2 bright pixels at (1, 1) and (3, 2)
     let w: u32 = 4u32
     let h: u32 = 3u32
     let rgba: Vec<u8> = Vec.filled<u8>(48u64, 0u8)
@@ -229,11 +198,9 @@ test "visual CRC-32, Adler-32, PixelStats, pure-Blood PNG encoder, VirtualInput,
         rgba[o + 2u64] = 16u8
         rgba[o + 3u64] = 255u8
     }
-    // (1, 1) -> pixel 5 = green
     rgba[20u64] = 40u8
     rgba[21u64] = 240u8
     rgba[22u64] = 80u8
-    // (3, 2) -> pixel 11 = red
     rgba[44u64] = 240u8
     rgba[45u64] = 50u8
     rgba[46u64] = 60u8
@@ -247,21 +214,21 @@ test "visual CRC-32, Adler-32, PixelStats, pure-Blood PNG encoder, VirtualInput,
 
     let rgba2 = rgba.clone()
     rgba2[0u64] = 255u8
-    assert count_diff_pixels_rgba(rgba.view_of(), rgba2.view_of(), 2u8) == 1u64
+    assert count_diff_pixels_rgba(rgba.view_of(), rgba2.view_of(), w, h, 2u8) == 1u64
 
-    // 3) Pure-Blood PNG encoding check (signature + IHDR + IDAT + IEND)
-    let png_bytes: Vec<u8> = Vec.new<u8>()
-    assert encode_rgba_png(rgba.view_of(), w, h, mut png_bytes)
-    let pv = png_bytes.view_of()
-    assert pv.len() > 60u64
-    assert pv[0u64] == 137u8 && pv[1u64] == 80u8 && pv[2u64] == 78u8 && pv[3u64] == 71u8
-    assert pv[12u64] == 73u8 && pv[13u64] == 72u8 && pv[14u64] == 68u8 && pv[15u64] == 82u8
-    // Last 12 bytes must be exact IEND chunk
-    let n = pv.len()
-    assert pv[n - 8u64] == 73u8 && pv[n - 7u64] == 69u8 && pv[n - 6u64] == 78u8 && pv[n - 5u64] == 68u8
-    assert pv[n - 4u64] == 0xAEu8 && pv[n - 3u64] == 0x42u8 && pv[n - 2u64] == 0x60u8 && pv[n - 1u64] == 0x82u8
+    // 2) Official compressed PNG encoding check (signature + IHDR + IEND)
+    let png_opt = encode_png_rgba_opt(rgba.view_of(), w, h)
+    assert png_opt is .Some(_)
+    if png_opt is .Some(pv) {
+        assert pv.len() > 30u64
+        assert pv[0u64] == 137u8 && pv[1u64] == 80u8 && pv[2u64] == 78u8 && pv[3u64] == 71u8
+        assert pv[12u64] == 73u8 && pv[13u64] == 72u8 && pv[14u64] == 68u8 && pv[15u64] == 82u8
+        let n = pv.len()
+        assert pv[n - 8u64] == 73u8 && pv[n - 7u64] == 69u8 && pv[n - 6u64] == 78u8 && pv[n - 5u64] == 68u8
+        assert pv[n - 4u64] == 0xAEu8 && pv[n - 1u64] == 0x82u8
+    }
 
-    // 4) VirtualInput 512-key parser + mouse delta + JSON round-trip + DebugOverlay ring builder
+    // 3) VirtualInput 512-key parser + mouse delta + JSON round-trip + DebugOverlay ring builder
     let kw = parse_key_words("W,D,SPACE,SHIFT,+")
     let vi = VirtualInput {
         key_words: kw,
@@ -287,16 +254,15 @@ test "visual CRC-32, Adler-32, PixelStats, pure-Blood PNG encoder, VirtualInput,
     ov.push_ring(10.0f32, -5.0f32, 4.0f32, 8u32, 0.3f32, 0xFF00FF00u32)
     assert ov.circles.len() == 8u64
 
-    // 5) Multi-block PNG encoding (> 65535 B raw scanlines: 320x180 -> 4 DEFLATE store blocks)
+    // 4) Compressed PNG on a 320x180 solid frame must be tiny (< 2 KB vs 230 KB raw)
     let mw: u32 = 320u32
     let mh: u32 = 180u32
     let big_rgba: Vec<u8> = Vec.filled<u8>((mw * mh * 4u32).to_u64(), 128u8)
-    let big_png: Vec<u8> = Vec.new<u8>()
-    assert encode_rgba_png(big_rgba.view_of(), mw, mh, mut big_png)
-    let bp = big_png.view_of()
-    // 180 rows * 1281 B/row = 230,580 B; 65535 / 1281 = 51 rows/block -> 4 blocks (20 B headers)
-    // Total = 8 sig + 25 IHDR + (12 + 2 + 20 + 230580 + 4) IDAT + 12 IEND = 230,663 bytes!
-    assert bp.len() == 230663u64
-    let bn = bp.len()
-    assert bp[bn - 4u64] == 0xAEu8 && bp[bn - 1u64] == 0x82u8
+    let big_opt = encode_png_rgba_opt(big_rgba.view_of(), mw, mh)
+    assert big_opt is .Some(_)
+    if big_opt is .Some(bp) {
+        assert bp.len() < 2048u64
+        let bn = bp.len()
+        assert bp[bn - 4u64] == 0xAEu8 && bp[bn - 1u64] == 0x82u8
+    }
 }

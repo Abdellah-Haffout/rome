@@ -18,7 +18,7 @@ explicit confirmation before acting**.
 ## When to Trigger
 
 Trigger this gate **before** any of the following:
-- Proposing or starting a new phase or sub-phase (`0a`, `0b`, `1`, `2a`, `2b`, `3`, `4`, post-`v0.1`).
+- Proposing or starting a new phase or sub-phase (`A`–`E` / `v0.2`–`v0.5`).
 - Editing `ROADMAP.md`, skills, or architectural contracts.
 - Creating packages, modules, traits, core data structures, or public APIs.
 - Writing or refactoring code, adding dependencies, or changing benchmarks/scenarios.
@@ -33,7 +33,7 @@ and `../rome-engine/SKILL.md` whenever in doubt):
 
 1. **Is this step actually sound and timely? (صلاحية الخطوة وتوقيتها)**
    - Does it belong to the active phase in `ROADMAP.md`?
-   - Does it have a **real live consumer now** (Iron Law #2), or is it premature AAA hype (like `pkg/assets` disk streaming for fake assets, `GPU compute culling`/`ID-buffer`, or audio without a playable game)?
+   - Does every byte stored or computed have a **clear purpose, the shortest memory layout/path, and minimum consumption cost** (Iron Law #2 — "live consumer" is a metaphor for zero dead bytes and zero wasted hops, NOT a requirement to wait for a game to exist before building foundational engine layers)?
    - Is it placed in the right layer (`pkg/` shipping engine vs `tools/` removable dev/3rd-party plugin vs `apps/` game)?
 
 2. **Will it break or constrain later phases? (أثرها على المراحل اللاحقة)**
@@ -43,9 +43,9 @@ and `../rome-engine/SKILL.md` whenever in doubt):
    - **Determinism & Parallelism Contract:** dynamic `rome.core.SimClock` + `InputLog`, `f32x8.fma` + `std.f32.fma` tail, conditional `rome.core.parallel` (`DEFAULT_MIN_WORK = 65536`, `batch = 1` work-stealing, `TableChunk.scratch_*` ordered fold), `Entities.restore_raw`, raw on-demand `world_hash`, two-level `verify`.
 
 3. **Does it stay strictly within Rome's line and philosophy? (خط المحرك وفلسفته)**
-   - **#1 Pure Hardware (`pkg/*`):** zero heap allocs/copies in `tick`, no `str`/`Vec<str>`/`JSON`/`f64` in hot tables, no parallelizing trivial `< 50 µs` tasks, claims backed by `blood bench` + `--prove` + `--static` + `@budget`.
-   - **#2 Removable Real Dev Plugins (`tools/*`):** real dev tools (visual testing `frame_pixel_stats` + pure-Blood `PNG` + `DebugOverlay`, `VirtualInput` mouse/key simulation via `InputLog`, direct dev/bench commands, semantic `inspect`/`diff`/`pick`/`verify`) mount cleanly as plugins in `apps/*/dev` and are 100% removed on ship.
-   - **#3 Agent-First Autonomous Dev (Zero Human Editor & Zero Engine Tool Creep):** zero human visual editor, zero live field-patching RPC (`patch`/`undo`), zero PNG/agent/dev code inside `pkg/*`, zero hardcoded game schema/tick rate in `pkg/*`. Agent develops and verifies autonomously without window restrictions via `Headless Offscreen Vulkan` + `stdio` while live window smoke tests guard `GLFW + Swapchain`.
+   - **#1 Pure Hardware (`pkg/*`):** zero heap allocs/copies in `tick`, no `str`/`Vec<str>`/`JSON`/`f64` in hot tables, no paying thread-sync overhead for tiny `< 50 µs` workloads ("6 potatoes"), claims backed by `blood bench` + `--prove` + `--static` + `@budget`.
+   - **#2 Removable Real Dev Plugins (`tools/*`):** real dev tools (visual testing `frame_pixel_stats` + pure-Blood `PNG` + `DebugOverlay`, `VirtualInput` mouse/key simulation via `InputLog`, direct dev/bench commands, semantic `inspect`/`diff`/`pick`/`verify`, planned `tools/mcp`) mount cleanly as plugins in `apps/*/dev` and are 100% removed on ship.
+   - **#3 Agent-First Autonomous Dev (Zero Human Editor & Zero Engine Tool Creep):** zero human visual editor, zero live field-patching RPC (`patch`/`undo`), zero PNG/agent/dev code inside `pkg/*`, zero hardcoded game schema/tick rate in `pkg/*` (generic GPU primitives like textures/samplers/render targets remain allowed in `pkg/host`). Agent develops and verifies autonomously without window restrictions via `Headless Offscreen Vulkan` + `stdio` while live window smoke tests guard `GLFW + Swapchain`.
 
 4. **What could go wrong, and what is still unverified? (المخاطر والافتراضات)**
    - Call out any assumption not yet proven by the compiler, test, or benchmark.
@@ -75,4 +75,4 @@ Before executing the step, present a concise gate check (in the user's language)
 - Never rubber-stamp all four checks and start editing in the same turn.
 - Never run this check *after* making the change.
 - Never wave away downstream breakage with "we will refactor it later."
-- Never silently introduce human editor concepts (`patch`/`undo`, gizmos, inspectors), engine-side dev/agent/PNG code inside `pkg/*`, Bevy-style runtime schedulers, speculative AAA subsystems without consumers, or unmeasured performance claims.
+- Never silently introduce human editor concepts (`patch`/`undo`, gizmos, inspectors), engine-side dev/agent/PNG code inside `pkg/*`, Bevy-style runtime schedulers, dead bytes or redundant indirection with no clear purpose/shortest path, or unmeasured performance claims.

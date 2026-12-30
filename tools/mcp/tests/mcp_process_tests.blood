@@ -1,0 +1,208 @@
+namespace rome.mcp
+
+priv fn wait_response(
+    mut child: mcp.process.Child,
+    mut client: mcp.client.Client,
+    want: mcp.client.CallId,
+) -> Option<mcp.client.Response> needs { std.sys.Process, std.sys.Clock } fails { mcp.client.Error } {
+    for _ in 0u64..50u64 {
+        let _ = child.flush(mut client)?
+        match child.next(mut client, .Some(std.time.millis(200i64)))? {
+            .Event { event } => {
+                if event is .Response { call, response } {
+                    if call == want {
+                        return .Some(response)
+                    }
+                }
+            }
+            .Timeout => {}
+            .Closed { .. } => return .None,
+        }
+    }
+    .None
+}
+
+priv fn wait_error(
+    mut child: mcp.process.Child,
+    mut client: mcp.client.Client,
+    want: mcp.client.CallId,
+) -> bool needs { std.sys.Process, std.sys.Clock } fails { mcp.client.Error } {
+    for _ in 0u64..50u64 {
+        let _ = child.flush(mut client)?
+        match child.next(mut client, .Some(std.time.millis(200i64)))? {
+            .Event { event } => {
+                if event is .Failed { call, error } {
+                    if call == want {
+                        return match error.kind {
+                            .Protocol { code, .. } => code == -32602i32,
+                            _ => false,
+                        }
+                    }
+                }
+            }
+            .Timeout => {}
+            .Closed { .. } => return false,
+        }
+    }
+    false
+}
+
+priv fn check_mcp_binary(
+    program: str,
+    expect_tools: u64,
+    step_tool: str,
+    step_args_json: str,
+    cap_args_json: str,
+    resource_uri: str,
+) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: [],
+        cwd: ".",
+        env: .Some(["ROME_VK_VALIDATION=1", "ROME_VK_SYNC_VALIDATION=1"]),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
+    }
+    let ok: bool = try {
+        let cc = mcp.client.Client.Config.new("rome-test-client", "0.2.0")
+        let (child, client) = mcp.process.connect(cmd, move cc)?
+        let inner_ok: bool = try {
+            if !(client.phase() is .Ready { .. }) {
+                false
+            } else {
+                let cid_tools = client.list_tools_page()?
+                let tools_ok = match wait_response(mut child, mut client, cid_tools)? {
+                    .Some(resp) => match resp {
+                        .Tools { page } => page.tools.len() == expect_tools,
+                        _ => false,
+                    },
+                    .None => false,
+                }
+
+                let step_args_opt: Option<mcp.JsonObject> = try {
+                    .Some(mcp.JsonObject.parse(step_args_json)?)
+                } catch {
+                    mcp.Error { .. } => .None,
+                }
+                let step_ok = match step_args_opt {
+                    .Some(sa) => {
+                        let cid_step = client.call_tool(step_tool, .Some(move sa))?
+                        match wait_response(mut child, mut client, cid_step)? {
+                            .Some(resp) => match resp {
+                                .CallTool { outcome } => match outcome {
+                                    .Complete { result } => !result.is_error && result.structured is .Some(_),
+                                    _ => false,
+                                },
+                                _ => false,
+                            },
+                            .None => false,
+                        }
+                    }
+                    .None => false,
+                }
+
+                let args_opt: Option<mcp.JsonObject> = try {
+                    .Some(mcp.JsonObject.parse(cap_args_json)?)
+                } catch {
+                    mcp.Error { .. } => .None,
+                }
+                let cap_ok = match args_opt {
+                    .Some(args_obj) => {
+                        let cid_cap = client.call_tool("capture_frame", .Some(move args_obj))?
+                        match wait_response(mut child, mut client, cid_cap)? {
+                            .Some(resp) => match resp {
+                                .CallTool { outcome } => match outcome {
+                                    .Complete { result } => {
+                                        if result.content.len() == 2u64 && result.structured is .Some(_) {
+                                            match result.content[0u64] {
+                                                .Image { data_base64, mime_type } => {
+                                                    if mime_type == "image/png" {
+                                                        let decoded = try {
+                                                            std.enc.base64_decode_vec(data_base64, .Standard)?
+                                                        } catch {
+                                                            std.Malformed { .. } => Vec.new<u8>(),
+                                                        }
+                                                        decoded.len() > 8u64
+                                                            && decoded[0u64] == 137u8
+                                                            && decoded[1u64] == 80u8
+                                                            && decoded[2u64] == 78u8
+                                                            && decoded[3u64] == 71u8
+                                                    } else {
+                                                        false
+                                                    }
+                                                }
+                                                _ => false,
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    _ => false,
+                                },
+                                _ => false,
+                            },
+                            .None => false,
+                        }
+                    }
+                    .None => false,
+                }
+
+                let cid_res = client.read_resource(resource_uri)?
+                let res_ok = match wait_response(mut child, mut client, cid_res)? {
+                    .Some(resp) => match resp {
+                        .ReadResource { result } => result.contents.len() == 1u64,
+                        _ => false,
+                    },
+                    .None => false,
+                }
+
+                let cid_bad = client.call_tool("patch")?
+                let bad_ok = wait_error(mut child, mut client, cid_bad)?
+
+                let stderr_clean: bool = match child.stderr_tail() {
+                    .Some(err_txt) => !err_txt.contains("VUID-") && !err_txt.contains("SYNC-HAZARD"),
+                    .None => true,
+                }
+
+                tools_ok && step_ok && cap_ok && res_ok && bad_ok && stderr_clean
+            }
+        } catch {
+            mcp.client.Error { .. } => false,
+        }
+        let _ = child.close(mut client)
+        inner_ok
+    } catch {
+        mcp.client.Error { .. } => false,
+    }
+    ok
+}
+
+test "rome.mcp: live mcp.process.connect against release/rome_mini_dev and release/rome_demo_dev (skips if unbuilt; checks stderr)" {
+    let ok_mini: bool = true
+    let ok_demo: bool = true
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs } {
+        if std.sys.Fs.exists("release/rome_mini_dev")? {
+            ok_mini = check_mcp_binary(
+                "release/rome_mini_dev",
+                9u64,
+                "step_input",
+                "{\"keys\":\"D\",\"steps\":4}",
+                "{}",
+                "rome://mini/schema",
+            )
+        }
+        if std.sys.Fs.exists("release/rome_demo_dev")? {
+            ok_demo = check_mcp_binary(
+                "release/rome_demo_dev",
+                10u64,
+                "step",
+                "{\"steps\":2}",
+                "{\"camera_x\":-8064.0,\"camera_y\":-8064.0,\"half_height\":240.0}",
+                "rome://demo/schema",
+            )
+        }
+    }
+    assert ok_mini
+    assert ok_demo
+}

@@ -5,6 +5,30 @@ priv fn guarded_idle_tick(mut s: AgentSession) -> u64 {
     s.step_idle_tick(DEFAULT_DT_NS)
 }
 
+priv fn call_demo_mcp(
+    mut s: AgentSession,
+    surf: rome.host.SurfaceHandle,
+    name: str,
+    args_json: str,
+) -> (bool, str) needs { std.tasks.Tasks, rome.host.Gfx, std.sys.Fs } {
+    match s.handle_mcp(surf, rome.mcp.Request.Tool { name: name.clone(), arguments_raw: args_json.clone() }) {
+        .Tool(tr) => match tr {
+            .Json(val) => (true, val.as_str().to_owned()),
+            .JsonRaw(j) => (true, j),
+            .FramePng { stats, png_bytes } => {
+                assert png_bytes.len() > 8u64
+                assert png_bytes[0u64] == 137u8
+                assert png_bytes[1u64] == 80u8
+                assert png_bytes[2u64] == 78u8
+                assert png_bytes[3u64] == 71u8
+                (true, stats.as_str().to_owned())
+            }
+            .Err(msg) => (false, msg),
+        },
+        .Resource(_) => (false, "unexpected resource reply"),
+    }
+}
+
 test "phase3 zero idle cost: normal tick executes 0 picking and allocates 0 bytes / 0 copies" {
     let s = AgentSession.new_scaled(4u32, 100u32, 2048u32)?
     let _ = s.step_idle_tick(DEFAULT_DT_NS)
@@ -13,83 +37,104 @@ test "phase3 zero idle cost: normal tick executes 0 picking and allocates 0 byte
     assert s.feedback.is_empty()
 }
 
-test "phase3 pure read-only stdio agent workflow: inspect, 2km BVH click, empty click, step with InputLog, diff, verify, snapshot/restore" {
-    let s = AgentSession.new_scaled(4u32, 200u32, 2048u32)?
+test "phase3+A MCP agent workflow: inspect, 2km BVH click, empty click, step with InputLog, diff, verify, snapshot/restore, schema resource" {
+    let dummy_surf = rome.host.SurfaceHandle { raw: 0u64 }
+    let r_inspect: str = ""
+    let r_fb1: str = ""
+    let r_fb2: str = ""
+    let r_ver0: str = ""
+    let r_step: str = ""
+    let r_diff: str = ""
+    let r_ver3: str = ""
+    let r_res0: str = ""
+    let r_res1: str = ""
+    let r_patch_ok: bool = true
+    let r_schema: str = ""
+    let snap1_hash: u64 = 0u64
+    let final_hash: u64 = 0u64
 
-    let reqs: str = ""
-    // 1. Inspect world + read-only compiler-generated ComponentSchema tables
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"inspect\",\"params\":{}}\n")
-    // 2. Click a 2km long-range BVH static landmark in Sector 0 downtown (-8064, -8064)
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"pick_click\",\"params\":{\"origin_x\":-9000.0,\"origin_y\":-8050.0,\"dir_x\":1.0,\"dir_y\":0.05,\"max_dist\":4000.0,\"screen_x\":640,\"screen_y\":360,\"note\":\"check landmark collision\"}}\n")
-    // 3. Click empty world space (verifies Option<Entity>.None + world point feedback, zero screenshots!)
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"pick_click\",\"params\":{\"origin_x\":20000.0,\"origin_y\":20000.0,\"dir_x\":1.0,\"dir_y\":0.0,\"max_dist\":500.0,\"screen_x\":100,\"screen_y\":100,\"note\":\"spawn point here\"}}\n")
-    // 4 & 5. Drain both PickFeedbackEvents via `feedback_next`
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"feedback_next\",\"params\":{}}\n")
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"feedback_next\",\"params\":{}}\n")
-    // 6. Verify clean baseline at tick 0 against snapshot 0 (Level 1 + Level 2 MUST pass 100%!)
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"verify\",\"params\":{\"window_ticks\":3,\"compare_snapshot_id\":0,\"pos_tol\":0.001}}\n")
-    // 7. Step 3 ticks with recorded InputLog, then inspect O(changed) `all_dirty`-filtered diff!
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"step\",\"params\":{\"steps\":3,\"dt_ns\":16666667}}\n")
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"diff\",\"params\":{}}\n")
-    // 9. Take binary snapshot #1 at tick 3
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"snapshot\",\"params\":{}}\n")
-    // 10. Verify tick 3 against tick 0 baseline using recorded InputLog: Level 1 bit-identical, Level 2 honestly detects drift!
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"verify\",\"params\":{\"window_ticks\":3,\"compare_snapshot_id\":0,\"pos_tol\":0.001}}\n")
-    // 11. Restore snapshot 0 (back to tick 0 bit-identically!), then restore snapshot 1 (back to tick 3!)
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"restore\",\"params\":{\"snapshot_id\":0}}\n")
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"restore\",\"params\":{\"snapshot_id\":1}}\n")
-    // 13. Confirm removed editor RPC (`patch`) is cleanly rejected as method not found (-32601)!
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"patch\",\"params\":{}}\n")
-
-    let out_text: str = ""
-    let handled: u64 = 0u64
-    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
-        std.sys.Stdio.Capture.feed_text(reqs)
-        handled = rome.agent.serve_stdio_ndjson() { req =>
-            s.handle_rpc(req)
-        }?
-        out_text = std.sys.Stdio.Capture.stdout_text()?
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            let s = AgentSession.new_scaled(4u32, 200u32, 2048u32)?
+            let (_, ri) = call_demo_mcp(mut s, dummy_surf, "inspect", "{}")
+            r_inspect = ri
+            let _ = call_demo_mcp(
+                mut s,
+                dummy_surf,
+                "pick_click",
+                "{\"origin_x\":-9000.0,\"origin_y\":-8050.0,\"dir_x\":1.0,\"dir_y\":0.05,\"max_dist\":4000.0,\"screen_x\":640,\"screen_y\":360,\"note\":\"check landmark collision\"}",
+            )
+            let _ = call_demo_mcp(
+                mut s,
+                dummy_surf,
+                "pick_click",
+                "{\"origin_x\":20000.0,\"origin_y\":20000.0,\"dir_x\":1.0,\"dir_y\":0.0,\"max_dist\":500.0,\"screen_x\":100,\"screen_y\":100,\"note\":\"spawn point here\"}",
+            )
+            let (_, f1) = call_demo_mcp(mut s, dummy_surf, "feedback_next", "{}")
+            r_fb1 = f1
+            let (_, f2) = call_demo_mcp(mut s, dummy_surf, "feedback_next", "{}")
+            r_fb2 = f2
+            let (_, v0) = call_demo_mcp(
+                mut s,
+                dummy_surf,
+                "verify",
+                "{\"window_ticks\":3,\"compare_snapshot_id\":0,\"pos_tol\":0.001}",
+            )
+            r_ver0 = v0
+            let (_, st) = call_demo_mcp(mut s, dummy_surf, "step", "{\"steps\":3,\"dt_ns\":16666667}")
+            r_step = st
+            let (_, df) = call_demo_mcp(mut s, dummy_surf, "diff", "{}")
+            r_diff = df
+            let _ = call_demo_mcp(mut s, dummy_surf, "snapshot", "{}")
+            let (_, v3) = call_demo_mcp(
+                mut s,
+                dummy_surf,
+                "verify",
+                "{\"window_ticks\":3,\"compare_snapshot_id\":0,\"pos_tol\":0.001}",
+            )
+            r_ver3 = v3
+            let (_, rs0) = call_demo_mcp(mut s, dummy_surf, "restore", "{\"snapshot_id\":0}")
+            r_res0 = rs0
+            let (_, rs1) = call_demo_mcp(mut s, dummy_surf, "restore", "{\"snapshot_id\":1}")
+            r_res1 = rs1
+            let (pok, _) = call_demo_mcp(mut s, dummy_surf, "patch", "{}")
+            r_patch_ok = pok
+            match s.handle_mcp(dummy_surf, rome.mcp.Request.Resource { uri: "rome://demo/schema" }) {
+                .Resource(rr) => match rr {
+                    .Text { mime_type, text } => {
+                        assert mime_type == "application/json"
+                        r_schema = text
+                    }
+                    .NotFound(_) => assert false,
+                },
+                .Tool(_) => assert false,
+            }
+            snap1_hash = s.snapshots[1u64].world_hash
+            final_hash = s.world.world_hash(s.clock)
+        }
     }
 
-    assert handled == 13u64
-    let lines = out_text.lines()
-    assert lines.len() == 13u64
-
-    // 1) Inspect exposed compiler-generated `OpenStaticRow` & `OpenDynamicRow` schemas!
-    assert lines[0u64].contains("demo.game.OpenStaticRow")
-    assert lines[0u64].contains("demo.game.OpenDynamicRow")
-
-    // 4) First PickFeedbackEvent hit a 2km BVH static landmark (and contains NO screenshot_path!).
-    assert lines[3u64].contains("\"human_note\":\"check landmark collision\"")
-    assert lines[3u64].contains("\"table_id\":0")
-    assert !lines[3u64].contains("screenshot_path")
-
-    // 5) Second PickFeedbackEvent was an empty world-space click (`hit_entity: null`).
-    assert lines[4u64].contains("\"human_note\":\"spawn point here\"")
-    assert lines[4u64].contains("\"hit_entity\":null")
-
-    // 6) Verify at clean baseline passes BOTH Level 1 & Level 2!
-    assert lines[5u64].contains("\"ok\":true")
-    assert lines[5u64].contains("\"bit_identical\":true")
-    assert lines[5u64].contains("\"invariants_ok\":true")
-    assert lines[5u64].contains("\"budget_ok\":true")
-
-    // 7 & 8) Step recorded 3 ticks into `InputLog` and `diff` filtered `all_dirty` dynamics cleanly!
-    assert lines[6u64].contains("\"recorded_input_ticks\":3")
-    assert lines[7u64].contains("\"all_dirty_filtered\":true")
-
-    // 10) Verify at tick 3 replayed recorded InputLog (`used_recorded_input_log: true`) and detected drift vs tick 0!
-    assert lines[9u64].contains("\"used_recorded_input_log\":true")
-    assert lines[9u64].contains("\"bit_identical\":true")
-    assert lines[9u64].contains("\"drift_within_tolerance\":false")
-
-    // 11 & 12) Restore brought tick back to 0 then back to 3 matching snapshot 1's exact world_hash!
-    assert lines[10u64].contains("\"tick\":0")
-    assert lines[11u64].contains("\"tick\":3")
-    assert s.world.world_hash(s.clock) == s.snapshots[1u64].world_hash
-
-    // 13) Editor `patch` RPC is gone (`-32601` method not found)!
-    assert lines[12u64].contains("-32601")
+    assert r_inspect.contains("demo.game.OpenStaticRow")
+    assert r_inspect.contains("demo.game.OpenDynamicRow")
+    assert r_schema.contains("demo.game.OpenStaticRow")
+    assert r_fb1.contains("\"human_note\":\"check landmark collision\"")
+    assert r_fb1.contains("\"table_id\":0")
+    assert !r_fb1.contains("screenshot_path")
+    assert r_fb2.contains("\"human_note\":\"spawn point here\"")
+    assert r_fb2.contains("\"hit_entity\":null")
+    assert r_ver0.contains("\"ok\":true")
+    assert r_ver0.contains("\"bit_identical\":true")
+    assert r_ver0.contains("\"invariants_ok\":true")
+    assert r_ver0.contains("\"budget_ok\":true")
+    assert r_step.contains("\"recorded_input_ticks\":3")
+    assert r_diff.contains("\"all_dirty_filtered\":true")
+    assert r_ver3.contains("\"used_recorded_input_log\":true")
+    assert r_ver3.contains("\"bit_identical\":true")
+    assert r_ver3.contains("\"drift_within_tolerance\":false")
+    assert r_res0.contains("\"tick\":0")
+    assert r_res1.contains("\"tick\":3")
+    assert final_hash == snap1_hash
+    assert !r_patch_ok
 }
 
 test "phase3 164k open_world_v1 binary snapshot and restore preserves exact world_hash" {
@@ -115,30 +160,24 @@ test "phase3 164k open_world_v1 binary snapshot and restore preserves exact worl
 }
 
 test "phase3 snapshot ring caps memory at MAX_SNAPSHOTS and restore rejects corrupted world_hash" {
+    let dummy_surf = rome.host.SurfaceHandle { raw: 0u64 }
     let s = AgentSession.new_scaled(2u32, 32u32, 128u32)?
     let base_hash = s.snapshots[0u64].world_hash
 
-    // Take 20 snapshots across advancing ticks: total count must stay capped at MAX_SNAPSHOTS
-    // while slot 0 remains the untouched tick-0 baseline.
-    let reqs: str = ""
-    for i in 0u64..20u64 {
-        let step_id = i * 2u64 + 1u64
-        let snap_id = i * 2u64 + 2u64
-        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":${step_id},\"method\":\"step\",\"params\":{\"steps\":1}}\n")
-        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":${snap_id},\"method\":\"snapshot\",\"params\":{}}\n")
-    }
-    provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
-        std.sys.Stdio.Capture.feed_text(reqs)
-        let handled = rome.agent.serve_stdio_ndjson() { req =>
-            s.handle_rpc(req)
-        }?
-        assert handled == 40u64
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            for _i in 0u64..20u64 {
+                let (ok_s, _) = call_demo_mcp(mut s, dummy_surf, "step", "{\"steps\":1}")
+                assert ok_s
+                let (ok_n, _) = call_demo_mcp(mut s, dummy_surf, "snapshot", "{}")
+                assert ok_n
+            }
+        }
     }
     assert s.snapshots.len() == MAX_SNAPSHOTS
     assert s.snapshots[0u64].tick == 0u64
     assert s.snapshots[0u64].world_hash == base_hash
 
-    // Corrupting the header's stored world_hash (bytes 16..24) must fail restore with Malformed!
     let bad = s.snapshots[0u64].clone()
     bad.bytes[16u64] = bad.bytes[16u64] ^ 0xFFu8
     let rejected: bool = try {
@@ -158,32 +197,36 @@ test "phase3 snapshot ring caps memory at MAX_SNAPSHOTS and restore rejects corr
     assert rejected
 }
 
-test "phase4.4 demo_dev DDA ray pick, 2D pick_point, and Offscreen Vulkan capture_frame with zero GLFW" {
-    let reqs: str = ""
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"pick_point\",\"params\":{\"world_x\":-8064.0,\"world_y\":-8064.0,\"radius\":64.0,\"note\":\"downtown inspect\"}}\n")
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"capture_frame\",\"params\":{\"camera_x\":-8064.0,\"camera_y\":-8064.0,\"half_height\":200.0}}\n")
-
-    let out_text: str = ""
-    let handled: u64 = 0u64
-    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.tasks.PoolTasks, rome.host.GfxSys } {
+test "phase4.4+A demo_dev DDA ray pick, 2D pick_point, and Offscreen Vulkan MCP capture_frame with zero GLFW" {
+    let r_pick: str = ""
+    let r_cap: str = ""
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, rome.host.GfxSys } {
         provide { rome.host.NativeGfx } {
             let session = AgentSession.new_scaled(4u32, 200u32, 2048u32)?
             let surf = rome.host.Gfx.open_offscreen(session.off_width, session.off_height)?
             session.r2d.attach_gpu(surf)?
-            std.sys.Stdio.Capture.feed_text(reqs)
-            handled = rome.agent.serve_stdio_ndjson() { req =>
-                session.handle_rpc_gfx(surf, req)
-            }?
-            out_text = std.sys.Stdio.Capture.stdout_text()?
+            let (ok_p, rp) = call_demo_mcp(
+                mut session,
+                surf,
+                "pick_point",
+                "{\"world_x\":-8064.0,\"world_y\":-8064.0,\"radius\":64.0,\"note\":\"downtown inspect\"}",
+            )
+            assert ok_p
+            r_pick = rp
+            let (ok_c, rc) = call_demo_mcp(
+                mut session,
+                surf,
+                "capture_frame",
+                "{\"camera_x\":-8064.0,\"camera_y\":-8064.0,\"half_height\":200.0}",
+            )
+            assert ok_c
+            r_cap = rc
             session.r2d.destroy(surf)
             rome.host.Gfx.close(surf)
         }
     }
-    assert handled == 2u64
-    let lines = out_text.lines()
-    assert lines.len() == 2u64
-    assert lines[0u64].contains("\"queued\":true")
-    assert lines[1u64].contains("\"cull_used_linear\":false")
-    assert !lines[1u64].contains("\"visible_instances\":0")
-    assert !lines[1u64].contains("\"non_bg_pixels\":0")
+    assert r_pick.contains("\"queued\":true")
+    assert r_cap.contains("\"cull_used_linear\":false")
+    assert !r_cap.contains("\"visible_instances\":0")
+    assert !r_cap.contains("\"non_bg_pixels\":0")
 }

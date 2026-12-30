@@ -24,7 +24,8 @@ flowchart TB
     end
 
     subgraph Tools["tools/* — إضافات تطوير اختيارية (تُنزع 100% عند الشحن)"]
-        Agent["tools/agent (rome.agent, caps: [])"]
+        Agent["tools/agent (rome.agent, caps: [] — image.png_encode + image.diff)"]
+        Mcp["tools/mcp (rome.mcp, caps: [.Stdio] — mcp + mcp.stdio الرسمية)"]
     end
 
     subgraph Engine["pkg/* — المحرك الخالص"]
@@ -38,10 +39,13 @@ flowchart TB
     Demo --> Sim
     Demo --> R2D
     Demo --> Agent
+    Demo --> Mcp
     Mini --> Core
     Mini --> Sim
     Mini --> R2D
     Mini --> Agent
+    Mini --> Mcp
+    Mcp --> Agent
     Stress --> Core
     Stress --> R2D
     Agent --> Core
@@ -60,7 +64,8 @@ rome/
 │   ├── host/                    # rome.host (الوحيدة بـ ffi) — platform/ · rhi/ · c/ · tests/
 │   └── render2d/                # rome.render2d (caps: []) — CircleRenderer2D · shaders2d.blood · shaders/2d/
 ├── tools/
-│   └── agent/                   # rome.agent (caps: []) — semantic/ · interactive/ · tests/
+│   ├── agent/                   # rome.agent (caps: []) — semantic/ · interactive/ · tests/ (تستخدم `image` الرسمية)
+│   └── mcp/                     # rome.mcp (caps: [.Stdio]) — خادم `mcp` + `mcp.stdio` الرسمي
 └── apps/
     ├── demo/                    # {core/, ship/, dev/} — عالم مفتوح 16 km × 16 km (164,000 كيان)
     ├── mini/                    # {core/, ship/, dev/} — لعبة مصغّرة ببث قطاعات وقتال
@@ -152,26 +157,24 @@ blood build rome.stress.main --release -o release/rome_stress
 - **نافذة حية:**
   - `./release/rome_demo` — `WASD` تحريك، عجلة الماوس/`Q`/`E`/`+`/`-` تكبير/تصغير، `Space` إيقاف مؤقت، `ESC` خروج.
   - `./release/rome_mini_game` — `WASD` حركة عبر القطاعات، ماوس + `LMB`/`Space` إطلاق، عجلة/`Q`/`E` تقريب، `ESC` خروج.
-- **تطوير ذاتي للوكيل بدون شاشة (`NDJSON JSON-RPC 2.0` عبر `stdio`):**
+- **تطوير ذاتي للوكيل بدون شاشة (`MCP` عبر `stdio`):**
+  يتحدث كل من `release/rome_mini_dev` (`9` أدوات + موردَين) و`release/rome_demo_dev` (`10` أدوات + موردَين) بروتوكول **`MCP`** القياسي عبر `stdio` ويعيد صوراً مضغوطة (`image/png` عبر `image.png_encode`) مع `structured` `PixelStats` JSON بلا `DISPLAY`/`WAYLAND_DISPLAY`.
 ```sh
-printf '{"jsonrpc":"2.0","id":1,"method":"capture_frame","params":{"camera_x":-8064.0,"camera_y":-8064.0,"half_height":240.0}}\n' \
-  | env -u DISPLAY -u WAYLAND_DISPLAY ./release/rome_demo_dev
-
-printf '{"jsonrpc":"2.0","id":1,"method":"capture_frame","params":{}}\n' \
+printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"probe","version":"0.1"}}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"capture_frame","arguments":{}}}\n' \
   | env -u DISPLAY -u WAYLAND_DISPLAY ./release/rome_mini_dev
 ```
-*(يدعم `rome_mini_dev` أيضاً أوامر: `inspect`, `step_input`, `overlay`, `set_zoom`, `pick_point`, `bench_ticks`, `verify_replay`, `reset`.)*
+*(اختبار `mcp.process.connect` داخل `tools/mcp` يختبر `release/rome_*_dev` عند وجودها ويتخطّى بأمان بعد استنساخ جديد. حزم `pkg/*` و`apps/*/ship` بلا أي تبعيات حزم Blood خارجية؛ `package.lock` تخصّ `tools/*` فقط.)*
 
 ---
 
 ## الحالة الحالية وما لم يُبنَ بعد
 
-- **مكتمل (`dc0931d` + ترقية محلية إلى `Blood 0.0.27`):** `v0.1` + إعادة تنظيم المساحة وفصل `2d/3d` + تطهير `pkg/host` كجسر `Vulkan 1.3` صرف + `pkg/render2d` + ترقية إلى `Blood 0.0.27` (`#b574eb11`) مع اجتياز **`70/70` اختباراً** (debug مع `ROME_VK_VALIDATION=1` و`ROME_VK_SYNC_VALIDATION=1`، و`--release`) وتطابق بتّي في `pixel_hash` بلا شاشة.
-- **الخطوات القادمة (راجع [ROADMAP.md](./ROADMAP.md)):**
-  - الخطوة `2`: `Textures + Bindless + RenderTargets` في `pkg/host` وتوسيع `pkg/render2d` عند وجود مستهلك حي.
-  - الخطوة `3`: قياس `pkg/sim/3d` + `Frustum3D` + تأسيس `pkg/render3d` (`Mega-Buffer` + `Camera3D` بـ `Reverse-Z`).
-  - الخطوة `4`: `pkg/assets` (`glTF` + `mmap` + `LRU`) + `Shadow Map`.
-  - الخطوة `5` (عند الحاجة الفعلية): `pkg/physics3d`، `pkg/audio`، `Animation/Skinning`.
+- **مكتمل (`v0.1` `b7c6d91` + المرحلة `A` `v0.2`):** جسر `Vulkan 1.3` صرف في `pkg/host` + `pkg/render2d` + فصل `2d/3d` + `apps/stress` + `Blood 0.0.27` (`#b574eb11`) + `tools/mcp` (`mcp`/`mcp.stdio`/`image.png_encode`/`image.diff`) مع اجتياز **`71/71` اختباراً**.
+- **المراحل القادمة (راجع [ROADMAP.md](./ROADMAP.md)):**
+  - المرحلة `B` (`v0.3`): خامة `RGBA8` واحدة + `Sampler` + `Quad` + `RenderTarget` واحد في `pkg/host` + `pkg/render2d` (`image.decode`).
+  - المرحلة `C` (`v0.4`): `pkg/render3d` فوق `math` الرسمية (`perspective_infinite_reverse_rh`, `look_to_rh`, `DMat4`/`DQuat`) + `Mega-Buffer` + قياس `pkg/sim/3d`.
+  - المرحلة `D` (`v0.5`): محمّل `glTF` (`.glb`) مباشر في الذاكرة (`image.decode`) + `Shadow Map` (وتأجيل `mmap`/`LRU`/`Slab` حتى تكبر الأصول فعلياً).
+  - المرحلة `E`: `pkg/physics3d` (تقييم `R3DIANCE/blood-physics` أولاً)، `pkg/audio` (`audio.sfx`)، `Animation/Skinning`، `GPU Compute Culling`، `DrawIndirect`.
 
 ---
 

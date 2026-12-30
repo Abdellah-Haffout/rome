@@ -99,7 +99,6 @@ pub struct AgentSession {
     pub scratch_u32: Vec<u32>,
     pub r2d: rome.render2d.CircleRenderer2D,
     pub rgba_buf: Vec<u8>,
-    pub png_buf: Vec<u8>,
     pub off_width: u32,
     pub off_height: u32,
     pub last_energy: f32,
@@ -178,7 +177,6 @@ pub fn AgentSession.new_scaled(
         scratch_u32: Vec.filled<u32>(max_rows, 0u32),
         r2d: rome.render2d.CircleRenderer2D.detached(rome.render2d.MAX_INSTANCES),
         rgba_buf: Vec.filled<u8>((DEMO_OFF_WIDTH * DEMO_OFF_HEIGHT * 4u32).to_u64(), 0u8),
-        png_buf: Vec.with_capacity<u8>((DEMO_OFF_WIDTH * DEMO_OFF_HEIGHT * 4u32).to_u64() + 8192u64),
         off_width: DEMO_OFF_WIDTH,
         off_height: DEMO_OFF_HEIGHT,
         last_energy: 0.0f32,
@@ -587,8 +585,7 @@ pub fn AgentSession.capture_frame(
     cam_x: f64,
     cam_y: f64,
     half_h: f32,
-    out_path: str,
-) -> DemoCaptureResult needs { rome.host.Gfx, std.sys.Fs } fails { rome.host.Error, std.sys.IoError } {
+) -> DemoCaptureResult needs { rome.host.Gfx } fails { rome.host.Error } {
     let hh: f32 = std.f32.min(std.f32.max(half_h, 24.0f32), 9500.0f32)
     let aspect: f32 = s.off_width.to_f32() / s.off_height.to_f32()
     let half_w: f32 = hh * aspect
@@ -613,23 +610,14 @@ pub fn AgentSession.capture_frame(
     let bg_b: u8 = if byte_len >= 4u64 { raw[2u64] } else { 0u8 }
     let stats = rome.agent.analyze_rgba(raw, s.off_width, s.off_height, bg_r, bg_g, bg_b, 10u8)
 
-    let png_len: u64 = 0u64
-    let saved: str = ""
-    if !out_path.is_empty() {
-        if rome.agent.encode_rgba_png(raw, s.off_width, s.off_height, mut s.png_buf) {
-            png_len = s.png_buf.len()
-            std.sys.Fs.write_atomic(out_path, s.png_buf.view_of())?
-            saved = out_path.clone()
-        }
-    }
     DemoCaptureResult {
         tick: s.clock.tick,
         world_hash: s.world.world_hash(s.clock),
         visible_instances: vis_count,
         cull_used_linear: used_lin,
         render_us,
-        png_bytes: png_len,
-        saved_path: saved,
+        png_bytes: 0u64,
+        saved_path: "",
         stats,
     }
 }

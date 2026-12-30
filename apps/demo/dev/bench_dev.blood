@@ -45,7 +45,6 @@ priv fn panic_fallback() -> AgentSession {
         n_dynamics: 1u32,
         r2d: rome.render2d.CircleRenderer2D.detached(1u64),
         rgba_buf: Vec.new<u8>(),
-        png_buf: Vec.new<u8>(),
         off_width: 64u32,
         off_height: 64u32,
     }

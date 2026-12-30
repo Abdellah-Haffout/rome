@@ -10,5 +10,6 @@ Package {
         Dep { name: "rome.render2d", caps: [] }
         Dep { name: "demo.game", caps: [] }
         Dep { name: "rome.agent", caps: [] }
+        Dep { name: "rome.mcp", caps: [.Stdio] }
     ]
 }

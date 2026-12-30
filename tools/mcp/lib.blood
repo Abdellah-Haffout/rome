@@ -1,0 +1,279 @@
+namespace rome.mcp
+
+// ============================================================================
+// Thin, Reusable MCP Server Adapter (`tools/mcp`, `caps: [.Stdio]`)
+// - Pure `stdio` transport over official `mcp` + `mcp.stdio` (NO HTTP/TLS/OAuth)
+// - Encodes typed replies directly via `mcp.JsonValue.from_typed` (no re-parse!)
+// - Uses `rome.agent`'s official `image.png_encode` wrapper (single owner)
+// - Keeps `tools/agent` pure (`caps: []`) and `pkg/*` + `apps/*/ship` isolated
+// ============================================================================
+
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str,
+    pub input_schema_json: str,
+    pub read_only: bool,
+}
+
+pub struct ResourceSpec {
+    pub uri: str,
+    pub name: str,
+    pub description: str,
+    pub mime_type: str,
+}
+
+pub enum Request {
+    Tool { name: str, arguments_raw: str },
+    Resource { uri: str },
+}
+
+pub enum ToolReply {
+    Json(mcp.JsonValue),
+    JsonRaw(str),
+    FramePng { stats: mcp.JsonValue, png_bytes: Vec<u8> },
+    Err(str),
+}
+
+pub enum ResourceReply {
+    Text { mime_type: str, text: str },
+    NotFound(str),
+}
+
+pub enum Reply {
+    Tool(ToolReply),
+    Resource(ResourceReply),
+}
+
+pub enum Error {
+    Mcp(mcp.Error),
+    Stdio(mcp.stdio.Error),
+}
+
+/// Encodes a typed value once into `ToolReply.Json` (zero re-parse; loud error on failure).
+pub fn reply_json<T: std.Json>(value: T) -> Reply {
+    let tr: ToolReply = try {
+        ToolReply.Json(mcp.JsonValue.from_typed(value)?)
+    } catch {
+        mcp.Error { message, .. } => ToolReply.Err("json encode failed: ${message}"),
+    }
+    Reply.Tool(move tr)
+}
+
+/// Encodes typed frame stats once alongside compressed PNG bytes into `ToolReply.FramePng`.
+pub fn reply_frame_png<T: std.Json>(value: T, move png_bytes: Vec<u8>) -> Reply {
+    let tr: ToolReply = try {
+        ToolReply.FramePng {
+            stats: mcp.JsonValue.from_typed(value)?,
+            png_bytes,
+        }
+    } catch {
+        mcp.Error { message, .. } => ToolReply.Err("json encode failed: ${message}"),
+    }
+    Reply.Tool(move tr)
+}
+
+/// Builds a `Tool.Result` directly from an already-validated `mcp.JsonValue` (no re-parse).
+priv fn result_from_value(move val: mcp.JsonValue) -> mcp.Tool.Result {
+    let text: str = val.as_str().to_owned()
+    mcp.Tool.Result {
+        content: [mcp.Content.Text { text }],
+        structured: .Some(move val),
+        status: .Ok,
+    }
+}
+
+/// Builds a `Tool.Result` embedding a base64 PNG `Image` plus `Text`/`structured` stats value.
+priv fn result_from_frame_png(move stats: mcp.JsonValue, png_bytes: [u8]) -> mcp.Tool.Result {
+    let b64: str = std.enc.base64_str(png_bytes, .Standard)
+    let text: str = stats.as_str().to_owned()
+    mcp.Tool.Result {
+        content: [
+            mcp.Content.Image { data_base64: b64, mime_type: "image/png" },
+            mcp.Content.Text { text },
+        ],
+        structured: .Some(move stats),
+        status: .Ok,
+    }
+}
+
+/// Converts a `ToolReply` into an `mcp.Tool.Result` with loud error reporting.
+priv fn into_mcp_tool_result(move reply: ToolReply) -> mcp.Tool.Result {
+    match reply {
+        .Json(val) => result_from_value(move val),
+        .JsonRaw(raw) => try {
+            result_from_value(mcp.JsonValue.parse(raw)?)
+        } catch {
+            mcp.Error { message, .. } => mcp.Tool.Result.error("invalid json reply: ${message}"),
+        },
+        .FramePng { stats, png_bytes } => {
+            if png_bytes.is_empty() {
+                result_from_value(move stats)
+            } else {
+                result_from_frame_png(move stats, png_bytes.view_of())
+            }
+        }
+        .Err(msg) => mcp.Tool.Result.error(msg),
+    }
+}
+
+/// Constructs an `mcp.Session` from declarative tool/resource specs.
+/// Supports both `2025-11-25` handshake clients and `2026-07-28` modern clients via `mcp.Session`.
+pub fn build_session(
+    name: str,
+    version: str,
+    instructions: str,
+    tool_specs: [ToolSpec],
+    resource_specs: [ResourceSpec],
+) -> mcp.Session fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = Vec.with_capacity<mcp.Tool>(tool_specs.len())
+    for ts in tool_specs {
+        let schema = mcp.Schema.parse(ts.input_schema_json)?
+        let t = mcp.Tool.new(ts.name.clone(), ts.description.clone(), move schema)
+        if ts.read_only {
+            t = t.with_annotations(mcp.Tool.Annotations {
+                read_only_hint: .Some(true),
+                destructive_hint: .Some(false),
+                idempotent_hint: .Some(true),
+            })
+        }
+        tools.push(move t)
+    }
+
+    let resources_src: mcp.Resource.Source = if resource_specs.is_empty() {
+        .Disabled
+    } else {
+        let items: Vec<mcp.Resource> = Vec.with_capacity<mcp.Resource>(resource_specs.len())
+        for rs in resource_specs {
+            items.push(mcp.Resource {
+                uri: rs.uri.clone(),
+                name: rs.name.clone(),
+                description: .Some(rs.description.clone()),
+                mime_type: .Some(rs.mime_type.clone()),
+            })
+        }
+        .Static { items }
+    }
+
+    let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+        tools,
+        resources: resources_src,
+        prompts: .Disabled,
+    })?
+
+    let config = mcp.Session.Config.new(name.clone(), version.clone())
+    if !instructions.is_empty() {
+        config.instructions = .Some(instructions.clone())
+    }
+    mcp.Session.new(move config, move catalog)?
+}
+
+/// Dispatches one `mcp.Event` against the caller's handler closure.
+pub fn dispatch_event(
+    mut session: mcp.Session,
+    ev: mcp.Event,
+    dispatch: |Request| -> Reply,
+) {
+    match ev {
+        .Initialized { .. } => {}
+        .CallTool { call } => {
+            let reply = dispatch(Request.Tool {
+                name: call.name.clone(),
+                arguments_raw: call.arguments_raw.clone(),
+            })
+            let res: mcp.Tool.Result = match reply {
+                .Tool(tr) => into_mcp_tool_result(move tr),
+                .Resource(_) => mcp.Tool.Result.error("internal handler mismatch: expected ToolReply"),
+            }
+            let _ = session.reply_tool(call.id, move res)
+        }
+        .ReadResource { request } => {
+            let uri_copy: str = request.uri.clone()
+            let reply = dispatch(Request.Resource { uri: request.uri.clone() })
+            match reply {
+                .Resource(rr) => {
+                    match rr {
+                        .Text { mime_type, text } => {
+                            let contents: Vec<mcp.Resource.Contents> = [
+                                mcp.Resource.Contents.Text {
+                                    uri: uri_copy.clone(),
+                                    mime_type: .Some(mime_type),
+                                    text,
+                                },
+                            ]
+                            try {
+                                let _ = session.reply_resource_contents(request.id, move contents)?
+                            } catch {
+                                mcp.Error { message, .. } => {
+                                    let _ = session.reply_error(request.id, jsonrpc.RpcError.internal_error(message))
+                                }
+                            }
+                        }
+                        .NotFound(msg) => {
+                            let _ = session.reply_error(request.id, mcp.resource_not_found(uri_copy, msg))
+                        }
+                    }
+                }
+                .Tool(_) => {
+                    let _ = session.reply_error(
+                        request.id,
+                        jsonrpc.RpcError.internal_error("internal handler mismatch: expected ResourceReply"),
+                    )
+                }
+            }
+        }
+        .ListResources { request } => {
+            let _ = session.reply_error(request.id, jsonrpc.RpcError.method_not_found())
+        }
+        .ListPrompts { request } => {
+            let _ = session.reply_error(request.id, jsonrpc.RpcError.method_not_found())
+        }
+        .GetPrompt { request } => {
+            let _ = session.reply_error(request.id, jsonrpc.RpcError.method_not_found())
+        }
+        .Request { request } => {
+            let _ = session.reply_error(request.id, jsonrpc.RpcError.method_not_found())
+        }
+        .Cancelled { .. } => {}
+        .LogLevelChanged { .. } => {}
+    }
+}
+
+/// Runs a synchronous MCP server over `std.sys.Stdio` until EOF or broken pipe.
+pub fn serve_stdio(
+    name: str,
+    version: str,
+    instructions: str,
+    tool_specs: [ToolSpec],
+    resource_specs: [ResourceSpec],
+    dispatch: |Request| -> Reply,
+) -> u64 needs { std.sys.Stdio } fails { Error } {
+    let session = try {
+        build_session(name, version, instructions, tool_specs, resource_specs)?
+    } catch {
+        mcp.Error { kind, message } => fail Error.Mcp(mcp.Error { kind, message }),
+    }
+    let runner = mcp.stdio.Runner.new()
+    let handled: u64 = 0u64
+    loop {
+        let ev_opt: Option<mcp.Event> = try {
+            runner.next(mut session)?
+        } catch {
+            mcp.stdio.Error { kind, message } => fail Error.Stdio(mcp.stdio.Error { kind, message }),
+        }
+        match ev_opt {
+            .Some(ev) => {
+                dispatch_event(mut session, ev, dispatch)
+                handled = handled.wrapping_add(1u64)
+                let _flushed = try {
+                    runner.flush(mut session)?
+                } catch {
+                    mcp.stdio.Error { kind, message } => fail Error.Stdio(mcp.stdio.Error { kind, message }),
+                }
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    handled
+}

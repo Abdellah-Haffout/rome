@@ -1,0 +1,285 @@
+namespace rome.mini.dev
+
+// ============================================================================
+// MCP Server Wiring (`apps/mini/dev` — Headless Offscreen Vulkan + stdio MCP)
+// Direct typed calls into `Session` + compressed `image.png_encode` frames
+// ============================================================================
+
+pub fn mini_tool_specs() -> Vec<rome.mcp.ToolSpec> {
+    [
+        rome.mcp.ToolSpec {
+            name: "inspect",
+            description: "Inspect mini-game state, player pose, entity counts, hash, and table schemas.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+            read_only: true,
+        },
+        rome.mcp.ToolSpec {
+            name: "step_input",
+            description: "Inject VirtualInput (keys/mouse/buttons/scroll) and advance 1..2000 fixed ticks.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"keys\":{\"type\":\"string\"},\"fire\":{\"type\":\"boolean\"},\"mouse_buttons\":{\"type\":\"integer\"},\"mouse_ndc_x\":{\"type\":\"number\"},\"mouse_ndc_y\":{\"type\":\"number\"},\"mouse_dx\":{\"type\":\"number\"},\"mouse_dy\":{\"type\":\"number\"},\"cursor_locked\":{\"type\":\"boolean\"},\"scroll_y\":{\"type\":\"number\"},\"steps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":2000}}}",
+            read_only: false,
+        },
+        rome.mcp.ToolSpec {
+            name: "capture_frame",
+            description: "Render headless Offscreen Vulkan frame and return compressed PNG image + PixelStats.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"alpha\":{\"type\":\"number\"},\"out_path\":{\"type\":\"string\"}}}",
+            read_only: true,
+        },
+        rome.mcp.ToolSpec {
+            name: "overlay",
+            description: "Enable or disable the removable DebugOverlay markers.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\"}}}",
+            read_only: false,
+        },
+        rome.mcp.ToolSpec {
+            name: "set_zoom",
+            description: "Set camera half_height zoom level.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"half_height\":{\"type\":\"number\"}}}",
+            read_only: false,
+        },
+        rome.mcp.ToolSpec {
+            name: "pick_point",
+            description: "Pick nearest entity around an NDC screen coordinate.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"ndc_x\":{\"type\":\"number\"},\"ndc_y\":{\"type\":\"number\"},\"radius\":{\"type\":\"number\"}}}",
+            read_only: true,
+        },
+        rome.mcp.ToolSpec {
+            name: "bench_ticks",
+            description: "Benchmark N simulation + gather ticks with 0-alloc check.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"ticks\":{\"type\":\"integer\",\"minimum\":1},\"keys\":{\"type\":\"string\"},\"fire\":{\"type\":\"boolean\"}}}",
+            read_only: false,
+        },
+        rome.mcp.ToolSpec {
+            name: "verify_replay",
+            description: "Replay recorded InputLog from seed and verify 100% bit-identical world_hash.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+            read_only: true,
+        },
+        rome.mcp.ToolSpec {
+            name: "reset",
+            description: "Reset mini-game world and InputLog to a deterministic seed.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"seed\":{\"type\":\"integer\"}}}",
+            read_only: false,
+        },
+    ]
+}
+
+pub fn mini_resource_specs() -> Vec<rome.mcp.ResourceSpec> {
+    [
+        rome.mcp.ResourceSpec {
+            uri: "rome://mini/inspect",
+            name: "mini_inspect",
+            description: "Live mini-game snapshot (tick, hash, player pose, kills, crossings, tables).",
+            mime_type: "application/json",
+        },
+        rome.mcp.ResourceSpec {
+            uri: "rome://mini/schema",
+            name: "mini_schema",
+            description: "Reflected @deriver ComponentSchema definitions for mini-game tables.",
+            mime_type: "application/json",
+        },
+    ]
+}
+
+priv fn build_mini_tables(s: Session) -> Vec<rome.agent.TableSchema> {
+    let mf: Vec<rome.agent.FieldSchema> = Vec.new<rome.agent.FieldSchema>()
+    MonolithProxy.field_schemas(mut mf)
+    let cf: Vec<rome.agent.FieldSchema> = Vec.new<rome.agent.FieldSchema>()
+    ChaserProxy.field_schemas(mut cf)
+    let bf: Vec<rome.agent.FieldSchema> = Vec.new<rome.agent.FieldSchema>()
+    BoltProxy.field_schemas(mut bf)
+    [
+        rome.agent.TableSchema {
+            table_id: rome.mini.core.TABLE_OBSTACLES,
+            table_name: "obstacles",
+            row_type: MonolithProxy.type_name(),
+            live_count: s.world.obstacles.len(),
+            fields: mf,
+        },
+        rome.agent.TableSchema {
+            table_id: rome.mini.core.TABLE_CHASERS,
+            table_name: "chasers",
+            row_type: ChaserProxy.type_name(),
+            live_count: s.world.chasers.len(),
+            fields: cf,
+        },
+        rome.agent.TableSchema {
+            table_id: rome.mini.core.TABLE_PROJECTILES,
+            table_name: "projectiles",
+            row_type: BoltProxy.type_name(),
+            live_count: s.world.projectiles.len(),
+            fields: bf,
+        },
+    ]
+}
+
+priv fn build_mini_inspect(s: Session) -> InspectResult {
+    InspectResult {
+        seed: s.seed,
+        tick: s.world.clock.tick,
+        world_hash: s.world.world_hash(),
+        player_sx: s.world.player.sx,
+        player_sy: s.world.player.sy,
+        player_lx: s.world.player.lx,
+        player_ly: s.world.player.ly,
+        player_hp: s.world.player.hp,
+        kills: s.world.kills,
+        shots_fired: s.world.shots_fired,
+        sector_crossings: s.world.sector_crossings,
+        obstacles: s.world.obstacles.len(),
+        chasers: s.world.chasers.len(),
+        projectiles: s.world.projectiles.len(),
+        input_ticks: s.input_log.len(),
+        overlay_enabled: s.overlay.enabled,
+        cam_half_h: s.cam_half_h,
+        tables: build_mini_tables(s),
+    }
+}
+
+pub fn Session.handle_mcp(
+    mut s: Session,
+    surf: rome.host.SurfaceHandle,
+    req: rome.mcp.Request,
+) -> rome.mcp.Reply needs { rome.host.Gfx, std.sys.Fs } {
+    match req {
+        .Resource { uri } => {
+            if uri == "rome://mini/inspect" {
+                rome.mcp.Reply.Resource(rome.mcp.ResourceReply.Text {
+                    mime_type: "application/json",
+                    text: std.json.encode(build_mini_inspect(s)),
+                })
+            } else if uri == "rome://mini/schema" {
+                rome.mcp.Reply.Resource(rome.mcp.ResourceReply.Text {
+                    mime_type: "application/json",
+                    text: std.json.encode(build_mini_tables(s)),
+                })
+            } else {
+                rome.mcp.Reply.Resource(rome.mcp.ResourceReply.NotFound("unknown mini resource: ${uri}"))
+            }
+        }
+        .Tool { name, arguments_raw } => {
+            let p_bytes: [u8] = arguments_raw
+            let cur = std.json.Cursor.new(p_bytes)
+
+            if name == "inspect" {
+                return rome.mcp.reply_json(build_mini_inspect(s))
+            }
+
+            if name == "step_input" {
+                return try {
+                    let vi = parse_virtual_input(cur)?
+                    let steps: u64 = cur.i64_or("steps", 1i64)?.to_u64()
+                    let clamped: u64 = if steps == 0u64 { 1u64 } else if steps > 2000u64 { 2000u64 } else { steps }
+                    rome.mcp.reply_json(s.step_virtual_input(vi, clamped))
+                } catch {
+                    std.json.Bad { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("invalid step_input params")),
+                }
+            }
+
+            if name == "capture_frame" {
+                return try {
+                    let alpha: f32 = cur.f64_or("alpha", 1.0f64)?.to_f32()
+                    let out_path: str = if cur.get_field("out_path")? is .Some(pc) { pc.as_str()? } else { "" }
+                    let res = s.capture_frame(surf, alpha)?
+                    let t_e0 = std.perf.now_ns()
+                    let png_opt = rome.agent.encode_png_rgba_opt(s.rgba_buf.view_of(), s.width, s.height)
+                    let enc_us = (std.perf.now_ns() - t_e0) / 1000u64
+                    match png_opt {
+                        .Some(png_bytes) => {
+                            res.encode_us = enc_us
+                            res.png_bytes = png_bytes.len()
+                            if !out_path.is_empty() {
+                                std.sys.Fs.write_atomic(out_path, png_bytes.view_of())?
+                                res.saved_path = out_path.clone()
+                            }
+                            rome.mcp.reply_frame_png(res, move png_bytes)
+                        }
+                        .None => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("png encode failed")),
+                    }
+                } catch {
+                    std.json.Bad { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("invalid capture_frame params")),
+                    rome.host.Error.InitFailed {} => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("offscreen gpu init failed")),
+                    rome.host.Error.ResourceFailed {} => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("offscreen gpu resource failed")),
+                    rome.host.Error.PresentFailed { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("offscreen gpu render failed")),
+                    std.sys.IoError { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("failed to write png")),
+                }
+            }
+
+            if name == "overlay" {
+                return try {
+                    let en = cur.bool_or("enabled", !s.overlay.enabled)?
+                    s.overlay.enabled = en
+                    rome.mcp.reply_json(OverlayResult { enabled: s.overlay.enabled })
+                } catch {
+                    std.json.Bad { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("invalid overlay params")),
+                }
+            }
+
+            if name == "set_zoom" {
+                return try {
+                    let h = cur.f64_or("half_height", 32.0f64)?.to_f32()
+                    s.cam_half_h = std.f32.min(std.f32.max(h, MINI_CAM_MIN_H), MINI_CAM_MAX_H)
+                    rome.mcp.reply_json(ZoomResult { cam_half_h: s.cam_half_h })
+                } catch {
+                    std.json.Bad { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("invalid set_zoom params")),
+                }
+            }
+
+            if name == "pick_point" {
+                return try {
+                    let nx = cur.f64_or("ndc_x", 0.0f64)?.to_f32()
+                    let ny = cur.f64_or("ndc_y", 0.0f64)?.to_f32()
+                    let rad = cur.f64_or("radius", 3.0f64)?.to_f32()
+                    rome.mcp.reply_json(s.pick_point_ndc(nx, ny, rad))
+                } catch {
+                    std.json.Bad { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("invalid pick_point params")),
+                }
+            }
+
+            if name == "bench_ticks" {
+                return try {
+                    let ticks = cur.i64_or("ticks", 200i64)?.to_u64()
+                    let vi = parse_virtual_input(cur)?
+                    rome.mcp.reply_json(s.run_bench(ticks, vi))
+                } catch {
+                    std.json.Bad { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("invalid bench_ticks params")),
+                }
+            }
+
+            if name == "verify_replay" {
+                return try {
+                    rome.mcp.reply_json(s.verify_replay()?)
+                } catch {
+                    rome.core.TableError.InvalidTable { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("replay table error")),
+                    rome.core.TableError.RowOutOfBounds { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("replay table error")),
+                    rome.core.TableError.SpawnRejected { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("replay table error")),
+                    rome.core.TableError.RowCountMismatch { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("replay table error")),
+                    rome.core.InputLogError.TickCapReached { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("replay input log error")),
+                    rome.core.InputLogError.BufferFull { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("replay input log error")),
+                    rome.core.InputLogError.TickOutOfRange { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("replay input log error")),
+                    rome.core.InputLogError.CorruptHeader { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("replay input log error")),
+                }
+            }
+
+            if name == "reset" {
+                return rome.mcp.Reply.Tool(try {
+                    let new_seed = cur.i64_or("seed", s.seed.to_i64())?.to_u64()
+                    s.seed = new_seed
+                    s.world = rome.mini.core.MiniWorld.new(new_seed)?
+                    s.input_log.clear()
+                    s.has_prev_frame = false
+                    s.has_last_pick = false
+                    rome.mcp.ToolReply.JsonRaw("{\"reset\":true,\"seed\":${new_seed}}")
+                } catch {
+                    std.json.Bad { .. } => rome.mcp.ToolReply.Err("invalid reset params"),
+                    rome.core.TableError.InvalidTable { .. } => rome.mcp.ToolReply.Err("reset table error"),
+                    rome.core.TableError.RowOutOfBounds { .. } => rome.mcp.ToolReply.Err("reset table error"),
+                    rome.core.TableError.SpawnRejected { .. } => rome.mcp.ToolReply.Err("reset table error"),
+                    rome.core.TableError.RowCountMismatch { .. } => rome.mcp.ToolReply.Err("reset table error"),
+                })
+            }
+
+            rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("unknown tool: ${name}"))
+        }
+    }
+}

@@ -24,7 +24,8 @@ flowchart TB
     end
 
     subgraph Tools["tools/* — Optional Dev Plugins (Dropped 100% on Ship)"]
-        Agent["tools/agent (rome.agent, caps: [])"]
+        Agent["tools/agent (rome.agent, caps: [] — image.png_encode + image.diff)"]
+        Mcp["tools/mcp (rome.mcp, caps: [.Stdio] — official mcp + mcp.stdio)"]
     end
 
     subgraph Engine["pkg/* — Pure Engine"]
@@ -38,10 +39,13 @@ flowchart TB
     Demo --> Sim
     Demo --> R2D
     Demo --> Agent
+    Demo --> Mcp
     Mini --> Core
     Mini --> Sim
     Mini --> R2D
     Mini --> Agent
+    Mini --> Mcp
+    Mcp --> Agent
     Stress --> Core
     Stress --> R2D
     Agent --> Core
@@ -61,7 +65,8 @@ rome/
 │   ├── host/                    # rome.host (sole ffi) — platform/ · rhi/ · c/ · tests/
 │   └── render2d/                # rome.render2d (caps: []) — CircleRenderer2D · shaders2d.blood · shaders/2d/
 ├── tools/
-│   └── agent/                   # rome.agent (caps: []) — semantic/ · interactive/ · tests/
+│   ├── agent/                   # rome.agent (caps: []) — semantic/ · interactive/ · tests/ (uses official `image`)
+│   └── mcp/                     # rome.mcp (caps: [.Stdio]) — official `mcp` + `mcp.stdio` server adapter
 └── apps/
     ├── demo/                    # {core/, ship/, dev/} — 16 km × 16 km open world (164,000 entities)
     ├── mini/                    # {core/, ship/, dev/} — sector-streaming playable mini-game
@@ -153,26 +158,24 @@ blood build rome.stress.main --release -o release/rome_stress
 - **Windowed apps:**
   - `./release/rome_demo` — `WASD` pan, Mouse Wheel/`Q`/`E`/`+`/`-` zoom, `Space` pause, `ESC` quit.
   - `./release/rome_mini_game` — `WASD` move across sectors, mouse aim + `LMB`/`Space` shoot, Wheel/`Q`/`E` zoom, `ESC` quit.
-- **Autonomous headless dev (`NDJSON JSON-RPC 2.0` over `stdio`):**
+- **Autonomous headless dev (`MCP` over `stdio`):**
+  Both `release/rome_mini_dev` (`9` tools + `2` resources) and `release/rome_demo_dev` (`10` tools + `2` resources) speak standard **Model Context Protocol (`MCP`)** over `stdio`, returning compressed `image/png` frames (`image.png_encode`) alongside `structured` `PixelStats` JSON with zero `DISPLAY`/`WAYLAND_DISPLAY`.
 ```sh
-printf '{"jsonrpc":"2.0","id":1,"method":"capture_frame","params":{"camera_x":-8064.0,"camera_y":-8064.0,"half_height":240.0}}\n' \
-  | env -u DISPLAY -u WAYLAND_DISPLAY ./release/rome_demo_dev
-
-printf '{"jsonrpc":"2.0","id":1,"method":"capture_frame","params":{}}\n' \
+printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"probe","version":"0.1"}}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"capture_frame","arguments":{}}}\n' \
   | env -u DISPLAY -u WAYLAND_DISPLAY ./release/rome_mini_dev
 ```
-*(`rome_mini_dev` also supports: `inspect`, `step_input`, `overlay`, `set_zoom`, `pick_point`, `bench_ticks`, `verify_replay`, `reset`.)*
+*(In `tools/mcp`, `mcp.process.connect` tests run against `release/rome_*_dev` when built and skip cleanly on a fresh clone. `pkg/*` and `apps/*/ship` have zero external Blood package dependencies; `package.lock` holds official `mcp*`/`jsonrpc`/`image` for `tools/*` only.)*
 
 ---
 
 ## Current Status and Roadmap
 
-- **Completed (`dc0931d` + local `Blood 0.0.27` upgrade):** `v0.1` + workspace reorganization with `2d/`/`3d/` split + pure `Vulkan 1.3` `pkg/host` bridge + `pkg/render2d` + upgraded to `Blood 0.0.27` (`#b574eb11`) with **`70/70` passing tests** (debug under `ROME_VK_VALIDATION=1` + `ROME_VK_SYNC_VALIDATION=1`, and `--release`) and bit-identical offscreen `pixel_hash`.
-- **Next incremental steps (see [ROADMAP.md](./ROADMAP.md)):**
-  - Step `2`: `Textures + Bindless + RenderTargets` in `pkg/host` and extending `pkg/render2d` when driven by a live consumer.
-  - Step `3`: `pkg/sim/3d` benchmarks + `Frustum3D` + `pkg/render3d` (`Mega-Buffer` + `Reverse-Z` `Camera3D`).
-  - Step `4`: `pkg/assets` (`glTF` + `mmap` + `LRU`) + `Shadow Map`.
-  - Step `5` (when demanded by a real game): `pkg/physics3d`, `pkg/audio`, `Animation/Skinning`.
+- **Completed (`v0.1` `b7c6d91` + Phase `A` `v0.2`):** pure `Vulkan 1.3` `pkg/host` bridge + `pkg/render2d` + strict `2d/`/`3d/` split + `apps/stress` + `Blood 0.0.27` (`#b574eb11`) + `tools/mcp` (`mcp`/`mcp.stdio`/`image.png_encode`/`image.diff`) with **`71/71` passing tests** (verified after rebuild below).
+- **Next phases (see [ROADMAP.md](./ROADMAP.md)):**
+  - Phase `B` (`v0.3`): single `RGBA8` texture + `Sampler` + `Quad` + single `RenderTarget` in `pkg/host` + `pkg/render2d` (`image.decode`).
+  - Phase `C` (`v0.4`): `pkg/render3d` over official `math` (`perspective_infinite_reverse_rh`, `look_to_rh`, `DMat4`/`DQuat`) + `Mega-Buffer` + measure `pkg/sim/3d`.
+  - Phase `D` (`v0.5`): direct-in-memory `glTF` (`.glb`) loader (`image.decode`) + `Shadow Map` (defer `mmap`/`LRU`/`Slab` until assets warrant streaming).
+  - Phase `E`: `pkg/physics3d` (evaluate `R3DIANCE/blood-physics` first), `pkg/audio` (`audio.sfx`), `Animation/Skinning`, `GPU Compute Culling`, `DrawIndirect`.
 
 ---
 

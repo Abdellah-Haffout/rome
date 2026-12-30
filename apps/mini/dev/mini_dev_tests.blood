@@ -1,59 +1,106 @@
 namespace rome.mini.dev
 
-test "mini_dev headless Offscreen Vulkan agent loop: VirtualInput, DebugOverlay, PixelStats, bench 0-alloc, and 100% InputLog replay" {
-    let reqs: str = ""
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"inspect\",\"params\":{}}\n")
-    // Capture baseline frame with overlay OFF
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"capture_frame\",\"params\":{}}\n")
-    // Move +X and fire for 160 ticks via VirtualInput (crosses sector boundary!)
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"step_input\",\"params\":{\"keys\":\"D\",\"fire\":true,\"mouse_ndc_x\":0.6,\"mouse_ndc_y\":0.05,\"steps\":160}}\n")
-    // Turn ON removable DebugOverlay and capture second frame (must differ visually from baseline!)
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"overlay\",\"params\":{\"enabled\":true}}\n")
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"capture_frame\",\"params\":{}}\n")
-    // Pick near player and run 60-tick in-session benchmark
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"pick_point\",\"params\":{\"ndc_x\":0.1,\"ndc_y\":0.0,\"radius\":20.0}}\n")
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"bench_ticks\",\"params\":{\"ticks\":60,\"keys\":\"W\",\"fire\":true}}\n")
-    // Replay entire recorded InputLog (220 ticks) on fresh world and prove 100% bit-identical world_hash!
-    reqs.push("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"verify_replay\",\"params\":{}}\n")
+priv fn call_json(
+    mut s: Session,
+    surf: rome.host.SurfaceHandle,
+    name: str,
+    args_json: str,
+) -> str needs { rome.host.Gfx, std.sys.Fs } {
+    match s.handle_mcp(surf, rome.mcp.Request.Tool { name: name.clone(), arguments_raw: args_json.clone() }) {
+        .Tool(tr) => match tr {
+            .Json(val) => val.as_str().to_owned(),
+            .JsonRaw(j) => j,
+            .FramePng { stats, png_bytes } => {
+                assert png_bytes.len() > 8u64
+                assert png_bytes.len() < 65536u64
+                assert png_bytes[0u64] == 137u8
+                assert png_bytes[1u64] == 80u8
+                assert png_bytes[2u64] == 78u8
+                assert png_bytes[3u64] == 71u8
+                stats.as_str().to_owned()
+            }
+            .Err(_msg) => {
+                assert false
+                ""
+            }
+        },
+        .Resource(_) => {
+            assert false
+            ""
+        }
+    }
+}
 
-    let out_text: str = ""
-    let handled: u64 = 0u64
-    provide { std.sys.Stdio.Capture, std.sys.SystemFs, rome.host.GfxSys } {
+test "mini_dev headless Offscreen Vulkan MCP loop: VirtualInput, DebugOverlay, compressed PNG, bench 0-alloc, and 100% InputLog replay" {
+    let r_inspect: str = ""
+    let r_base: str = ""
+    let r_step: str = ""
+    let r_ov: str = ""
+    let r_pick: str = ""
+    let r_bench: str = ""
+    let r_verify: str = ""
+    let r_res: str = ""
+
+    provide { std.sys.SystemFs, rome.host.GfxSys } {
         provide { rome.host.NativeGfx } {
             let session = Session.new(0x524F4D45u64, 320u32, 180u32)?
             let surf = rome.host.Gfx.open_offscreen(320u32, 180u32)?
             session.r2d.attach_gpu(surf)?
-            std.sys.Stdio.Capture.feed_text(reqs)
-            handled = rome.agent.serve_stdio_ndjson() { req =>
-                session.handle_rpc(surf, req)
-            }?
-            out_text = std.sys.Stdio.Capture.stdout_text()?
+
+            r_inspect = call_json(mut session, surf, "inspect", "{}")
+            r_base = call_json(mut session, surf, "capture_frame", "{}")
+            r_step = call_json(
+                mut session,
+                surf,
+                "step_input",
+                "{\"keys\":\"D\",\"fire\":true,\"mouse_ndc_x\":0.6,\"mouse_ndc_y\":0.05,\"steps\":160}",
+            )
+            let _ = call_json(mut session, surf, "overlay", "{\"enabled\":true}")
+            r_ov = call_json(mut session, surf, "capture_frame", "{}")
+            r_pick = call_json(
+                mut session,
+                surf,
+                "pick_point",
+                "{\"ndc_x\":0.1,\"ndc_y\":0.0,\"radius\":20.0}",
+            )
+            r_bench = call_json(
+                mut session,
+                surf,
+                "bench_ticks",
+                "{\"ticks\":60,\"keys\":\"W\",\"fire\":true}",
+            )
+            r_verify = call_json(mut session, surf, "verify_replay", "{}")
+
+            match session.handle_mcp(surf, rome.mcp.Request.Resource { uri: "rome://mini/schema" }) {
+                .Resource(rr) => match rr {
+                    .Text { mime_type, text } => {
+                        assert mime_type == "application/json"
+                        r_res = text
+                    }
+                    .NotFound(_) => assert false,
+                },
+                .Tool(_) => assert false,
+            }
+
             session.r2d.destroy(surf)
             rome.host.Gfx.close(surf)
         }
     }
 
-    assert handled == 8u64
-    let lines = out_text.lines()
-    assert lines.len() == 8u64
-    // 1) Inspect reflects all 3 tables via cross-package @deriver ComponentSchema
-    assert lines[0u64].contains("MonolithRow")
-    assert lines[0u64].contains("ChaserRow")
-    assert lines[0u64].contains("BoltRow")
-    // 2) Baseline Offscreen Vulkan frame rendered real non-bg pixels with 0 overlay circles
-    assert lines[1u64].contains("\"overlay_circles\":0")
-    assert !lines[1u64].contains("\"non_bg_pixels\":0")
-    // 3) Simulated movement + firing recorded 160 ticks and crossed sector
-    assert lines[2u64].contains("\"input_ticks\":160")
-    assert !lines[2u64].contains("\"sector_crossings\":0")
-    // 5) Overlay frame has > 0 overlay circles AND non-zero pixel diff vs baseline
-    assert !lines[4u64].contains("\"overlay_circles\":0")
-    assert !lines[4u64].contains("\"diff_pixels\":0")
-    // 7) Bench proves 0 heap allocs and 0 buffer copies across 60 steady ticks & gathers!
-    assert lines[6u64].contains("\"heap_allocs\":0")
-    assert lines[6u64].contains("\"buffer_copies\":0")
-    // 8) Full 220-tick virtual-play InputLog replay is 100% bit-identical!
-    assert lines[7u64].contains("\"replayed_ticks\":220")
-    assert lines[7u64].contains("\"bit_identical\":true")
-    assert lines[7u64].contains("\"ok\":true")
+    assert r_inspect.contains("MonolithRow")
+    assert r_inspect.contains("ChaserRow")
+    assert r_inspect.contains("BoltRow")
+    assert r_res.contains("MonolithRow")
+    assert r_base.contains("\"overlay_circles\":0")
+    assert !r_base.contains("\"non_bg_pixels\":0")
+    assert r_step.contains("\"input_ticks\":160")
+    assert !r_step.contains("\"sector_crossings\":0")
+    assert !r_ov.contains("\"overlay_circles\":0")
+    assert !r_ov.contains("\"diff_pixels\":0")
+    assert !r_pick.is_empty()
+    assert r_bench.contains("\"heap_allocs\":0")
+    assert r_bench.contains("\"buffer_copies\":0")
+    assert r_verify.contains("\"replayed_ticks\":220")
+    assert r_verify.contains("\"bit_identical\":true")
+    assert r_verify.contains("\"ok\":true")
 }

@@ -140,7 +140,6 @@ pub struct Session {
     pub overlay: rome.agent.DebugOverlay,
     pub rgba_buf: Vec<u8>,
     pub prev_rgba_buf: Vec<u8>,
-    pub png_buf: Vec<u8>,
     pub has_prev_frame: bool,
     pub width: u32,
     pub height: u32,
@@ -164,7 +163,6 @@ pub fn Session.new(seed: u64, width: u32, height: u32) -> Session fails { rome.c
         overlay: rome.agent.DebugOverlay.with_capacity(2048u64),
         rgba_buf: Vec.filled<u8>(byte_len, 0u8),
         prev_rgba_buf: Vec.filled<u8>(byte_len, 0u8),
-        png_buf: Vec.with_capacity<u8>(byte_len + 8192u64),
         has_prev_frame: false,
         width: w,
         height: h,
@@ -322,8 +320,7 @@ pub fn Session.capture_frame(
     mut s: Session,
     surf: rome.host.SurfaceHandle,
     alpha: f32,
-    out_path: str,
-) -> CaptureResult needs { rome.host.Gfx, std.sys.Fs } fails { rome.host.Error, std.sys.IoError } {
+) -> CaptureResult needs { rome.host.Gfx } fails { rome.host.Error } {
     let aspect: f32 = s.width.to_f32() / s.height.to_f32()
     let half_h: f32 = s.cam_half_h
     let half_w: f32 = half_h * aspect
@@ -363,7 +360,7 @@ pub fn Session.capture_frame(
     let stats = rome.agent.analyze_rgba(raw, s.width, s.height, bg_r, bg_g, bg_b, 10u8)
 
     let diff_px: u64 = if s.has_prev_frame {
-        rome.agent.count_diff_pixels_rgba(s.prev_rgba_buf.view_of(), raw, 4u8)
+        rome.agent.count_diff_pixels_rgba(s.prev_rgba_buf.view_of(), raw, s.width, s.height, 4u8)
     } else {
         0u64
     }
@@ -373,20 +370,6 @@ pub fn Session.capture_frame(
     }
     s.has_prev_frame = true
 
-    // 5) Optional pure-Blood PNG save on demand.
-    let encode_us: u64 = 0u64
-    let png_len: u64 = 0u64
-    let saved: str = ""
-    if !out_path.is_empty() {
-        let t_e0 = std.perf.now_ns()
-        if rome.agent.encode_rgba_png(raw, s.width, s.height, mut s.png_buf) {
-            encode_us = (std.perf.now_ns() - t_e0) / 1000u64
-            png_len = s.png_buf.len()
-            std.sys.Fs.write_atomic(out_path, s.png_buf.view_of())?
-            saved = out_path.clone()
-        }
-    }
-
     CaptureResult {
         tick: s.world.clock.tick,
         world_hash: s.world.world_hash(),
@@ -395,9 +378,9 @@ pub fn Session.capture_frame(
         visible_instances: game_vis,
         overlay_circles: ov_count,
         render_us,
-        encode_us,
-        png_bytes: png_len,
-        saved_path: saved,
+        encode_us: 0u64,
+        png_bytes: 0u64,
+        saved_path: "",
         diff_pixels: diff_px,
         stats,
     }
@@ -617,176 +600,7 @@ priv fn parse_virtual_input(cur: std.json.Cursor) -> rome.agent.VirtualInput fai
     }
 }
 
-/// Synchronous NDJSON JSON-RPC 2.0 dispatcher for autonomous headless agent sessions.
-pub fn Session.handle_rpc(
-    mut s: Session,
-    surf: rome.host.SurfaceHandle,
-    req: rome.agent.RpcRequest,
-) -> str needs { rome.host.Gfx, std.sys.Fs } {
-    let p_bytes: [u8] = req.params_json
-    let cur = std.json.Cursor.new(p_bytes)
-
-    if req.method == "inspect" {
-        let mf: Vec<rome.agent.FieldSchema> = Vec.new<rome.agent.FieldSchema>()
-        MonolithProxy.field_schemas(mut mf)
-        let cf: Vec<rome.agent.FieldSchema> = Vec.new<rome.agent.FieldSchema>()
-        ChaserProxy.field_schemas(mut cf)
-        let bf: Vec<rome.agent.FieldSchema> = Vec.new<rome.agent.FieldSchema>()
-        BoltProxy.field_schemas(mut bf)
-        let tables: Vec<rome.agent.TableSchema> = [
-            rome.agent.TableSchema {
-                table_id: rome.mini.core.TABLE_OBSTACLES,
-                table_name: "obstacles",
-                row_type: MonolithProxy.type_name(),
-                live_count: s.world.obstacles.len(),
-                fields: mf,
-            },
-            rome.agent.TableSchema {
-                table_id: rome.mini.core.TABLE_CHASERS,
-                table_name: "chasers",
-                row_type: ChaserProxy.type_name(),
-                live_count: s.world.chasers.len(),
-                fields: cf,
-            },
-            rome.agent.TableSchema {
-                table_id: rome.mini.core.TABLE_PROJECTILES,
-                table_name: "projectiles",
-                row_type: BoltProxy.type_name(),
-                live_count: s.world.projectiles.len(),
-                fields: bf,
-            },
-        ]
-        let res = InspectResult {
-            seed: s.seed,
-            tick: s.world.clock.tick,
-            world_hash: s.world.world_hash(),
-            player_sx: s.world.player.sx,
-            player_sy: s.world.player.sy,
-            player_lx: s.world.player.lx,
-            player_ly: s.world.player.ly,
-            player_hp: s.world.player.hp,
-            kills: s.world.kills,
-            shots_fired: s.world.shots_fired,
-            sector_crossings: s.world.sector_crossings,
-            obstacles: s.world.obstacles.len(),
-            chasers: s.world.chasers.len(),
-            projectiles: s.world.projectiles.len(),
-            input_ticks: s.input_log.len(),
-            overlay_enabled: s.overlay.enabled,
-            cam_half_h: s.cam_half_h,
-            tables,
-        }
-        return rome.agent.format_rpc_ok(req.id, std.json.encode(res))
-    }
-
-    if req.method == "step_input" {
-        return try {
-            let vi = parse_virtual_input(cur)?
-            let steps: u64 = cur.i64_or("steps", 1i64)?.to_u64()
-            let clamped: u64 = if steps == 0u64 { 1u64 } else if steps > 2000u64 { 2000u64 } else { steps }
-            let res = s.step_virtual_input(vi, clamped)
-            rome.agent.format_rpc_ok(req.id, std.json.encode(res))
-        } catch {
-            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid step_input params"),
-        }
-    }
-
-    if req.method == "capture_frame" {
-        return try {
-            let alpha: f32 = cur.f64_or("alpha", 1.0f64)?.to_f32()
-            let out_path: str = if cur.get_field("out_path")? is .Some(pc) { pc.as_str()? } else { "" }
-            let res = s.capture_frame(surf, alpha, out_path)?
-            rome.agent.format_rpc_ok(req.id, std.json.encode(res))
-        } catch {
-            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid capture_frame params"),
-            rome.host.Error.InitFailed {} => rome.agent.format_rpc_err(req.id, -32000i64, "offscreen gpu init failed"),
-            rome.host.Error.ResourceFailed {} => rome.agent.format_rpc_err(req.id, -32000i64, "offscreen gpu resource failed"),
-            rome.host.Error.PresentFailed { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "offscreen gpu render failed"),
-            std.sys.IoError { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "failed to write png"),
-        }
-    }
-
-    if req.method == "overlay" {
-        return try {
-            let en = cur.bool_or("enabled", !s.overlay.enabled)?
-            s.overlay.enabled = en
-            rome.agent.format_rpc_ok(req.id, std.json.encode(OverlayResult { enabled: s.overlay.enabled }))
-        } catch {
-            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid overlay params"),
-        }
-    }
-
-    if req.method == "set_zoom" {
-        return try {
-            let h = cur.f64_or("half_height", 32.0f64)?.to_f32()
-            s.cam_half_h = std.f32.min(std.f32.max(h, MINI_CAM_MIN_H), MINI_CAM_MAX_H)
-            rome.agent.format_rpc_ok(req.id, std.json.encode(ZoomResult { cam_half_h: s.cam_half_h }))
-        } catch {
-            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid set_zoom params"),
-        }
-    }
-
-    if req.method == "pick_point" {
-        return try {
-            let nx = cur.f64_or("ndc_x", 0.0f64)?.to_f32()
-            let ny = cur.f64_or("ndc_y", 0.0f64)?.to_f32()
-            let rad = cur.f64_or("radius", 3.0f64)?.to_f32()
-            let res = s.pick_point_ndc(nx, ny, rad)
-            rome.agent.format_rpc_ok(req.id, std.json.encode(res))
-        } catch {
-            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid pick_point params"),
-        }
-    }
-
-    if req.method == "bench_ticks" {
-        return try {
-            let ticks = cur.i64_or("ticks", 200i64)?.to_u64()
-            let vi = parse_virtual_input(cur)?
-            let res = s.run_bench(ticks, vi)
-            rome.agent.format_rpc_ok(req.id, std.json.encode(res))
-        } catch {
-            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid bench_ticks params"),
-        }
-    }
-
-    if req.method == "verify_replay" {
-        return try {
-            let res = s.verify_replay()?
-            rome.agent.format_rpc_ok(req.id, std.json.encode(res))
-        } catch {
-            rome.core.TableError.InvalidTable { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay table error"),
-            rome.core.TableError.RowOutOfBounds { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay table error"),
-            rome.core.TableError.SpawnRejected { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay table error"),
-            rome.core.TableError.RowCountMismatch { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay table error"),
-            rome.core.InputLogError.TickCapReached { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay input log error"),
-            rome.core.InputLogError.BufferFull { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay input log error"),
-            rome.core.InputLogError.TickOutOfRange { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay input log error"),
-            rome.core.InputLogError.CorruptHeader { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "replay input log error"),
-        }
-    }
-
-    if req.method == "reset" {
-        return try {
-            let new_seed = cur.i64_or("seed", s.seed.to_i64())?.to_u64()
-            s.seed = new_seed
-            s.world = rome.mini.core.MiniWorld.new(new_seed)?
-            s.input_log.clear()
-            s.has_prev_frame = false
-            s.has_last_pick = false
-            rome.agent.format_rpc_ok(req.id, "{\"reset\":true,\"seed\":${new_seed}}")
-        } catch {
-            std.json.Bad { .. } => rome.agent.format_rpc_err(req.id, -32602i64, "invalid reset params"),
-            rome.core.TableError.InvalidTable { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "reset table error"),
-            rome.core.TableError.RowOutOfBounds { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "reset table error"),
-            rome.core.TableError.SpawnRejected { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "reset table error"),
-            rome.core.TableError.RowCountMismatch { .. } => rome.agent.format_rpc_err(req.id, -32000i64, "reset table error"),
-        }
-    }
-
-    rome.agent.format_rpc_err(req.id, -32601i64, "method not found: ${req.method}")
-}
-
-/// Autonomous headless dev binary (`apps/mini_dev` — ZERO OS window, Offscreen Vulkan + stdio JSON-RPC).
+/// Autonomous headless dev binary (`apps/mini_dev` — ZERO OS window, Offscreen Vulkan + stdio MCP).
 pub fn main() -> u8 {
     let ok: bool = provide { std.sys.SystemStdio, std.sys.SystemFs, rome.host.GfxSys } {
         provide { rome.host.NativeGfx } {
@@ -794,8 +608,16 @@ pub fn main() -> u8 {
                 let session = Session.new(0x524F4D45u64, DEFAULT_WIDTH, DEFAULT_HEIGHT)?
                 let surf = rome.host.Gfx.open_offscreen(session.width, session.height)?
                 session.r2d.attach_gpu(surf)?
-                let _handled = rome.agent.serve_stdio_ndjson() { req =>
-                    session.handle_rpc(surf, req)
+                let tools = mini_tool_specs()
+                let resources = mini_resource_specs()
+                let _handled = rome.mcp.serve_stdio(
+                    "rome-mini-dev",
+                    "0.2.0",
+                    "Headless Offscreen Vulkan MCP server for Rome mini-game.",
+                    tools.view_of(),
+                    resources.view_of(),
+                ) { req =>
+                    session.handle_mcp(surf, req)
                 }?
                 session.r2d.destroy(surf)
                 rome.host.Gfx.close(surf)
@@ -804,7 +626,8 @@ pub fn main() -> u8 {
                 rome.host.Error.InitFailed {} => false,
                 rome.host.Error.ResourceFailed {} => false,
                 rome.host.Error.PresentFailed { .. } => false,
-                std.sys.IoError { .. } => false,
+                rome.mcp.Error.Mcp { .. } => false,
+                rome.mcp.Error.Stdio { .. } => false,
                 rome.core.TableError.InvalidTable { .. } => false,
                 rome.core.TableError.RowOutOfBounds { .. } => false,
                 rome.core.TableError.SpawnRejected { .. } => false,
