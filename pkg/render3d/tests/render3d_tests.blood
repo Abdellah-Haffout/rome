@@ -32,3 +32,62 @@ test "Camera3D Reverse-Z projection maps -z_near->1, -inf->0, applies single Y-f
     assert m.vertex_count() == 52u64
     assert m.indices.len() == 66u64
 }
+
+test "PbrMaterial packs Bindless MR/Normal texture indices and scalar factors into existing 80 B Instance3D words 18..19" {
+    let r = MeshRenderer3D.detached(8u64)
+    let mat = PbrMaterial {
+        rgba: pack_rgba(240u8, 200u8, 80u8, 255u8),
+        albedo_tex: 3u32,
+        mr_tex: 7u32,
+        normal_tex: 11u32,
+        metallic: 1.0f32,
+        roughness: 0.25f32,
+        normal_scale: 1.5f32,
+    }
+    let idx0 = r.push_instance_pbr(math.Mat4.IDENTITY, mat)
+    assert idx0 == 0u32
+    assert r.staging_words[16u64] == mat.rgba
+    assert r.staging_words[17u64] == 3u32
+    assert (r.staging_words[18u64] & 0xFFFFu32) == 7u32
+    assert ((r.staging_words[18u64] >> 16u32) & 0xFFFFu32) == 11u32
+    let p0 = r.staging_words[19u64]
+    assert (p0 & 0x01000000u32) != 0u32
+    assert (p0 & 0xFFu32) == 255u32
+    let r_u8 = (p0 >> 8u32) & 0xFFu32
+    assert r_u8 >= 63u32 && r_u8 <= 65u32
+    let ns_u8 = (p0 >> 16u32) & 0xFFu32
+    assert ns_u8 >= 190u32 && ns_u8 <= 192u32
+
+    // Legacy `push_instance` defaults cleanly to rough dielectric with NO extra PBR textures.
+    let idx1 = r.push_instance(math.Mat4.IDENTITY, pack_rgba(220u8, 68u8, 60u8, 255u8), NO_TEXTURE_IDX)
+    assert idx1 == 1u32
+    assert r.staging_words[20u64 + 18u64] == NO_PBR_TEX_PACKED
+    assert (r.staging_words[20u64 + 19u64] & 0xFFu32) == 0u32
+    assert ((r.staging_words[20u64 + 19u64] >> 8u32) & 0xFFu32) >= 216u32
+    assert (r.staging_words[20u64 + 19u64] & 0x01000000u32) != 0u32
+
+    // Also verify HeadlessGfx attach/draw cycle with new PBR SPIR-V binaries (zero FFI).
+    provide { rome.host.HeadlessGfx } {
+        let surf = rome.host.Gfx.open_offscreen_depth(64u32, 64u32, true)?
+        r.attach_gpu(surf)?
+        r.attach_shadows(surf)?
+        let mega = MegaBuffer3D.new()
+        let span = mega.append_unit_cube()
+        mega.upload_gpu(surf)?
+        let st = rome.host.Gfx.begin_frame(surf)?
+        assert st == 0i32
+        r.upload_frame(surf, math.Mat4.IDENTITY, math.Mat4.IDENTITY, math.Vec3.Y, 0.28f32)?
+        if r.begin_shadow_pass(surf, mega)? {
+            r.draw_span(surf, span, 0u32, 2u32)
+            rome.host.Gfx.end_pass(surf)
+        }
+        let _ = rome.host.Gfx.begin_pass(surf, rome.host.ClearColor.rgba(0.0f32, 0.0f32, 0.0f32, 1.0f32), 0.0f32, rome.host.CLEAR_COLOR | rome.host.CLEAR_DEPTH)?
+        r.begin_draw(surf, mega)
+        r.draw_span(surf, span, 0u32, 2u32)
+        rome.host.Gfx.end_pass(surf)
+        let _ = rome.host.Gfx.end_frame(surf)?
+        r.destroy(surf)
+        mega.destroy(surf)
+        rome.host.Gfx.close(surf)
+    }
+}

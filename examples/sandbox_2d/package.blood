@@ -1,0 +1,11 @@
+Package {
+    name: "example.sandbox_2d"
+    version: "0.1.0"
+    entry: "example.sandbox_2d.main"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "rome.core", caps: [] }
+        Dep { name: "rome.host", caps: [], allow_ffi: true }
+        Dep { name: "rome.render2d", caps: [] }
+    ]
+}

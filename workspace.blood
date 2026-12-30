@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.27"
-    members: ["pkg/*", "tools/*", "apps/**", "third_party/blood-physics/*"]
+    members: ["pkg/*", "tools/*", "apps/**", "examples/*", "third_party/blood-physics/*"]
 }

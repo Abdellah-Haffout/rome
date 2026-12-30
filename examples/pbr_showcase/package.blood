@@ -1,0 +1,13 @@
+Package {
+    name: "example.pbr_showcase"
+    version: "0.1.0"
+    entry: "example.pbr_showcase.main"
+    caps: []
+    deps: [
+        Dep { name: "rome.host", caps: [], allow_ffi: true }
+        Dep { name: "rome.render3d", caps: [] }
+        Dep { name: "rome.assets", caps: [] }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+}

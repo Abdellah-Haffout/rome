@@ -56,11 +56,16 @@ pub struct DecodedTexture {
     pub pixels: Vec<u8>,
 }
 
-/// Material description (`pbrMetallicRoughness.baseColorFactor` + optional `baseColorTexture`).
+/// Material description (`pbrMetallicRoughness` + optional `normalTexture`).
 @derive(Copy, Eq, Show)
 pub struct MaterialDesc {
     pub base_color_rgba: u32,
     pub base_color_tex: Option<u32>,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub metallic_roughness_tex: Option<u32>,
+    pub normal_tex: Option<u32>,
+    pub normal_scale: f32,
 }
 
 /// One mesh primitive packed straight into `32 B` (`8 u32`) `Vertex3D` words + `u32` indices.
@@ -71,8 +76,7 @@ pub struct PrimitiveData {
     pub material_idx: Option<u32>,
 }
 
-/// Basic node TRS placement (`translation`, quaternion `xyzw`, `scale`) and optional mesh index.
-@derive(Copy, Show)
+/// Scene node placement (`TRS` or column-major 4x4 `matrix`), `Parent -> Child` links, and optional mesh index.
 pub struct GlbNode {
     pub tx: f32,
     pub ty: f32,
@@ -84,15 +88,18 @@ pub struct GlbNode {
     pub sx: f32,
     pub sy: f32,
     pub sz: f32,
+    pub matrix: Option<[f32; 16]>,
+    pub children: Vec<u32>,
     pub mesh_idx: Option<u32>,
 }
 
-/// Loaded `.glb` asset owning all decoded primitives, materials, textures, and nodes.
+/// Loaded `.glb` asset owning all decoded primitives, materials, textures, nodes, and scene root indices.
 pub struct GlbAsset {
     pub primitives: Vec<PrimitiveData>,
     pub materials: Vec<MaterialDesc>,
     pub textures: Vec<DecodedTexture>,
     pub nodes: Vec<GlbNode>,
+    pub scene_roots: Vec<u32>,
 }
 
 @inline
@@ -309,6 +316,11 @@ priv fn parse_textures(
     out
 }
 
+@inline
+priv fn clamp_unit_f32(v: f32) -> f32 {
+    if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+}
+
 priv fn parse_materials(root: std.json.Cursor) -> Vec<MaterialDesc> fails { AssetError } {
     let out: Vec<MaterialDesc> = Vec.new<MaterialDesc>()
     let opt = try { root.opt_field("materials")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
@@ -319,6 +331,11 @@ priv fn parse_materials(root: std.json.Cursor) -> Vec<MaterialDesc> fails { Asse
         let Some(item) = next else { break }
         let rgba: u32 = 0xFFFFFFFFu32
         let tex_idx: Option<u32> = .None
+        let metallic_factor: f32 = 1.0f32
+        let roughness_factor: f32 = 1.0f32
+        let mr_tex: Option<u32> = .None
+        let normal_tex: Option<u32> = .None
+        let normal_scale: f32 = 1.0f32
         let pbr_opt = try { item.opt_field("pbrMetallicRoughness")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
         if pbr_opt is .Some(pbr) {
             let bcf_opt = try { pbr.opt_field("baseColorFactor")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
@@ -336,8 +353,37 @@ priv fn parse_materials(root: std.json.Cursor) -> Vec<MaterialDesc> fails { Asse
                     tex_idx = .Some(ti.to_u32())
                 }
             }
+            let mf = try { pbr.f64_or("metallicFactor", 1.0f64)? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+            let rf = try { pbr.f64_or("roughnessFactor", 1.0f64)? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+            metallic_factor = clamp_unit_f32(mf.to_f32())
+            roughness_factor = clamp_unit_f32(rf.to_f32())
+            let mrt_opt = try { pbr.opt_field("metallicRoughnessTexture")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+            if mrt_opt is .Some(mrt) {
+                let idx_opt = try { mrt.opt_u64("index")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                if idx_opt is .Some(ti) {
+                    mr_tex = .Some(ti.to_u32())
+                }
+            }
         }
-        out.push(MaterialDesc { base_color_rgba: rgba, base_color_tex: tex_idx })
+        let nt_opt = try { item.opt_field("normalTexture")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        if nt_opt is .Some(nt) {
+            let idx_opt = try { nt.opt_u64("index")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+            if idx_opt is .Some(ti) {
+                normal_tex = .Some(ti.to_u32())
+            }
+            let ns = try { nt.f64_or("scale", 1.0f64)? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+            let nsf = ns.to_f32()
+            normal_scale = if nsf < 0.0f32 { 0.0f32 } else { nsf }
+        }
+        out.push(MaterialDesc {
+            base_color_rgba: rgba,
+            base_color_tex: tex_idx,
+            metallic_factor,
+            roughness_factor,
+            metallic_roughness_tex: mr_tex,
+            normal_tex,
+            normal_scale,
+        })
     }
     out
 }
@@ -578,14 +624,198 @@ priv fn parse_nodes(root: std.json.Cursor) -> Vec<GlbNode> fails { AssetError } 
             sy = (try { sc.index(1u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }).to_f32()
             sz = (try { sc.index(2u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }).to_f32()
         }
+        let matrix: Option<[f32; 16]> = .None
+        let m_opt = try { item.opt_field("matrix")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        if m_opt is .Some(mc) {
+            let mat: [f32; 16] = [0.0f32; 16]
+            for mi in 0u64..16u64 {
+                mat[mi] = (try { mc.index(mi).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }).to_f32()
+            }
+            matrix = .Some(mat)
+        }
+        let children: Vec<u32> = Vec.new<u32>()
+        let ch_opt = try { item.opt_field("children")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        if ch_opt is .Some(ch_arr) {
+            let ch_cur = ch_arr
+            loop {
+                let cnext = try { ch_cur.next_elem()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                let Some(ci) = cnext else { break }
+                let cid = try { ci.as_u64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                children.push(cid.to_u32())
+            }
+        }
         let mesh_opt = try { item.opt_u64("mesh")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
         let mesh_u32: Option<u32> = match mesh_opt {
             .Some(mi) => .Some(mi.to_u32()),
             .None => .None,
         }
-        out.push(GlbNode { tx, ty, tz, rx, ry, rz, rw, sx, sy, sz, mesh_idx: mesh_u32 })
+        out.push(GlbNode { tx, ty, tz, rx, ry, rz, rw, sx, sy, sz, matrix, children, mesh_idx: mesh_u32 })
     }
     out
+}
+
+priv fn parse_scene_roots(root: std.json.Cursor, node_count: u64) -> Vec<u32> fails { AssetError } {
+    let out: Vec<u32> = Vec.new<u32>()
+    let scenes_opt = try { root.opt_field("scenes")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+    let Some(sarr) = scenes_opt else { return out }
+    let want_scene: u64 = try { root.u64_or("scene", 0u64)? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+    let scur = sarr
+    let idx: u64 = 0u64
+    loop {
+        let snext = try { scur.next_elem()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        let Some(scene) = snext else { break }
+        if idx == want_scene {
+            let n_opt = try { scene.opt_field("nodes")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+            if n_opt is .Some(narr) {
+                let ncur = narr
+                loop {
+                    let nnext = try { ncur.next_elem()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                    let Some(ni) = nnext else { break }
+                    let nid = try { ni.as_u64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                    if nid < node_count {
+                        out.push(nid.to_u32())
+                    }
+                }
+            }
+            break
+        }
+        idx = idx.wrapping_add(1u64)
+    }
+    out
+}
+
+/// Column-major 4x4 matrix multiplication (`A * B`).
+pub fn mat4_mul_col(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let out: [f32; 16] = [0.0f32; 16]
+    for col in 0u64..4u64 {
+        let b0 = b[col * 4u64 + 0u64]
+        let b1 = b[col * 4u64 + 1u64]
+        let b2 = b[col * 4u64 + 2u64]
+        let b3 = b[col * 4u64 + 3u64]
+        for row in 0u64..4u64 {
+            out[col * 4u64 + row] = a[0u64 + row] * b0
+                + a[4u64 + row] * b1
+                + a[8u64 + row] * b2
+                + a[12u64 + row] * b3
+        }
+    }
+    out
+}
+
+/// Computes a node's column-major local transform (`matrix` if present, otherwise `T * R * S`).
+pub fn GlbNode.local_matrix(n: GlbNode) -> [f32; 16] {
+    if n.matrix is .Some(m) {
+        return m
+    }
+    let qlen = std.f32.sqrt(n.rx * n.rx + n.ry * n.ry + n.rz * n.rz + n.rw * n.rw)
+    let inv = if qlen > 0.000001f32 { 1.0f32 / qlen } else { 1.0f32 }
+    let x = n.rx * inv
+    let y = n.ry * inv
+    let z = n.rz * inv
+    let w = if qlen > 0.000001f32 { n.rw * inv } else { 1.0f32 }
+
+    let xx = x * x; let yy = y * y; let zz = z * z
+    let xy = x * y; let xz = x * z; let yz = y * z
+    let wx = w * x; let wy = w * y; let wz = w * z
+
+    [
+        (1.0f32 - 2.0f32 * (yy + zz)) * n.sx,
+        (2.0f32 * (xy + wz)) * n.sx,
+        (2.0f32 * (xz - wy)) * n.sx,
+        0.0f32,
+        (2.0f32 * (xy - wz)) * n.sy,
+        (1.0f32 - 2.0f32 * (xx + zz)) * n.sy,
+        (2.0f32 * (yz + wx)) * n.sy,
+        0.0f32,
+        (2.0f32 * (xz + wy)) * n.sz,
+        (2.0f32 * (yz - wx)) * n.sz,
+        (1.0f32 - 2.0f32 * (xx + yy)) * n.sz,
+        0.0f32,
+        n.tx,
+        n.ty,
+        n.tz,
+        1.0f32,
+    ]
+}
+
+priv const IDENTITY_MAT4: [f32; 16] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 1.0f32,
+]
+
+/// Resolves full `Parent -> Child` world matrices for every node (iterative DFS, cycle-safe).
+pub fn GlbAsset.compute_world_matrices(asset: GlbAsset) -> Vec<[f32; 16]> {
+    let n_nodes: u64 = asset.nodes.len()
+    let world: Vec<[f32; 16]> = Vec.with_capacity<([f32; 16])>(n_nodes)
+    for i in 0u64..n_nodes {
+        world.push(asset.nodes[i].local_matrix())
+    }
+    if n_nodes == 0u64 {
+        return world
+    }
+
+    let roots: Vec<u32> = Vec.new<u32>()
+    if !asset.scene_roots.is_empty() {
+        for i in 0u64..asset.scene_roots.len() {
+            let rid = asset.scene_roots[i]
+            if rid.to_u64() < n_nodes {
+                roots.push(rid)
+            }
+        }
+    } else {
+        let has_parent: Vec<bool> = Vec.filled<bool>(n_nodes, false)
+        for i in 0u64..n_nodes {
+            let ch = asset.nodes[i].children.view_of()
+            for ci in 0u64..ch.len() {
+                let cid = ch[ci].to_u64()
+                if cid < n_nodes {
+                    has_parent[cid] = true
+                }
+            }
+        }
+        for i in 0u64..n_nodes {
+            if !has_parent[i] {
+                roots.push(i.to_u32())
+            }
+        }
+    }
+
+    let visited: Vec<bool> = Vec.filled<bool>(n_nodes, false)
+    let stack_node: Vec<u64> = Vec.with_capacity<u64>(n_nodes)
+    let stack_pmat: Vec<[f32; 16]> = Vec.with_capacity<([f32; 16])>(n_nodes)
+    for ri in 0u64..roots.len() {
+        let root_id: u64 = roots[ri].to_u64()
+        if root_id >= n_nodes || visited[root_id] {
+            continue
+        }
+        stack_node.push(root_id)
+        stack_pmat.push(IDENTITY_MAT4)
+        while stack_node.try_pop() is .Some(nid) {
+            let pmat = match stack_pmat.try_pop() {
+                .Some(m) => m,
+                .None => IDENTITY_MAT4,
+            }
+            if nid >= n_nodes || visited[nid] {
+                continue
+            }
+            visited[nid] = true
+            let wm = mat4_mul_col(pmat, asset.nodes[nid].local_matrix())
+            world[nid] = wm
+            let ch = asset.nodes[nid].children.view_of()
+            let ci: u64 = ch.len()
+            while ci > 0u64 {
+                ci = ci - 1u64
+                let cid = ch[ci].to_u64()
+                if cid < n_nodes && !visited[cid] {
+                    stack_node.push(cid)
+                    stack_pmat.push(wm)
+                }
+            }
+        }
+    }
+    world
 }
 
 /// Parses a binary glTF 2.0 (`.glb`) buffer completely in memory (`caps: []`).
@@ -630,6 +860,7 @@ pub fn load_glb(bytes: [u8]) -> GlbAsset fails { AssetError } {
     let materials = parse_materials(root)?
     let primitives = parse_primitives(root, bvs.view_of(), accs.view_of(), bin_slice)?
     let nodes = parse_nodes(root)?
+    let scene_roots = parse_scene_roots(root, nodes.len())?
 
-    GlbAsset { primitives, materials, textures, nodes }
+    GlbAsset { primitives, materials, textures, nodes, scene_roots }
 }

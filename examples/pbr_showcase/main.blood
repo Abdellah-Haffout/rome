@@ -1,0 +1,504 @@
+namespace example.pbr_showcase
+
+// ============================================================================
+// Rome Consumer Example 1 — 3D Forward PBR + glTF Parent->Child + Shadows
+// Zero `tools/*` dependencies. Single folder, single file.
+// Showcases:
+//   - Pure `rome.assets.load_glb` + `compute_world_matrices()` (`Parent -> Child`)
+//   - `Forward PBR` (`Cook-Torrance GGX`, `metallicRoughnessTexture`, `normalTexture`
+//     via `dFdx`/`dFdy`, `ACES` tonemapping) packed inside `80 B` `Instance3D`
+//   - `BUF_STATIC` (`DEVICE_LOCAL` VRAM) `MegaBuffer3D` + `2048x2048 3x3 PCF` shadows
+// Controls: WASD/QE move | Mouse look | Tab cursor lock | ESC quit.
+// ============================================================================
+
+priv const FOV_Y_RAD: f32 = 1.0471976f32
+priv const Z_NEAR: f32 = 0.25f32
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push((v >> 8u16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+priv fn mat4_from_cols(c: [f32; 16]) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(c[0u64], c[1u64], c[2u64], c[3u64]),
+        math.Vec4.new(c[4u64], c[5u64], c[6u64], c[7u64]),
+        math.Vec4.new(c[8u64], c[9u64], c[10u64], c[11u64]),
+        math.Vec4.new(c[12u64], c[13u64], c[14u64], c[15u64]),
+    )
+}
+
+priv fn build_checker_rgba() -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+    for y in 0u32..16u32 {
+        for x in 0u32..16u32 {
+            let dark: bool = ((x / 4u32) + (y / 4u32)) % 2u32 == 0u32
+            if dark {
+                px.push(46u8); px.push(52u8); px.push(62u8); px.push(255u8)
+            } else {
+                px.push(82u8); px.push(90u8); px.push(104u8); px.push(255u8)
+            }
+        }
+    }
+    px
+}
+
+priv fn make_solid_png(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let px: Vec<u8> = [
+        r, g, b, a,  r, g, b, a,
+        r, g, b, a,  r, g, b, a,
+    ]
+    try {
+        image.png_encode(image.Image { w: 2u32, h: 2u32, pixels: px })?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => Vec.new<u8>(),
+    }
+}
+
+priv fn make_bevel_normal_png(nx: u8, ny: u8, nz: u8) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+    for y in 0u32..16u32 {
+        for x in 0u32..16u32 {
+            // Subtle beveled ridges in tangent space around the target base normal.
+            let ridge: bool = ((x / 4u32) + (y / 4u32)) % 2u32 == 0u32
+            let rx: u8 = if ridge { nx } else if nx > 20u8 { nx - 20u8 } else { nx }
+            px.push(rx); px.push(ny); px.push(nz); px.push(255u8)
+        }
+    }
+    try {
+        image.png_encode(image.Image { w: 16u32, h: 16u32, pixels: px })?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => Vec.new<u8>(),
+    }
+}
+
+/// Builds a valid in-memory binary glTF 2.0 (`.glb`) featuring:
+/// - A unit cube primitive with UVs and normals
+/// - Embedded PNGs: baseColor (SRGB), metallicRoughness (G=rough, B=metal), normalMap
+/// - A `Parent -> Child` node hierarchy (parent pedestal + 2 child arms)
+priv fn build_pbr_hierarchy_glb(norm_x: u8, norm_y: u8, norm_z: u8) -> Vec<u8> {
+    let albedo_png = make_solid_png(224u8, 186u8, 118u8, 255u8)
+    // glTF metallicRoughnessTexture: G = roughness (~0.30 -> 76), B = metallic (~0.90 -> 230)
+    let mr_png = make_solid_png(0u8, 76u8, 230u8, 255u8)
+    let norm_png = make_bevel_normal_png(norm_x, norm_y, norm_z)
+
+    // Front +Z quad + full cube geometry via `MegaBuffer3D` layout: 6 faces * 4 verts = 24 verts.
+    let tmp = rome.render3d.MegaBuffer3D.new()
+    let _ = tmp.append_unit_cube()
+    let v_count: u64 = tmp.vertex_count()
+
+    let bin: Vec<u8> = Vec.new<u8>()
+    let pos_off = bin.len()
+    for vi in 0u64..v_count {
+        let b = vi * 8u64
+        push_u32_le(mut bin, tmp.vert_words[b + 0u64])
+        push_u32_le(mut bin, tmp.vert_words[b + 1u64])
+        push_u32_le(mut bin, tmp.vert_words[b + 2u64])
+    }
+    let pos_len = bin.len() - pos_off
+
+    let norm_off = bin.len()
+    for vi in 0u64..v_count {
+        let b = vi * 8u64
+        push_u32_le(mut bin, tmp.vert_words[b + 3u64])
+        push_u32_le(mut bin, tmp.vert_words[b + 4u64])
+        push_u32_le(mut bin, tmp.vert_words[b + 5u64])
+    }
+    let norm_len = bin.len() - norm_off
+
+    let uv_off = bin.len()
+    for vi in 0u64..v_count {
+        let b = vi * 8u64
+        push_u32_le(mut bin, tmp.vert_words[b + 6u64])
+        push_u32_le(mut bin, tmp.vert_words[b + 7u64])
+    }
+    let uv_len = bin.len() - uv_off
+
+    let idx_off = bin.len()
+    let i_count: u64 = tmp.indices.len()
+    for ii in 0u64..i_count {
+        push_u16_le(mut bin, tmp.indices[ii].to_u16())
+    }
+    let idx_len = bin.len() - idx_off
+    while (bin.len() & 3u64) != 0u64 { bin.push(0u8) }
+
+    let alb_off = bin.len()
+    let alb_len = albedo_png.len()
+    bin.push_bytes(albedo_png.view_of())
+    while (bin.len() & 3u64) != 0u64 { bin.push(0u8) }
+
+    let mr_off = bin.len()
+    let mr_len = mr_png.len()
+    bin.push_bytes(mr_png.view_of())
+    while (bin.len() & 3u64) != 0u64 { bin.push(0u8) }
+
+    let nrm_off = bin.len()
+    let nrm_len = norm_png.len()
+    bin.push_bytes(norm_png.view_of())
+    while (bin.len() & 3u64) != 0u64 { bin.push(0u8) }
+
+    let json_str: str = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":${pos_off},\"byteLength\":${pos_len}},{\"buffer\":0,\"byteOffset\":${norm_off},\"byteLength\":${norm_len}},{\"buffer\":0,\"byteOffset\":${uv_off},\"byteLength\":${uv_len}},{\"buffer\":0,\"byteOffset\":${idx_off},\"byteLength\":${idx_len}},{\"buffer\":0,\"byteOffset\":${alb_off},\"byteLength\":${alb_len}},{\"buffer\":0,\"byteOffset\":${mr_off},\"byteLength\":${mr_len}},{\"buffer\":0,\"byteOffset\":${nrm_off},\"byteLength\":${nrm_len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":${v_count},\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":${v_count},\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":${v_count},\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5123,\"count\":${i_count},\"type\":\"SCALAR\"}],\"images\":[{\"bufferView\":4,\"mimeType\":\"image/png\"},{\"bufferView\":5,\"mimeType\":\"image/png\"},{\"bufferView\":6,\"mimeType\":\"image/png\"}],\"textures\":[{\"source\":0},{\"source\":1},{\"source\":2}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1.0,1.0,1.0,1.0],\"baseColorTexture\":{\"index\":0},\"metallicFactor\":1.0,\"roughnessFactor\":1.0,\"metallicRoughnessTexture\":{\"index\":1}},\"normalTexture\":{\"index\":2,\"scale\":1.2}}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}],\"nodes\":[{\"translation\":[0.0,1.4,0.0],\"scale\":[1.4,0.35,1.4],\"mesh\":0,\"children\":[1,2]},{\"translation\":[-1.4,1.8,0.0],\"scale\":[0.55,1.8,0.55],\"mesh\":0},{\"translation\":[1.4,1.8,0.0],\"scale\":[0.55,1.8,0.55],\"mesh\":0}]}"
+    let jbytes: Vec<u8> = Vec.new<u8>()
+    jbytes.push_bytes(json_str)
+    while (jbytes.len() & 3u64) != 0u64 { jbytes.push(32u8) }
+
+    let total_len: u32 = (12u64 + 8u64 + jbytes.len() + 8u64 + bin.len()).to_u32()
+    let glb: Vec<u8> = Vec.new<u8>()
+    push_u32_le(mut glb, 0x46546C67u32)
+    push_u32_le(mut glb, 2u32)
+    push_u32_le(mut glb, total_len)
+    push_u32_le(mut glb, jbytes.len().to_u32())
+    push_u32_le(mut glb, 0x4E4F534Au32)
+    glb.push_bytes(jbytes.view_of())
+    push_u32_le(mut glb, bin.len().to_u32())
+    push_u32_le(mut glb, 0x004E4942u32)
+    glb.push_bytes(bin.view_of())
+    glb
+}
+
+pub struct PbrRig {
+    pub mega: rome.render3d.MegaBuffer3D,
+    pub r3d: rome.render3d.MeshRenderer3D,
+    pub plane_span: rome.render3d.MeshSpan,
+    pub cube_span: rome.render3d.MeshSpan,
+    pub octa_span: rome.render3d.MeshSpan,
+    pub glb_span: rome.render3d.MeshSpan,
+    pub checker_tex: rome.host.TextureHandle,
+    pub glb_albedo_tex: rome.host.TextureHandle,
+    pub glb_mr_tex: rome.host.TextureHandle,
+    pub glb_norm_tex: rome.host.TextureHandle,
+    pub glb_mat: rome.render3d.PbrMaterial,
+    pub glb_world_mats: Vec<[f32; 16]>,
+}
+
+pub fn PbrRig.attach(
+    surf: rome.host.SurfaceHandle,
+    glb_bytes: [u8],
+) -> PbrRig needs { rome.host.Gfx } fails { rome.host.Error } {
+    let glb = try {
+        rome.assets.load_glb(glb_bytes)?
+    } catch {
+        rome.assets.AssetError.InvalidHeader
+        | rome.assets.AssetError.InvalidChunk
+        | rome.assets.AssetError.TruncatedBuffer
+        | rome.assets.AssetError.UnsupportedAccessor
+        | rome.assets.AssetError.JsonError
+        | rome.assets.AssetError.ImageError => fail rome.host.Error.ResourceFailed {},
+    }
+    if glb.primitives.len() == 0u64 || glb.textures.len() < 3u64 || glb.materials.len() == 0u64 {
+        fail rome.host.Error.ResourceFailed {}
+    }
+
+    let mega = rome.render3d.MegaBuffer3D.new()
+    let plane_span = mega.append_unit_plane(24.0f32)
+    let cube_span = mega.append_unit_cube()
+    let octa_span = mega.append_octahedron()
+    let p0 = glb.primitives[0u64]
+    let glb_span = mega.append_raw(p0.vert_words.view_of(), p0.indices.view_of())
+    mega.upload_gpu(surf)?
+
+    let r3d = rome.render3d.MeshRenderer3D.detached(128u64)
+    r3d.attach_gpu(surf)?
+    r3d.attach_shadows(surf)?
+
+    let checker = build_checker_rgba()
+    let checker_tex = rome.host.Gfx.create_texture(
+        surf, 16u32, 16u32, rome.host.TEX_FMT_RGBA8_SRGB,
+        rome.host.TEX_SAMPLED | rome.host.TEX_GEN_MIPS, checker.view_of(),
+    )?
+    // Albedo MUST be SRGB; metallicRoughness and normal maps MUST be UNORM (linear data)!
+    let t0 = glb.textures[0u64]
+    let glb_albedo_tex = rome.host.Gfx.create_texture(
+        surf, t0.width, t0.height, rome.host.TEX_FMT_RGBA8_SRGB,
+        rome.host.TEX_SAMPLED | rome.host.TEX_GEN_MIPS, t0.pixels.view_of(),
+    )?
+    let t1 = glb.textures[1u64]
+    let glb_mr_tex = rome.host.Gfx.create_texture(
+        surf, t1.width, t1.height, rome.host.TEX_FMT_RGBA8_UNORM,
+        rome.host.TEX_SAMPLED | rome.host.TEX_GEN_MIPS, t1.pixels.view_of(),
+    )?
+    let t2 = glb.textures[2u64]
+    let glb_norm_tex = rome.host.Gfx.create_texture(
+        surf, t2.width, t2.height, rome.host.TEX_FMT_RGBA8_UNORM,
+        rome.host.TEX_SAMPLED | rome.host.TEX_GEN_MIPS, t2.pixels.view_of(),
+    )?
+
+    let md = glb.materials[0u64]
+    let glb_mat = rome.render3d.PbrMaterial {
+        rgba: md.base_color_rgba,
+        albedo_tex: glb_albedo_tex.bindless_idx(),
+        mr_tex: glb_mr_tex.bindless_idx(),
+        normal_tex: glb_norm_tex.bindless_idx(),
+        metallic: md.metallic_factor,
+        roughness: md.roughness_factor,
+        normal_scale: md.normal_scale,
+    }
+    let glb_world_mats = glb.compute_world_matrices()
+    PbrRig {
+        mega, r3d, plane_span, cube_span, octa_span, glb_span,
+        checker_tex, glb_albedo_tex, glb_mr_tex, glb_norm_tex, glb_mat, glb_world_mats,
+    }
+}
+
+pub fn PbrRig.destroy(mut rig: PbrRig, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
+    rome.host.Gfx.destroy_texture(surf, rig.glb_norm_tex)
+    rome.host.Gfx.destroy_texture(surf, rig.glb_mr_tex)
+    rome.host.Gfx.destroy_texture(surf, rig.glb_albedo_tex)
+    rome.host.Gfx.destroy_texture(surf, rig.checker_tex)
+    rig.r3d.destroy(surf)
+    rig.mega.destroy(surf)
+}
+
+pub fn render_showcase_frame(
+    mut rig: PbrRig,
+    surf: rome.host.SurfaceHandle,
+    cam: rome.render3d.Camera3D,
+    fb_w: u32,
+    fb_h: u32,
+    spin_rad: f32,
+    mut out_rgba: [u8],
+) needs { rome.host.Gfx } fails { rome.host.Error } {
+    let aspect: f32 = if fb_h > 0u32 { fb_w.to_f32() / fb_h.to_f32() } else { 16.0f32 / 9.0f32 }
+    let vp = cam.vp_matrix(aspect)
+    let sun_dir = math.Vec3.new(0.70f32, 0.55f32, 0.45f32)
+    let light_vp = rome.render3d.compute_light_vp_relative(
+        cam, math.DVec3.ZERO, sun_dir, 14.0f32, 1.0f32, 60.0f32,
+    )
+
+    rig.r3d.clear()
+    // 1) Checker floor
+    let plane_first = rig.r3d.queued_count().to_u32()
+    let _ = rig.r3d.push_trs_pbr_relative(
+        cam, math.DVec3.ZERO, math.Quat.IDENTITY, math.Vec3.new(28.0f32, 1.0f32, 28.0f32),
+        rome.render3d.PbrMaterial.matte(rome.render3d.pack_rgba(255u8, 255u8, 255u8, 255u8), rig.checker_tex.bindless_idx()),
+    )
+
+    // 2) Material gallery: 4 roughness levels x (metallic row + dielectric row)
+    let cube_first = rig.r3d.queued_count().to_u32()
+    let roughs: [f32; 4] = [0.12f32, 0.35f32, 0.65f32, 0.92f32]
+    let rot_y = math.Quat.from_rotation_y(spin_rad * 0.4f32)
+    for ci in 0u64..4u64 {
+        let x: f64 = -4.5f64 + ci.to_f64() * 3.0f64
+        // Back row: polished -> rough gold metal
+        let _ = rig.r3d.push_trs_pbr_relative(
+            cam, math.DVec3.new(x, 1.0f64, -4.5f64), rot_y, math.Vec3.new(1.2f32, 1.2f32, 1.2f32),
+            rome.render3d.PbrMaterial.metal(rome.render3d.pack_rgba(245u8, 200u8, 92u8, 255u8), roughs[ci]),
+        )
+        // Front row: smooth -> rough crimson dielectric
+        let _ = rig.r3d.push_trs_pbr_relative(
+            cam, math.DVec3.new(x, 0.7f64, 3.5f64), math.Quat.IDENTITY, math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+            rome.render3d.PbrMaterial {
+                rgba: rome.render3d.pack_rgba(215u8, 62u8, 56u8, 255u8),
+                albedo_tex: rome.render3d.NO_TEXTURE_IDX,
+                mr_tex: rome.render3d.NO_TEXTURE_IDX,
+                normal_tex: rome.render3d.NO_TEXTURE_IDX,
+                metallic: 0.0f32,
+                roughness: roughs[ci],
+                normal_scale: 1.0f32,
+            },
+        )
+    }
+    let cube_cnt = rig.r3d.queued_count().to_u32() - cube_first
+
+    // 3) Floating chrome octahedron above gallery
+    let octa_first = rig.r3d.queued_count().to_u32()
+    let _ = rig.r3d.push_trs_pbr_relative(
+        cam, math.DVec3.new(0.0f64, 4.4f64, -4.5f64),
+        math.Quat.from_rotation_y(spin_rad),
+        math.Vec3.new(1.3f32, 1.3f32, 1.3f32),
+        rome.render3d.PbrMaterial.metal(rome.render3d.pack_rgba(235u8, 240u8, 248u8, 255u8), 0.10f32),
+    )
+
+    // 4) glTF Parent -> Child hierarchy with metallicRoughness + normalTexture
+    let glb_first = rig.r3d.queued_count().to_u32()
+    let root_spin = math.Mat4.from_scale_rotation_translation(
+        math.Vec3.ONE,
+        math.Quat.from_rotation_y(spin_rad * 0.6f32),
+        cam.relative_pos(math.DVec3.ZERO),
+    )
+    let n_mats = rig.glb_world_mats.len()
+    for ni in 0u64..n_mats {
+        let local_w = mat4_from_cols(rig.glb_world_mats[ni])
+        let model = root_spin.mul(local_w)
+        let _ = rig.r3d.push_instance_pbr(model, rig.glb_mat)
+    }
+    let glb_cnt = rig.r3d.queued_count().to_u32() - glb_first
+
+    let st = rome.host.Gfx.begin_frame(surf)?
+    if st == 0i32 {
+        rig.r3d.upload_frame(surf, vp, light_vp, sun_dir, 0.28f32)?
+        if rig.r3d.begin_shadow_pass(surf, rig.mega)? {
+            rig.r3d.draw_span(surf, rig.cube_span, cube_first, cube_cnt)
+            rig.r3d.draw_span(surf, rig.octa_span, octa_first, 1u32)
+            rig.r3d.draw_span(surf, rig.glb_span, glb_first, glb_cnt)
+            rome.host.Gfx.end_pass(surf)
+        }
+        let _ = rome.host.Gfx.begin_pass(
+            surf,
+            rome.host.ClearColor.rgba(0.05f32, 0.08f32, 0.13f32, 1.0f32),
+            0.0f32,
+            rome.host.CLEAR_COLOR | rome.host.CLEAR_DEPTH,
+        )?
+        rig.r3d.begin_draw(surf, rig.mega)
+        rig.r3d.draw_span(surf, rig.plane_span, plane_first, 1u32)
+        rig.r3d.draw_span(surf, rig.cube_span, cube_first, cube_cnt)
+        rig.r3d.draw_span(surf, rig.octa_span, octa_first, 1u32)
+        rig.r3d.draw_span(surf, rig.glb_span, glb_first, glb_cnt)
+        rome.host.Gfx.end_pass(surf)
+        if out_rgba.len() > 0u64 {
+            let _ = rome.host.Gfx.end_frame_readback(surf, mut out_rgba)?
+        } else {
+            let _ = rome.host.Gfx.end_frame(surf)?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let ok: bool = provide { rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            try {
+                let config = rome.host.WindowConfig {
+                    width: 1280u32,
+                    height: 720u32,
+                    title: "Rome Example — Forward PBR + glTF Parent->Child + Shadows [WASD/QE | Mouse | Tab lock | ESC]",
+                    present_mode: .Mailbox,
+                    enable_depth: true,
+                }
+                let surf = rome.host.Gfx.open(config)?
+                let locked: bool = true
+                let tab_prev: bool = false
+                rome.host.Gfx.set_cursor_locked(surf, locked)
+
+                let glb_bytes = build_pbr_hierarchy_glb(168u8, 138u8, 225u8)
+                let rig = PbrRig.attach(surf, glb_bytes.view_of())?
+                let cam = rome.render3d.Camera3D.new(
+                    math.DVec3.new(0.0f64, 3.6f64, 9.5f64), 0.0f32, -0.22f32, FOV_Y_RAD, Z_NEAR,
+                )
+                let empty_rb: [u8; 0] = []
+                let prev_ns: u64 = std.perf.now_ns()
+                let spin_rad: f32 = 0.0f32
+
+                loop {
+                    let ps = rome.host.Gfx.poll(surf)
+                    if !ps.open || ps.is_key_down(rome.host.KEY_CODE_ESCAPE) {
+                        break
+                    }
+                    let tab_now = ps.is_key_down(rome.host.KEY_CODE_TAB)
+                    if tab_now && !tab_prev {
+                        locked = !locked
+                        rome.host.Gfx.set_cursor_locked(surf, locked)
+                    }
+                    tab_prev = tab_now
+
+                    let now_ns = std.perf.now_ns()
+                    let dt: f32 = (now_ns.wrapping_sub(prev_ns)).to_f32() * 0.000000001f32
+                    prev_ns = now_ns
+                    let clamped_dt: f32 = if dt > 0.05f32 { 0.05f32 } else { dt }
+                    spin_rad = spin_rad + clamped_dt
+
+                    if locked {
+                        cam.apply_look(ps.mouse_dx, ps.mouse_dy, 0.0025f32)
+                    }
+                    let fwd = cam.forward_flat()
+                    let right = cam.right_flat()
+                    let speed: f64 = 10.0f64 * clamped_dt.to_f64()
+                    if ps.is_key_down(rome.host.KEY_CODE_W) {
+                        cam.pos.x = cam.pos.x + fwd.x.to_f64() * speed
+                        cam.pos.z = cam.pos.z + fwd.z.to_f64() * speed
+                    }
+                    if ps.is_key_down(rome.host.KEY_CODE_S) {
+                        cam.pos.x = cam.pos.x - fwd.x.to_f64() * speed
+                        cam.pos.z = cam.pos.z - fwd.z.to_f64() * speed
+                    }
+                    if ps.is_key_down(rome.host.KEY_CODE_D) {
+                        cam.pos.x = cam.pos.x + right.x.to_f64() * speed
+                        cam.pos.z = cam.pos.z + right.z.to_f64() * speed
+                    }
+                    if ps.is_key_down(rome.host.KEY_CODE_A) {
+                        cam.pos.x = cam.pos.x - right.x.to_f64() * speed
+                        cam.pos.z = cam.pos.z - right.z.to_f64() * speed
+                    }
+                    if ps.is_key_down(rome.host.KEY_CODE_E) { cam.pos.y = cam.pos.y + speed }
+                    if ps.is_key_down(rome.host.KEY_CODE_Q) { cam.pos.y = cam.pos.y - speed }
+
+                    render_showcase_frame(mut rig, surf, cam, ps.fb_width, ps.fb_height, spin_rad, mut empty_rb)?
+                }
+                rig.destroy(surf)
+                rome.host.Gfx.close(surf)
+                true
+            } catch {
+                rome.host.Error.InitFailed {} => false,
+                rome.host.Error.ResourceFailed {} => false,
+                rome.host.Error.PresentFailed { .. } => false,
+            }
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+test "pbr_showcase GPU proof: normalTexture perturbs shading live on GPU and glTF Parent->Child renders cleanly" {
+    provide { rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            let w: u32 = 256u32
+            let h: u32 = 256u32
+            let surf = rome.host.Gfx.open_offscreen_depth(w, h, true)?
+
+            // Build two rigs differing ONLY in normalTexture:
+            //   A: tilted strongly toward -X (away from sun +X) -> darker front face
+            //   B: tilted strongly toward +X (into sun +X)      -> brighter front face
+            let glb_away = build_pbr_hierarchy_glb(16u8, 128u8, 150u8)
+            let glb_toward = build_pbr_hierarchy_glb(245u8, 128u8, 150u8)
+            let rig_a = PbrRig.attach(surf, glb_away.view_of())?
+            let rig_b = PbrRig.attach(surf, glb_toward.view_of())?
+            assert rig_a.glb_world_mats.len() == 3u64
+
+            // Close-up camera aimed straight at the glTF child arm at (+1.96, 2.03, 0).
+            let cam = rome.render3d.Camera3D.new(
+                math.DVec3.new(1.96f64, 2.03f64, 2.2f64), 0.0f32, 0.0f32, FOV_Y_RAD, Z_NEAR,
+            )
+            let byte_len: u64 = w.to_u64() * h.to_u64() * 4u64
+            let rgba_a: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+            let rgba_b: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+
+            render_showcase_frame(mut rig_a, surf, cam, w, h, 0.0f32, mut rgba_a.slice_mut(0u64, byte_len))?
+            render_showcase_frame(mut rig_b, surf, cam, w, h, 0.0f32, mut rgba_b.slice_mut(0u64, byte_len))?
+
+            // Sample center pixel (128, 128) right on the glTF child cube's +Z face:
+            let mid: u64 = (128u64 * w.to_u64() + 128u64) * 4u64
+            let lum_a: u32 = rgba_a[mid].to_u32() + rgba_a[mid + 1u64].to_u32() + rgba_a[mid + 2u64].to_u32()
+            let lum_b: u32 = rgba_b[mid].to_u32() + rgba_b[mid + 1u64].to_u32() + rgba_b[mid + 2u64].to_u32()
+            // Child cube MUST be hit (non-background gold) AND normal perturbation MUST visibly shift luminance!
+            assert lum_b > 180u32
+            assert lum_b > lum_a + 30u32
+
+            // Wide overview frame proves gallery + glTF hierarchy render cleanly with shadows.
+            let wide_cam = rome.render3d.Camera3D.new(
+                math.DVec3.new(0.0f64, 3.6f64, 9.5f64), 0.0f32, -0.22f32, FOV_Y_RAD, Z_NEAR,
+            )
+            render_showcase_frame(mut rig_b, surf, wide_cam, w, h, 0.5f32, mut rgba_b.slice_mut(0u64, byte_len))?
+            let non_bg: u64 = 0u64
+            for i in 0u64..(w.to_u64() * h.to_u64()) {
+                let p = i * 4u64
+                if rgba_b[p] != rgba_b[0u64] || rgba_b[p + 1u64] != rgba_b[1u64] || rgba_b[p + 2u64] != rgba_b[2u64] {
+                    non_bg = non_bg + 1u64
+                }
+            }
+            assert non_bg > 10000u64
+
+            rig_a.destroy(surf)
+            rig_b.destroy(surf)
+            rome.host.Gfx.close(surf)
+        }
+    }
+}

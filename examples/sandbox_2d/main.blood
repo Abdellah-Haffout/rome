@@ -1,0 +1,365 @@
+namespace example.sandbox_2d
+
+// ============================================================================
+// Rome Consumer Example 3 — 2D ChunkedTable + Parallel SIMD + Circles & Sprites
+// Zero `tools/*` dependencies. Single folder, single file.
+// Showcases:
+//   - `rome.core.Entities` + `ChunkedTable` (`SoA` L1 tiles) + `SimClock` + `parallel`
+//   - Single-pass combined `CircleRenderer2D` + `SpriteRenderer2D` (`Bindless Set 0`)
+// Controls: WASD pan | Q/E zoom | Space pause | R reset | ESC quit.
+// ============================================================================
+
+priv const FIXED_DT_NS: u64 = 16666667u64
+priv const ARENA_HALF: f32 = 420.0f32
+priv const PARTICLE_COUNT: u32 = 2048u32
+priv const SEED: u64 = 0x5A1D2D01u64
+
+@derive(Copy, std.SoA)
+pub struct SandboxDotRow {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub radius: f32,
+    pub rgba: u32,
+}
+
+impl rome.core.Columns for SandboxDotRow.SoA {
+    fn col_len(c: SandboxDotRow.SoA) -> u64 { c.len() }
+    fn col_swap_remove_row(mut c: SandboxDotRow.SoA, row: u64) fails { std.NotFound } {
+        let _ = c.swap_remove(row)?
+    }
+    fn col_swap_remove_from(
+        mut dst: SandboxDotRow.SoA,
+        dst_row: u64,
+        mut src: SandboxDotRow.SoA,
+    ) fails { std.NotFound } {
+        let Some(moved) = src.pop() else { fail std.NotFound {} }
+        dst.set(dst_row, moved)?
+    }
+    fn col_truncate(mut c: SandboxDotRow.SoA, len: u64) { c.truncate(len) }
+    fn col_clear(mut c: SandboxDotRow.SoA) { c.clear() }
+}
+
+pub struct Sandbox2D {
+    pub clock: rome.core.SimClock,
+    pub entities: rome.core.Entities,
+    pub dots: rome.core.ChunkedTable<SandboxDotRow.SoA>,
+    pub spin_rad: f32,
+}
+
+pub fn Sandbox2D.new() -> Sandbox2D {
+    let entities = rome.core.Entities.with_capacity(PARTICLE_COUNT)
+    let dots = rome.core.ChunkedTable.with_capacity(0u32, PARTICLE_COUNT) { cap =>
+        SandboxDotRow.SoA.with_capacity(cap)
+    }
+    for i in 0u32..PARTICLE_COUNT {
+        let e_seed = rome.core.Entity.new(i, 1u32)
+        let px = rome.core.rand_f32_range(SEED, 0u64, e_seed, 0u64, -ARENA_HALF + 24.0f32, ARENA_HALF - 24.0f32)
+        let py = rome.core.rand_f32_range(SEED, 0u64, e_seed, 1u64, -ARENA_HALF + 24.0f32, ARENA_HALF - 24.0f32)
+        let vx = rome.core.rand_f32_range(SEED, 0u64, e_seed, 2u64, -140.0f32, 140.0f32)
+        let vy = rome.core.rand_f32_range(SEED, 0u64, e_seed, 3u64, -140.0f32, 140.0f32)
+        let r = rome.core.rand_f32_range(SEED, 0u64, e_seed, 4u64, 3.0f32, 7.5f32)
+        let cr = (80u32 + (rome.core.rand_u32(SEED, 0u64, e_seed, 5u64) & 175u32)).to_u8()
+        let cg = (100u32 + (rome.core.rand_u32(SEED, 0u64, e_seed, 6u64) & 155u32)).to_u8()
+        let cb = (140u32 + (rome.core.rand_u32(SEED, 0u64, e_seed, 7u64) & 115u32)).to_u8()
+        let rgba = rome.render2d.pack_rgba(cr, cg, cb, 235u8)
+        let _spawned: bool = try {
+            let _ = dots.spawn_with(mut entities) { mut cols =>
+                cols.push(SandboxDotRow { x: px, y: py, vx, vy, radius: r, rgba })
+            }?
+            true
+        } catch {
+            rome.core.TableError.InvalidTable { .. }
+            | rome.core.TableError.RowOutOfBounds { .. }
+            | rome.core.TableError.SpawnRejected { .. }
+            | rome.core.TableError.RowCountMismatch { .. } => false,
+        }
+    }
+    Sandbox2D {
+        clock: rome.core.SimClock.fixed(FIXED_DT_NS),
+        entities,
+        dots,
+        spin_rad: 0.0f32,
+    }
+}
+
+priv fn step_dot_chunk(mut ch: rome.core.TableChunk<SandboxDotRow.SoA>, dt: f32) {
+    let v = ch.cols.view_of_mut()
+    let n = v.x.len()
+    if v.y.len() < n || v.vx.len() < n || v.vy.len() < n || v.radius.len() < n {
+        return
+    }
+    let vdt = std.simd.f32x8.splat(dt)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let nx = std.simd.f32x8.fma(std.simd.f32x8.load_slice(v.vx, i), vdt, std.simd.f32x8.load_slice(v.x, i))
+        let ny = std.simd.f32x8.fma(std.simd.f32x8.load_slice(v.vy, i), vdt, std.simd.f32x8.load_slice(v.y, i))
+        std.simd.f32x8.store_slice(nx, mut v.x, i)
+        std.simd.f32x8.store_slice(ny, mut v.y, i)
+        i = i + 8u64
+    }
+    while i < n {
+        v.x[i] = std.f32.fma(v.vx[i], dt, v.x[i])
+        v.y[i] = std.f32.fma(v.vy[i], dt, v.y[i])
+        i = i + 1u64
+    }
+    // Wall bounce + ordered deterministic scratch reduction.
+    let energy: f32 = 0.0f32
+    for j in 0u64..n {
+        let lim: f32 = ARENA_HALF - v.radius[j]
+        if v.x[j] > lim { v.x[j] = lim; v.vx[j] = -std.f32.abs(v.vx[j]) }
+        if v.x[j] < -lim { v.x[j] = -lim; v.vx[j] = std.f32.abs(v.vx[j]) }
+        if v.y[j] > lim { v.y[j] = lim; v.vy[j] = -std.f32.abs(v.vy[j]) }
+        if v.y[j] < -lim { v.y[j] = -lim; v.vy[j] = std.f32.abs(v.vy[j]) }
+        energy = energy + v.x[j] + v.y[j]
+    }
+    ch.scratch_f32 = energy
+    ch.mark_all_dirty()
+}
+
+pub fn Sandbox2D.step(mut s: Sandbox2D, min_work: u64) -> f32 needs { std.tasks.Tasks } {
+    let dt = s.clock.advance(FIXED_DT_NS)
+    s.dots.begin_tick_changes()
+    let work: u64 = s.dots.len()
+    let chs = s.dots.chunks_mut()
+    rome.core.parallel.for_chunks_mut(mut chs, work, min_work, 1u64) { _bi, mut sub =>
+        for li in 0u64..sub.len() {
+            step_dot_chunk(mut sub[li], dt)
+        }
+    }
+    s.spin_rad = s.spin_rad + dt * 1.4f32
+    s.dots.reduce_scratch_f32_ordered()
+}
+
+priv fn build_emblem_rgba() -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(32u64 * 32u64 * 4u64)
+    for y in 0u32..32u32 {
+        for x in 0u32..32u32 {
+            let dx: f32 = x.to_f32() - 15.5f32
+            let dy: f32 = y.to_f32() - 15.5f32
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            let diamond = std.f32.abs(dx) + std.f32.abs(dy)
+            if diamond < 11.0f32 {
+                px.push(250u8); px.push(210u8); px.push(78u8); px.push(255u8)
+            } else if d < 14.5f32 {
+                px.push(56u8); px.push(190u8); px.push(240u8); px.push(255u8)
+            } else {
+                px.push(0u8); px.push(0u8); px.push(0u8); px.push(0u8)
+            }
+        }
+    }
+    px
+}
+
+pub fn render_sandbox(
+    s: Sandbox2D,
+    mut circles: rome.render2d.CircleRenderer2D,
+    mut sprites: rome.render2d.SpriteRenderer2D,
+    emblem_tex: rome.host.TextureHandle,
+    emblem_samp: rome.host.SamplerHandle,
+    surf: rome.host.SurfaceHandle,
+    cam: rome.render2d.Camera2D,
+    fb_w: u32,
+    fb_h: u32,
+    mut out_rgba: [u8],
+) needs { rome.host.Gfx } fails { rome.host.Error } {
+    let aspect: f32 = if fb_h > 0u32 { fb_w.to_f32() / fb_h.to_f32() } else { 16.0f32 / 9.0f32 }
+    let half_h: f32 = cam.half_height
+    let half_w: f32 = half_h * aspect
+    let inv_half_w: f32 = 1.0f32 / half_w
+    let inv_half_h: f32 = 1.0f32 / half_h
+
+    circles.clear()
+    let chs = s.dots.chunks_view()
+    for ci in 0u64..chs.len() {
+        let v = chs[ci].cols.view_of()
+        let n = v.x.len()
+        for i in 0u64..n {
+            circles.push(v.x[i] - cam.x.to_f32(), v.y[i] - cam.y.to_f32(), v.radius[i], v.rgba[i])
+        }
+    }
+
+    sprites.clear()
+    let white = rome.render2d.pack_rgba(255u8, 255u8, 255u8, 255u8)
+    sprites.push_full(-cam.x.to_f32(), -cam.y.to_f32(), 42.0f32, 42.0f32, emblem_tex, emblem_samp, white, s.spin_rad)
+    for k in 0u64..4u64 {
+        let ang = s.spin_rad * 0.7f32 + k.to_f32() * 1.5707963f32
+        let (sa, ca) = std.f32.sin_cos(ang)
+        sprites.push_full(
+            ca * 170.0f32 - cam.x.to_f32(),
+            sa * 170.0f32 - cam.y.to_f32(),
+            26.0f32,
+            26.0f32,
+            emblem_tex,
+            emblem_samp,
+            white,
+            -s.spin_rad * 1.5f32,
+        )
+    }
+
+    let st = rome.host.Gfx.begin_frame(surf)?
+    if st == 0i32 {
+        circles.upload_queued(surf)?
+        sprites.upload_queued(surf)?
+        let _ = rome.host.Gfx.begin_pass(
+            surf,
+            rome.host.ClearColor.rgba(0.05f32, 0.07f32, 0.11f32, 1.0f32),
+            0.0f32,
+            rome.host.CLEAR_COLOR,
+        )?
+        circles.record_in_pass(surf, inv_half_w, inv_half_h, 0.0f32)
+        sprites.record_in_pass(surf, inv_half_w, inv_half_h)
+        rome.host.Gfx.end_pass(surf)
+        if out_rgba.len() > 0u64 {
+            let _ = rome.host.Gfx.end_frame_readback(surf, mut out_rgba)?
+        } else {
+            let _ = rome.host.Gfx.end_frame(surf)?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let ok: bool = provide { std.tasks.PoolTasks, rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            try {
+                let config = rome.host.WindowConfig.default_720p(
+                    "Rome Example — 2D ChunkedTable + SIMD + Circles & Sprites [WASD | Q/E zoom | Space pause | R reset | ESC]",
+                )
+                let surf = rome.host.Gfx.open(config)?
+                let circles = rome.render2d.CircleRenderer2D.create(surf, 4096u64)?
+                let sprites = rome.render2d.SpriteRenderer2D.create(surf, 64u64)?
+                let emblem = build_emblem_rgba()
+                let emblem_tex = rome.host.Gfx.create_texture(
+                    surf, 32u32, 32u32, rome.host.TEX_FMT_RGBA8_SRGB,
+                    rome.host.TEX_SAMPLED | rome.host.TEX_GEN_MIPS, emblem.view_of(),
+                )?
+                let emblem_samp = rome.host.Gfx.create_sampler(
+                    surf, rome.host.FILTER_LINEAR, rome.host.ADDR_CLAMP_EDGE,
+                )?
+
+                let world = Sandbox2D.new()
+                let cam = rome.render2d.Camera2D { x: 0.0f64, y: 0.0f64, half_height: 460.0f32 }
+                let paused: bool = false
+                let space_prev: bool = false
+                let r_prev: bool = false
+                let empty_rb: [u8; 0] = []
+                let prev_ns: u64 = std.perf.now_ns()
+                let accum_ns: u64 = 0u64
+
+                loop {
+                    let ps = rome.host.Gfx.poll(surf)
+                    if !ps.open || ps.is_key_down(rome.host.KEY_CODE_ESCAPE) {
+                        break
+                    }
+                    let space_now = ps.is_key_down(rome.host.KEY_CODE_SPACE)
+                    if space_now && !space_prev { paused = !paused }
+                    space_prev = space_now
+
+                    let r_now = ps.is_key_down(rome.host.KEY_CODE_R)
+                    if r_now && !r_prev { world = Sandbox2D.new() }
+                    r_prev = r_now
+
+                    let now_ns = std.perf.now_ns()
+                    let dt_ns = now_ns.wrapping_sub(prev_ns)
+                    prev_ns = now_ns
+                    let clamped_ns = if dt_ns > 50000000u64 { 50000000u64 } else { dt_ns }
+                    let pan: f64 = cam.half_height.to_f64() * clamped_ns.to_f64() * 0.0000000012f64
+                    if ps.is_key_down(rome.host.KEY_CODE_D) { cam.x = cam.x + pan }
+                    if ps.is_key_down(rome.host.KEY_CODE_A) { cam.x = cam.x - pan }
+                    if ps.is_key_down(rome.host.KEY_CODE_W) { cam.y = cam.y + pan }
+                    if ps.is_key_down(rome.host.KEY_CODE_S) { cam.y = cam.y - pan }
+                    if ps.is_key_down(rome.host.KEY_CODE_Q) {
+                        cam.half_height = std.f32.min(cam.half_height * 1.02f32, 1600.0f32)
+                    }
+                    if ps.is_key_down(rome.host.KEY_CODE_E) {
+                        cam.half_height = std.f32.max(cam.half_height * 0.98f32, 120.0f32)
+                    }
+
+                    if !paused {
+                        accum_ns = accum_ns.wrapping_add(clamped_ns)
+                        while accum_ns >= FIXED_DT_NS {
+                            let _ = world.step(rome.core.parallel.DEFAULT_MIN_WORK)
+                            accum_ns = accum_ns.wrapping_sub(FIXED_DT_NS)
+                        }
+                    }
+
+                    render_sandbox(
+                        world, mut circles, mut sprites, emblem_tex, emblem_samp,
+                        surf, cam, ps.fb_width, ps.fb_height, mut empty_rb,
+                    )?
+                }
+
+                rome.host.Gfx.destroy_sampler(surf, emblem_samp)
+                rome.host.Gfx.destroy_texture(surf, emblem_tex)
+                sprites.destroy(surf)
+                circles.destroy(surf)
+                rome.host.Gfx.close(surf)
+                true
+            } catch {
+                rome.host.Error.InitFailed {} => false,
+                rome.host.Error.ResourceFailed {} => false,
+                rome.host.Error.PresentFailed { .. } => false,
+            }
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+test "sandbox_2d GPU + parallel determinism proof: 1T == PoolTasks and single-pass Circles + Sprites render cleanly" {
+    let w_det = Sandbox2D.new()
+    let w_par = Sandbox2D.new()
+    let sum_det: f32 = 0.0f32
+    let sum_par: f32 = 0.0f32
+    provide { std.tasks.Tasks.Deterministic } {
+        for _ in 0u64..10u64 { sum_det = w_det.step(1u64) }
+    }
+    provide { std.tasks.PoolTasks } {
+        for _ in 0u64..10u64 { sum_par = w_par.step(1u64) }
+    }
+    assert std.f32.to_bits(sum_det) == std.f32.to_bits(sum_par)
+
+    provide { rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            let w: u32 = 256u32
+            let h: u32 = 256u32
+            let surf = rome.host.Gfx.open_offscreen_depth(w, h, false)?
+            let circles = rome.render2d.CircleRenderer2D.create(surf, 4096u64)?
+            let sprites = rome.render2d.SpriteRenderer2D.create(surf, 64u64)?
+            let emblem = build_emblem_rgba()
+            let emblem_tex = rome.host.Gfx.create_texture(
+                surf, 32u32, 32u32, rome.host.TEX_FMT_RGBA8_SRGB,
+                rome.host.TEX_SAMPLED | rome.host.TEX_GEN_MIPS, emblem.view_of(),
+            )?
+            let emblem_samp = rome.host.Gfx.create_sampler(
+                surf, rome.host.FILTER_LINEAR, rome.host.ADDR_CLAMP_EDGE,
+            )?
+
+            let byte_len: u64 = w.to_u64() * h.to_u64() * 4u64
+            let rgba: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+            let cam = rome.render2d.Camera2D { x: 0.0f64, y: 0.0f64, half_height: 460.0f32 }
+            render_sandbox(
+                w_par, mut circles, mut sprites, emblem_tex, emblem_samp,
+                surf, cam, w, h, mut rgba.slice_mut(0u64, byte_len),
+            )?
+
+            // Center pixel (128, 128) MUST be the golden center emblem sprite!
+            let mid: u64 = (128u64 * w.to_u64() + 128u64) * 4u64
+            assert rgba[mid] > 200u8 && rgba[mid + 1u64] > 160u8 && rgba[mid + 2u64] < 140u8
+            let non_bg: u64 = 0u64
+            for i in 0u64..(w.to_u64() * h.to_u64()) {
+                let p = i * 4u64
+                if rgba[p] != rgba[0u64] || rgba[p + 1u64] != rgba[1u64] || rgba[p + 2u64] != rgba[2u64] {
+                    non_bg = non_bg + 1u64
+                }
+            }
+            assert non_bg > 8000u64
+
+            rome.host.Gfx.destroy_sampler(surf, emblem_samp)
+            rome.host.Gfx.destroy_texture(surf, emblem_tex)
+            sprites.destroy(surf)
+            circles.destroy(surf)
+            rome.host.Gfx.close(surf)
+        }
+    }
+}

@@ -15,11 +15,72 @@ pub const INSTANCE3D_WORDS: u64 = 20u64
 /// Packed frame uniforms size (`40 * 4 = 160 B = 10 * 16 B`, zero `vec3`).
 pub const FRAME_UNIFORMS_WORDS: u64 = 40u64
 pub const NO_TEXTURE_IDX: u32 = 0xFFFFFFFFu32
+pub const NO_PBR_TEX_U16: u32 = 0xFFFFu32
+pub const NO_PBR_TEX_PACKED: u32 = 0xFFFFFFFFu32
+priv const PBR_FLAG_EXPLICIT: u32 = 0x01000000u32
 pub const SHADOW_MAP_SIZE: u32 = 2048u32
 
 @inline
 pub fn pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
     r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
+@inline
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Packs optional Bindless `metallicRoughness` (low 16b) and `normal` (high 16b) indices into `4 B`.
+@inline
+pub fn pack_pbr_tex_pair(mr_tex: u32, normal_tex: u32) -> u32 {
+    let lo: u32 = if mr_tex < NO_PBR_TEX_U16 { mr_tex } else { NO_PBR_TEX_U16 }
+    let hi: u32 = if normal_tex < NO_PBR_TEX_U16 { normal_tex } else { NO_PBR_TEX_U16 }
+    lo | (hi << 16u32)
+}
+
+/// Packs Forward PBR scalar factors into `4 B` (`[0..7]=metallic`, `[8..15]=roughness`, `[16..23]=normal_scale`, bit24=explicit).
+@inline
+pub fn pack_pbr_params(metallic: f32, roughness: f32, normal_scale: f32) -> u32 {
+    let m_u8: u32 = (clamp_f32(metallic, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32() & 0xFFu32
+    let r_u8: u32 = (clamp_f32(roughness, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32() & 0xFFu32
+    let ns_u8: u32 = (clamp_f32(normal_scale, 0.0f32, 2.0f32) * 127.5f32 + 0.5f32).to_u32() & 0xFFu32
+    m_u8 | (r_u8 << 8u32) | (ns_u8 << 16u32) | PBR_FLAG_EXPLICIT
+}
+
+/// Compact Forward PBR material (`28 B`, `Copy`), packed straight into `Instance3D` words `16..19` (zero extra instance bytes).
+@derive(Copy, Eq, Show)
+pub struct PbrMaterial {
+    pub rgba: u32,
+    pub albedo_tex: u32,
+    pub mr_tex: u32,
+    pub normal_tex: u32,
+    pub metallic: f32,
+    pub roughness: f32,
+    pub normal_scale: f32,
+}
+
+pub fn PbrMaterial.matte(rgba: u32, albedo_tex: u32) -> PbrMaterial {
+    PbrMaterial {
+        rgba,
+        albedo_tex,
+        mr_tex: NO_TEXTURE_IDX,
+        normal_tex: NO_TEXTURE_IDX,
+        metallic: 0.0f32,
+        roughness: 0.85f32,
+        normal_scale: 1.0f32,
+    }
+}
+
+pub fn PbrMaterial.metal(rgba: u32, roughness: f32) -> PbrMaterial {
+    PbrMaterial {
+        rgba,
+        albedo_tex: NO_TEXTURE_IDX,
+        mr_tex: NO_TEXTURE_IDX,
+        normal_tex: NO_TEXTURE_IDX,
+        metallic: 1.0f32,
+        roughness,
+        normal_scale: 1.0f32,
+    }
 }
 
 /// Reusable 3D renderer backed by double-buffered ReBAR BDA pools + optional directional shadow pass.
@@ -174,13 +235,12 @@ pub fn MeshRenderer3D.clear(mut r: MeshRenderer3D) {
     r.queued = 0u64
 }
 
-/// Appends one camera-relative `80 B` instance (`std430` column-major `Mat4` + color + bindless tex idx).
+/// Appends one camera-relative `80 B` PBR instance (`std430` column-major `Mat4` + packed PBR words).
 @inline
-pub fn MeshRenderer3D.push_instance(
+pub fn MeshRenderer3D.push_instance_pbr(
     mut r: MeshRenderer3D,
     model: math.Mat4,
-    rgba: u32,
-    tex_idx: u32,
+    mat: PbrMaterial,
 ) -> u32 {
     let q: u64 = r.queued
     let base: u64 = q * INSTANCE3D_WORDS
@@ -203,12 +263,38 @@ pub fn MeshRenderer3D.push_instance(
     r.staging_words[base + 13u64] = std.f32.to_bits(model.w_axis.y)
     r.staging_words[base + 14u64] = std.f32.to_bits(model.w_axis.z)
     r.staging_words[base + 15u64] = std.f32.to_bits(model.w_axis.w)
-    r.staging_words[base + 16u64] = rgba
-    r.staging_words[base + 17u64] = tex_idx
-    r.staging_words[base + 18u64] = 0u32
-    r.staging_words[base + 19u64] = 0u32
+    r.staging_words[base + 16u64] = mat.rgba
+    r.staging_words[base + 17u64] = mat.albedo_tex
+    r.staging_words[base + 18u64] = pack_pbr_tex_pair(mat.mr_tex, mat.normal_tex)
+    r.staging_words[base + 19u64] = pack_pbr_params(mat.metallic, mat.roughness, mat.normal_scale)
     r.queued = q + 1u64
     q.to_u32()
+}
+
+/// Appends one camera-relative `80 B` matte dielectric instance (backwards-compatible helper).
+@inline
+pub fn MeshRenderer3D.push_instance(
+    mut r: MeshRenderer3D,
+    model: math.Mat4,
+    rgba: u32,
+    tex_idx: u32,
+) -> u32 {
+    r.push_instance_pbr(model, PbrMaterial.matte(rgba, tex_idx))
+}
+
+/// Floating-Origin helper with full PBR material: subtracts `cam.pos` in `f64` before `Mat4`.
+@inline
+pub fn MeshRenderer3D.push_trs_pbr_relative(
+    mut r: MeshRenderer3D,
+    cam: Camera3D,
+    world_pos: math.DVec3,
+    rot: math.Quat,
+    scale: math.Vec3,
+    mat: PbrMaterial,
+) -> u32 {
+    let rel = cam.relative_pos(world_pos)
+    let model = math.Mat4.from_scale_rotation_translation(scale, rot, rel)
+    r.push_instance_pbr(model, mat)
 }
 
 /// Floating-Origin helper: subtracts `cam.pos` in `f64` before constructing `Mat4`.
@@ -222,9 +308,7 @@ pub fn MeshRenderer3D.push_trs_relative(
     rgba: u32,
     tex_idx: u32,
 ) -> u32 {
-    let rel = cam.relative_pos(world_pos)
-    let model = math.Mat4.from_scale_rotation_translation(scale, rot, rel)
-    r.push_instance(model, rgba, tex_idx)
+    r.push_trs_pbr_relative(cam, world_pos, rot, scale, PbrMaterial.matte(rgba, tex_idx))
 }
 
 @inline

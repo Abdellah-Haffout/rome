@@ -8,8 +8,8 @@ struct Instance3D {
     mat4 model;
     uint rgba;
     uint tex_idx;
-    uint flags;
-    uint _pad;
+    uint pbr_tex_packed;
+    uint pbr_params;
 };
 
 layout(buffer_reference, std430) readonly buffer FrameBuffer {

@@ -1,0 +1,471 @@
+namespace example.physics_audio_3d
+
+// ============================================================================
+// Rome Consumer Example 2 — 3D Box3D Physics Tower + Spatial Audio + PBR
+// Zero `tools/*` dependencies. Single folder, single file.
+// Showcases:
+//   - Vendored `physics3` (`Box3D`) rigid-body stacking & projectile impacts
+//   - `rome.audio.AudioMixer` spatial panning, `soft_clip`, `reset()`, and `NativeAudio`
+//   - `rome.render3d` Forward PBR + `2048x2048 3x3 PCF` shadows + `Frustum3D` culling
+// Controls: WASD/QE move | Mouse look | Space launch box | R reset | Tab lock | ESC quit.
+// ============================================================================
+
+priv const FIXED_DT_NS: u64 = 16666667u64
+priv const FIXED_DT_S: f32 = 0.016666667f32
+priv const FOV_Y_RAD: f32 = 1.0471976f32
+priv const Z_NEAR: f32 = 0.25f32
+
+pub struct TowerWorld {
+    pub phys: physics3.World,
+    pub entities: rome.core.Entities,
+    pub bodies: Vec<physics.BodyId>,
+    pub sizes: Vec<f32>,
+    pub colors: Vec<u32>,
+    pub is_metal: Vec<bool>,
+    pub total_hits: u64,
+    pub tick: u64,
+}
+
+priv fn add_box(
+    mut phys: physics3.World,
+    mut entities: rome.core.Entities,
+    mut bodies: Vec<physics.BodyId>,
+    mut sizes: Vec<f32>,
+    mut colors: Vec<u32>,
+    mut is_metal: Vec<bool>,
+    pos: math.Vec3,
+    vel: math.Vec3,
+    size: f32,
+    rgba: u32,
+    metal: bool,
+) {
+    let ent_opt: Option<rome.core.Entity> = try {
+        .Some(entities.alloc(rome.core.Location.new(0u32, bodies.len().to_u32()))?)
+    } catch {
+        rome.core.SpawnRejected { .. } => .None,
+    }
+    let Some(e) = ent_opt else { return }
+    let half: f32 = size * 0.5f32
+    let bdef = physics3.BodyDef {
+        kind: .Dynamic,
+        pose: physics3.Pose { p: pos, q: math.Quat.IDENTITY },
+        tag: e.to_u64(),
+        can_sleep: true,
+    }
+    let sdef = physics3.ShapeDef {
+        surface: physics.Surface { friction: 0.65f32, restitution: 0.22f32, rolling_resistance: 0.0f32 },
+        density: if metal { 900.0f32 } else { 380.0f32 },
+        hit_events: true,
+        touch_events: false,
+    }
+    let bid_opt: Option<physics.BodyId> = try {
+        let bid = phys.add_body(bdef)?
+        let _ = phys.add_shape(bid, physics3.box(half, half, half), sdef)?
+        if vel.x * vel.x + vel.y * vel.y + vel.z * vel.z > 0.001f32 {
+            if phys.body(bid) is .Some(bv) {
+                let imp = math.Vec3.new(vel.x * bv.mass, vel.y * bv.mass, vel.z * bv.mass)
+                let _ = phys.add_impulse(bid, imp, math.Vec3.ZERO)
+            }
+        }
+        .Some(bid)
+    } catch {
+        physics.Refused.Stale
+        | physics.Refused.BadNumber
+        | physics.Refused.BadShape
+        | physics.Refused.Full
+        | physics.Refused.NotStatic => .None,
+    }
+    if bid_opt is .Some(bid) {
+        bodies.push(bid)
+        sizes.push(size)
+        colors.push(rgba)
+        is_metal.push(metal)
+    }
+}
+
+pub fn TowerWorld.new() -> TowerWorld {
+    let phys = physics3.World.new(physics3.WorldDef {
+        gravity: math.Vec3.new(0.0f32, -9.81f32, 0.0f32),
+        substeps: 4u32,
+        bounce_speed: 0.8f32,
+        hit_speed: 0.8f32,
+        can_sleep: true,
+        continuous: true,
+    })
+    let gdef = physics3.BodyDef {
+        kind: .Static,
+        pose: physics3.Pose { p: math.Vec3.new(0.0f32, -1.0f32, 0.0f32), q: math.Quat.IDENTITY },
+        tag: 0u64,
+        can_sleep: false,
+    }
+    let gsdef = physics3.ShapeDef {
+        surface: physics.Surface { friction: 0.75f32, restitution: 0.15f32, rolling_resistance: 0.0f32 },
+        density: 0.0f32,
+        hit_events: false,
+        touch_events: false,
+    }
+    let _ground_ok: bool = try {
+        let gb = phys.add_body(gdef)?
+        let _ = phys.add_shape(gb, physics3.box(30.0f32, 1.0f32, 30.0f32), gsdef)?
+        true
+    } catch {
+        physics.Refused.Stale
+        | physics.Refused.BadNumber
+        | physics.Refused.BadShape
+        | physics.Refused.Full
+        | physics.Refused.NotStatic => false,
+    }
+
+    let entities = rome.core.Entities.with_capacity(64u32)
+    let bodies: Vec<physics.BodyId> = Vec.with_capacity<physics.BodyId>(32u64)
+    let sizes: Vec<f32> = Vec.with_capacity<f32>(32u64)
+    let colors: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    let is_metal: Vec<bool> = Vec.with_capacity<bool>(32u64)
+
+    let wood_a = rome.render3d.pack_rgba(204u8, 132u8, 76u8, 255u8)
+    let wood_b = rome.render3d.pack_rgba(176u8, 108u8, 62u8, 255u8)
+    let gold = rome.render3d.pack_rgba(242u8, 198u8, 86u8, 255u8)
+
+    // 3-tier pyramid (6 dynamic boxes) slightly elevated so initial drop rings on impact.
+    for xi in 0u64..3u64 {
+        let x: f32 = -1.25f32 + xi.to_f32() * 1.25f32
+        add_box(mut phys, mut entities, mut bodies, mut sizes, mut colors, mut is_metal,
+            math.Vec3.new(x, 0.85f32, -3.5f32), math.Vec3.ZERO, 1.0f32, wood_a, false)
+    }
+    for xi in 0u64..2u64 {
+        let x: f32 = -0.625f32 + xi.to_f32() * 1.25f32
+        add_box(mut phys, mut entities, mut bodies, mut sizes, mut colors, mut is_metal,
+            math.Vec3.new(x, 2.05f32, -3.5f32), math.Vec3.ZERO, 1.0f32, wood_b, false)
+    }
+    add_box(mut phys, mut entities, mut bodies, mut sizes, mut colors, mut is_metal,
+        math.Vec3.new(0.0f32, 3.30f32, -3.5f32), math.Vec3.ZERO, 1.05f32, gold, true)
+
+    TowerWorld { phys, entities, bodies, sizes, colors, is_metal, total_hits: 0u64, tick: 0u64 }
+}
+
+pub fn TowerWorld.launch_from_camera(mut w: TowerWorld, cam: rome.render3d.Camera3D) {
+    let fwd = cam.forward()
+    let spawn = math.Vec3.new(
+        cam.pos.x.to_f32() + fwd.x * 1.6f32,
+        cam.pos.y.to_f32() + fwd.y * 1.6f32,
+        cam.pos.z.to_f32() + fwd.z * 1.6f32,
+    )
+    let vel = math.Vec3.new(fwd.x * 18.0f32, fwd.y * 18.0f32 + 1.5f32, fwd.z * 18.0f32)
+    add_box(mut w.phys, mut w.entities, mut w.bodies, mut w.sizes, mut w.colors, mut w.is_metal,
+        spawn, vel, 0.72f32, rome.render3d.pack_rgba(220u8, 82u8, 64u8, 255u8), true)
+}
+
+pub fn TowerWorld.step(
+    mut w: TowerWorld,
+    mut mixer: rome.audio.AudioMixer,
+    cam: rome.render3d.Camera3D,
+) {
+    let _ = w.phys.step(FIXED_DT_S)
+    let lpos = math.Vec3.new(cam.pos.x.to_f32(), cam.pos.y.to_f32(), cam.pos.z.to_f32())
+    let lright = cam.right_flat()
+    let hits = w.phys.events.hits.view_of()
+    w.total_hits = w.total_hits.wrapping_add(hits.len())
+    for hi in 0u64..hits.len() {
+        mixer.play_impact_3d(hits[hi].point, lpos, lright, hits[hi].speed)
+    }
+    w.tick = w.tick.wrapping_add(1u64)
+}
+
+priv fn mat4_to_cols(m: math.Mat4) -> [f32; 16] {
+    [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w,
+        m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w,
+        m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w,
+        m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w,
+    ]
+}
+
+priv fn build_checker_rgba() -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+    for y in 0u32..16u32 {
+        for x in 0u32..16u32 {
+            let dark: bool = ((x / 4u32) + (y / 4u32)) % 2u32 == 0u32
+            if dark {
+                px.push(44u8); px.push(52u8); px.push(64u8); px.push(255u8)
+            } else {
+                px.push(78u8); px.push(88u8); px.push(102u8); px.push(255u8)
+            }
+        }
+    }
+    px
+}
+
+pub fn render_tower(
+    w: TowerWorld,
+    mut r3d: rome.render3d.MeshRenderer3D,
+    mega: rome.render3d.MegaBuffer3D,
+    plane_span: rome.render3d.MeshSpan,
+    cube_span: rome.render3d.MeshSpan,
+    checker_tex: rome.host.TextureHandle,
+    surf: rome.host.SurfaceHandle,
+    cam: rome.render3d.Camera3D,
+    fb_w: u32,
+    fb_h: u32,
+    mut out_rgba: [u8],
+) -> (u64, u64) needs { rome.host.Gfx } fails { rome.host.Error } {
+    let aspect: f32 = if fb_h > 0u32 { fb_w.to_f32() / fb_h.to_f32() } else { 16.0f32 / 9.0f32 }
+    let vp = cam.vp_matrix(aspect)
+    let frust = rome.sim.frustum3d.Frustum3D.from_vp_reverse_z(mat4_to_cols(vp))
+    let sun_dir = math.Vec3.new(0.55f32, 0.72f32, 0.42f32)
+    let light_vp = rome.render3d.compute_light_vp_relative(
+        cam, math.DVec3.new(0.0f64, 0.0f64, -3.5f64), sun_dir, 14.0f32, 1.0f32, 60.0f32,
+    )
+
+    r3d.clear()
+    let plane_first = r3d.queued_count().to_u32()
+    let _ = r3d.push_trs_pbr_relative(
+        cam, math.DVec3.ZERO, math.Quat.IDENTITY, math.Vec3.new(36.0f32, 1.0f32, 36.0f32),
+        rome.render3d.PbrMaterial.matte(rome.render3d.pack_rgba(255u8, 255u8, 255u8, 255u8), checker_tex.bindless_idx()),
+    )
+
+    let cube_first = r3d.queued_count().to_u32()
+    let culled: u64 = 0u64
+    let n = w.bodies.len()
+    for i in 0u64..n {
+        if w.phys.body(w.bodies[i]) is .Some(bv) {
+            let wp = math.DVec3.new(bv.pose.p.x.to_f64(), bv.pose.p.y.to_f64(), bv.pose.p.z.to_f64())
+            let rel = cam.relative_pos(wp)
+            let rad: f32 = w.sizes[i] * 0.87f32
+            if frust.intersects_sphere(rel.x, rel.y, rel.z, rad) {
+                let mat = if w.is_metal[i] {
+                    rome.render3d.PbrMaterial.metal(w.colors[i], 0.22f32)
+                } else {
+                    rome.render3d.PbrMaterial.matte(w.colors[i], rome.render3d.NO_TEXTURE_IDX)
+                }
+                let s = w.sizes[i]
+                let _ = r3d.push_trs_pbr_relative(cam, wp, bv.pose.q, math.Vec3.new(s, s, s), mat)
+            } else {
+                culled = culled + 1u64
+            }
+        }
+    }
+    let cube_cnt = r3d.queued_count().to_u32() - cube_first
+
+    let st = rome.host.Gfx.begin_frame(surf)?
+    if st == 0i32 {
+        r3d.upload_frame(surf, vp, light_vp, sun_dir, 0.28f32)?
+        if r3d.begin_shadow_pass(surf, mega)? {
+            r3d.draw_span(surf, cube_span, cube_first, cube_cnt)
+            rome.host.Gfx.end_pass(surf)
+        }
+        let _ = rome.host.Gfx.begin_pass(
+            surf,
+            rome.host.ClearColor.rgba(0.06f32, 0.09f32, 0.14f32, 1.0f32),
+            0.0f32,
+            rome.host.CLEAR_COLOR | rome.host.CLEAR_DEPTH,
+        )?
+        r3d.begin_draw(surf, mega)
+        r3d.draw_span(surf, plane_span, plane_first, 1u32)
+        r3d.draw_span(surf, cube_span, cube_first, cube_cnt)
+        rome.host.Gfx.end_pass(surf)
+        if out_rgba.len() > 0u64 {
+            let _ = rome.host.Gfx.end_frame_readback(surf, mut out_rgba)?
+        } else {
+            let _ = rome.host.Gfx.end_frame(surf)?
+        }
+    }
+    (r3d.queued_count(), culled)
+}
+
+pub fn main() -> u8 {
+    let ok: bool = provide { rome.host.GfxSys, rome.host.AudioSys } {
+        provide { rome.host.NativeGfx, rome.host.NativeAudio } {
+            try {
+                let config = rome.host.WindowConfig {
+                    width: 1280u32,
+                    height: 720u32,
+                    title: "Rome Example — Box3D Tower + Spatial Audio + PBR [WASD/QE | Space launch | R reset | Tab lock | ESC]",
+                    present_mode: .Fifo,
+                    enable_depth: true,
+                }
+                let surf = rome.host.Gfx.open(config)?
+                let audio_dev = rome.host.Audio.open(rome.audio.SAMPLE_RATE)
+                let locked: bool = true
+                let tab_prev: bool = false
+                let space_prev: bool = false
+                let r_prev: bool = false
+                rome.host.Gfx.set_cursor_locked(surf, locked)
+
+                let mega = rome.render3d.MegaBuffer3D.new()
+                let plane_span = mega.append_unit_plane(28.0f32)
+                let cube_span = mega.append_unit_cube()
+                mega.upload_gpu(surf)?
+                let r3d = rome.render3d.MeshRenderer3D.detached(128u64)
+                r3d.attach_gpu(surf)?
+                r3d.attach_shadows(surf)?
+                let checker = build_checker_rgba()
+                let checker_tex = rome.host.Gfx.create_texture(
+                    surf, 16u32, 16u32, rome.host.TEX_FMT_RGBA8_SRGB,
+                    rome.host.TEX_SAMPLED | rome.host.TEX_GEN_MIPS, checker.view_of(),
+                )?
+
+                let world = TowerWorld.new()
+                let mixer = rome.audio.AudioMixer.new()
+                let cam = rome.render3d.Camera3D.new(
+                    math.DVec3.new(0.0f64, 3.0f64, 5.5f64), 0.0f32, -0.18f32, FOV_Y_RAD, Z_NEAR,
+                )
+                let empty_rb: [u8; 0] = []
+                let prev_ns: u64 = std.perf.now_ns()
+                let accum_ns: u64 = 0u64
+
+                loop {
+                    let ps = rome.host.Gfx.poll(surf)
+                    if !ps.open || ps.is_key_down(rome.host.KEY_CODE_ESCAPE) {
+                        break
+                    }
+                    let tab_now = ps.is_key_down(rome.host.KEY_CODE_TAB)
+                    if tab_now && !tab_prev {
+                        locked = !locked
+                        rome.host.Gfx.set_cursor_locked(surf, locked)
+                    }
+                    tab_prev = tab_now
+
+                    let space_now = ps.is_key_down(rome.host.KEY_CODE_SPACE)
+                    if space_now && !space_prev {
+                        world.launch_from_camera(cam)
+                        mixer.play_clip(rome.audio.CLIP_KICK, 0.55f32, 0.0f32, 1.0f32)
+                    }
+                    space_prev = space_now
+
+                    let r_now = ps.is_key_down(rome.host.KEY_CODE_R)
+                    if r_now && !r_prev {
+                        world = TowerWorld.new()
+                        mixer.reset()
+                    }
+                    r_prev = r_now
+
+                    let now_ns = std.perf.now_ns()
+                    let dt_ns = now_ns.wrapping_sub(prev_ns)
+                    prev_ns = now_ns
+                    let clamped_ns = if dt_ns > 50000000u64 { 50000000u64 } else { dt_ns }
+                    accum_ns = accum_ns.wrapping_add(clamped_ns)
+
+                    if locked {
+                        cam.apply_look(ps.mouse_dx, ps.mouse_dy, 0.0025f32)
+                    }
+                    let fwd = cam.forward_flat()
+                    let right = cam.right_flat()
+                    let speed: f64 = 10.0f64 * clamped_ns.to_f64() * 0.000000001f64
+                    if ps.is_key_down(rome.host.KEY_CODE_W) {
+                        cam.pos.x = cam.pos.x + fwd.x.to_f64() * speed
+                        cam.pos.z = cam.pos.z + fwd.z.to_f64() * speed
+                    }
+                    if ps.is_key_down(rome.host.KEY_CODE_S) {
+                        cam.pos.x = cam.pos.x - fwd.x.to_f64() * speed
+                        cam.pos.z = cam.pos.z - fwd.z.to_f64() * speed
+                    }
+                    if ps.is_key_down(rome.host.KEY_CODE_D) {
+                        cam.pos.x = cam.pos.x + right.x.to_f64() * speed
+                        cam.pos.z = cam.pos.z + right.z.to_f64() * speed
+                    }
+                    if ps.is_key_down(rome.host.KEY_CODE_A) {
+                        cam.pos.x = cam.pos.x - right.x.to_f64() * speed
+                        cam.pos.z = cam.pos.z - right.z.to_f64() * speed
+                    }
+                    if ps.is_key_down(rome.host.KEY_CODE_E) { cam.pos.y = cam.pos.y + speed }
+                    if ps.is_key_down(rome.host.KEY_CODE_Q) { cam.pos.y = cam.pos.y - speed }
+
+                    while accum_ns >= FIXED_DT_NS {
+                        world.step(mut mixer, cam)
+                        if !audio_dev.is_live() || rome.host.Audio.queued_frames(audio_dev) < 2400u32 {
+                            let _ = mixer.pump_to_host(audio_dev, 800u32)
+                        }
+                        accum_ns = accum_ns.wrapping_sub(FIXED_DT_NS)
+                    }
+
+                    let _ = render_tower(
+                        world, mut r3d, mega, plane_span, cube_span, checker_tex,
+                        surf, cam, ps.fb_width, ps.fb_height, mut empty_rb,
+                    )?
+                }
+                rome.host.Audio.close(audio_dev)
+                rome.host.Gfx.destroy_texture(surf, checker_tex)
+                r3d.destroy(surf)
+                mega.destroy(surf)
+                rome.host.Gfx.close(surf)
+                true
+            } catch {
+                rome.host.Error.InitFailed {} => false,
+                rome.host.Error.ResourceFailed {} => false,
+                rome.host.Error.PresentFailed { .. } => false,
+            }
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+test "physics_audio_3d GPU proof: Box3D tower collapse, projectile hit, spatial audio soft_clip + reset, and Frustum3D cull" {
+    provide { rome.host.GfxSys } {
+        provide { rome.host.NativeGfx, rome.host.NullAudio } {
+            let w: u32 = 256u32
+            let h: u32 = 144u32
+            let surf = rome.host.Gfx.open_offscreen_depth(w, h, true)?
+            let audio_dev = rome.host.Audio.open(rome.audio.SAMPLE_RATE)
+
+            let mega = rome.render3d.MegaBuffer3D.new()
+            let plane_span = mega.append_unit_plane(28.0f32)
+            let cube_span = mega.append_unit_cube()
+            mega.upload_gpu(surf)?
+            let r3d = rome.render3d.MeshRenderer3D.detached(128u64)
+            r3d.attach_gpu(surf)?
+            r3d.attach_shadows(surf)?
+            let checker = build_checker_rgba()
+            let checker_tex = rome.host.Gfx.create_texture(
+                surf, 16u32, 16u32, rome.host.TEX_FMT_RGBA8_SRGB,
+                rome.host.TEX_SAMPLED | rome.host.TEX_GEN_MIPS, checker.view_of(),
+            )?
+
+            let world = TowerWorld.new()
+            let mixer = rome.audio.AudioMixer.new()
+            let cam = rome.render3d.Camera3D.new(
+                math.DVec3.new(0.0f64, 2.5f64, 5.5f64), 0.0f32, -0.15f32, FOV_Y_RAD, Z_NEAR,
+            )
+
+            // Let pyramid drop & settle, then launch projectile into it.
+            for ti in 0u64..120u64 {
+                if ti == 45u64 {
+                    world.launch_from_camera(cam)
+                    mixer.play_clip(rome.audio.CLIP_KICK, 0.55f32, 0.0f32, 1.0f32)
+                }
+                world.step(mut mixer, cam)
+                let _ = mixer.pump_to_host(audio_dev, 800u32)
+            }
+            assert world.bodies.len() == 7u64
+            assert world.total_hits > 0u64
+            assert mixer.events_triggered > 1u64
+            assert mixer.last_peak < 0.98f32
+
+            let byte_len: u64 = w.to_u64() * h.to_u64() * 4u64
+            let rgba: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+            let (vis_front, _c_front) = render_tower(
+                world, mut r3d, mega, plane_span, cube_span, checker_tex,
+                surf, cam, w, h, mut rgba.slice_mut(0u64, byte_len),
+            )?
+            assert vis_front >= 5u64
+
+            // Look 180 degrees away: Frustum3D MUST cull all tower bodies behind the camera.
+            let back_cam = rome.render3d.Camera3D.new(
+                math.DVec3.new(0.0f64, 2.5f64, 5.5f64), 3.14159265f32, 0.0f32, FOV_Y_RAD, Z_NEAR,
+            )
+            let (vis_back, c_back) = render_tower(
+                world, mut r3d, mega, plane_span, cube_span, checker_tex,
+                surf, back_cam, w, h, mut rgba.slice_mut(0u64, byte_len),
+            )?
+            assert vis_back == 1u64 && c_back == 7u64
+
+            mixer.reset()
+            assert mixer.active_voices() == 0u64 && mixer.events_triggered == 0u64
+
+            rome.host.Audio.close(audio_dev)
+            rome.host.Gfx.destroy_texture(surf, checker_tex)
+            r3d.destroy(surf)
+            mega.destroy(surf)
+            rome.host.Gfx.close(surf)
+        }
+    }
+}

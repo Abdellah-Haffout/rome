@@ -191,3 +191,46 @@ test "load_glb rejects overflowing bufferView offsets and short byteStride clean
     }
     assert st_ok
 }
+
+test "load_glb resolves Parent->Child node hierarchy, explicit matrix, cycles, and PBR metallic-roughness/normal materials" {
+    let px: Vec<u8> = [
+        128u8, 128u8, 255u8, 255u8,  128u8, 128u8, 255u8, 255u8,
+        128u8, 128u8, 255u8, 255u8,  128u8, 128u8, 255u8, 255u8,
+    ]
+    let png = image.png_encode(image.Image { w: 2u32, h: 2u32, pixels: px })?
+
+    let bin: Vec<u8> = Vec.new<u8>()
+    push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 0.0f32)
+    push_f32_le(mut bin, 1.0f32); push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 0.0f32)
+    push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 1.0f32); push_f32_le(mut bin, 0.0f32)
+    let png_off = bin.len()
+    let png_len = png.len()
+    bin.push_bytes(png.view_of())
+
+    // Node 0 (parent): translate (10, 0, 0), scale (2, 2, 2), child -> [1]
+    // Node 1 (child):  translate (0, 3, -1) -> world pos MUST be (10, 6, -2)!
+    // Node 2 (matrix): explicit translation matrix (1, 2, 3) with cycle back to 0 (must not loop!)
+    let json_str: str = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,2]}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":${png_off},\"byteLength\":${png_len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],\"images\":[{\"bufferView\":1,\"mimeType\":\"image/png\"}],\"textures\":[{\"source\":0},{\"source\":0}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.8,0.4,0.2,1.0],\"metallicFactor\":0.75,\"roughnessFactor\":0.35,\"metallicRoughnessTexture\":{\"index\":0}},\"normalTexture\":{\"index\":1,\"scale\":1.25}}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"material\":0}]}],\"nodes\":[{\"translation\":[10.0,0.0,0.0],\"scale\":[2.0,2.0,2.0],\"children\":[1]},{\"translation\":[0.0,3.0,-1.0],\"mesh\":0},{\"matrix\":[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,1.0,2.0,3.0,1.0],\"children\":[0]}]}"
+    let glb = pack_glb_for_test(json_str, bin.view_of())
+    let asset = load_glb(glb.view_of())?
+
+    assert asset.scene_roots.len() == 2u64
+    assert asset.materials.len() == 1u64
+    let mat = asset.materials[0u64]
+    assert std.f32.abs(mat.metallic_factor - 0.75f32) < 0.001f32
+    assert std.f32.abs(mat.roughness_factor - 0.35f32) < 0.001f32
+    assert mat.metallic_roughness_tex == .Some(0u32)
+    assert mat.normal_tex == .Some(1u32)
+    assert std.f32.abs(mat.normal_scale - 1.25f32) < 0.001f32
+
+    let wm = asset.compute_world_matrices()
+    assert wm.len() == 3u64
+    // Child node 1 inherits parent translation (10,0,0) + scale 2 -> (10, 6, -2).
+    assert std.f32.abs(wm[1u64][12u64] - 10.0f32) < 0.001f32
+    assert std.f32.abs(wm[1u64][13u64] - 6.0f32) < 0.001f32
+    assert std.f32.abs(wm[1u64][14u64] - (-2.0f32)) < 0.001f32
+    // Explicit matrix node 2 translation (1, 2, 3).
+    assert std.f32.abs(wm[2u64][12u64] - 1.0f32) < 0.001f32
+    assert std.f32.abs(wm[2u64][13u64] - 2.0f32) < 0.001f32
+    assert std.f32.abs(wm[2u64][14u64] - 3.0f32) < 0.001f32
+}
