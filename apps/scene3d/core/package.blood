@@ -1,0 +1,9 @@
+Package {
+    name: "rome.scene3d.core"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "rome.core", caps: [] }
+        Dep { name: "math", source: .Blood }
+    ]
+}

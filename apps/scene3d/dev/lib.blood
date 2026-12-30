@@ -1,0 +1,369 @@
+namespace rome.scene3d.dev
+
+// ============================================================================
+// Headless Offscreen Vulkan 3D + MCP Dev Harness (`apps/scene3d/dev`)
+// Proves Reverse-Z occlusion, CCW + CULL_BACK winding, Floating Origin at 10 km,
+// Mega-Buffer multi-mesh instancing, and BDA instance transforms — zero window!
+// ============================================================================
+
+pub const DEFAULT_WIDTH: u32 = 640u32
+pub const DEFAULT_HEIGHT: u32 = 360u32
+priv const FOV_Y_RAD: f32 = 1.0471976f32
+priv const Z_NEAR: f32 = 0.25f32
+
+@derive(Eq, Show, std.Json)
+pub struct Inspect3DResult {
+    pub tick: u64,
+    pub world_hash: u64,
+    pub cam_x: f64,
+    pub cam_y: f64,
+    pub cam_z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub spin_rad: f32,
+    pub mega_verts: u64,
+    pub mega_indices: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Capture3DResult {
+    pub tick: u64,
+    pub world_hash: u64,
+    pub width: u32,
+    pub height: u32,
+    pub instances: u64,
+    pub render_us: u64,
+    pub diff_pixels: u64,
+    pub stats: rome.agent.PixelStats,
+}
+
+pub struct Session3D {
+    pub world: rome.scene3d.core.Scene3DWorld,
+    pub mega: rome.render3d.MegaBuffer3D,
+    pub r3d: rome.render3d.MeshRenderer3D,
+    pub plane_span: rome.render3d.MeshSpan,
+    pub cube_span: rome.render3d.MeshSpan,
+    pub octa_span: rome.render3d.MeshSpan,
+    pub checker_tex: rome.host.TextureHandle,
+    pub rgba_buf: Vec<u8>,
+    pub prev_rgba_buf: Vec<u8>,
+    pub has_prev_frame: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+priv fn build_checker_pixels() -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+    for y in 0u32..16u32 {
+        for x in 0u32..16u32 {
+            let dark: bool = ((x / 4u32) + (y / 4u32)) % 2u32 == 0u32
+            if dark {
+                px.push(48u8); px.push(56u8); px.push(68u8); px.push(255u8)
+            } else {
+                px.push(84u8); px.push(96u8); px.push(114u8); px.push(255u8)
+            }
+        }
+    }
+    px
+}
+
+pub fn Session3D.new(width: u32, height: u32) -> Session3D {
+    let w: u32 = if width == 0u32 { DEFAULT_WIDTH } else { width }
+    let h: u32 = if height == 0u32 { DEFAULT_HEIGHT } else { height }
+    let byte_len: u64 = w.to_u64() * h.to_u64() * 4u64
+    let mega = rome.render3d.MegaBuffer3D.new()
+    let plane_span = mega.append_unit_plane(32.0f32)
+    let cube_span = mega.append_unit_cube()
+    let octa_span = mega.append_octahedron()
+    Session3D {
+        world: rome.scene3d.core.Scene3DWorld.new(),
+        mega,
+        r3d: rome.render3d.MeshRenderer3D.detached(512u64),
+        plane_span,
+        cube_span,
+        octa_span,
+        checker_tex: rome.host.TextureHandle { id: 0u32 },
+        rgba_buf: Vec.filled<u8>(byte_len, 0u8),
+        prev_rgba_buf: Vec.filled<u8>(byte_len, 0u8),
+        has_prev_frame: false,
+        width: w,
+        height: h,
+    }
+}
+
+pub fn Session3D.attach_gpu(mut s: Session3D, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } fails { rome.host.Error } {
+    s.mega.upload_gpu(surf)?
+    s.r3d.attach_gpu(surf)?
+    let checker = build_checker_pixels()
+    let tex = rome.host.Gfx.create_texture(
+        surf,
+        16u32,
+        16u32,
+        rome.host.TEX_FMT_RGBA8_SRGB,
+        rome.host.TEX_SAMPLED,
+        checker.view_of(),
+    )?
+    s.checker_tex = tex
+}
+
+pub fn Session3D.destroy_gpu(mut s: Session3D, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
+    rome.host.Gfx.destroy_texture(surf, s.checker_tex)
+    s.r3d.destroy(surf)
+    s.mega.destroy(surf)
+    s.checker_tex = rome.host.TextureHandle { id: 0u32 }
+}
+
+priv fn gather_mesh_kind(
+    w: rome.scene3d.core.Scene3DWorld,
+    cam: rome.render3d.Camera3D,
+    tex_idx: u32,
+    target_kind: u32,
+    mut r3d: rome.render3d.MeshRenderer3D,
+) -> u32 {
+    let cnt: u32 = 0u32
+    rome.scene3d.core.for_each_scene_item(w) { kind, wx, wy, wz, ry, sx, sy, sz, rgba, textured =>
+        if kind == target_kind {
+            let tid = if textured { tex_idx } else { rome.render3d.NO_TEXTURE_IDX }
+            let _ = r3d.push_trs_relative(cam, math.DVec3.new(wx, wy, wz), math.Quat.from_rotation_y(ry), math.Vec3.new(sx, sy, sz), rgba, tid)
+            cnt = cnt.wrapping_add(1u32)
+        }
+    }
+    cnt
+}
+
+pub fn Session3D.capture_frame(
+    mut s: Session3D,
+    surf: rome.host.SurfaceHandle,
+) -> Capture3DResult needs { rome.host.Gfx } fails { rome.host.Error } {
+    let aspect: f32 = s.width.to_f32() / s.height.to_f32()
+    let cam = rome.render3d.Camera3D.new(
+        math.DVec3.new(s.world.cam_x, s.world.cam_y, s.world.cam_z),
+        s.world.yaw,
+        s.world.pitch,
+        FOV_Y_RAD,
+        Z_NEAR,
+    )
+    let vp = cam.vp_matrix(aspect)
+    let tex_idx = s.checker_tex.bindless_idx()
+
+    s.r3d.clear()
+    let plane_first: u32 = s.r3d.queued_count().to_u32()
+    let plane_cnt: u32 = gather_mesh_kind(s.world, cam, tex_idx, rome.scene3d.core.MESH_PLANE, mut s.r3d)
+    let cube_first: u32 = s.r3d.queued_count().to_u32()
+    let cube_cnt: u32 = gather_mesh_kind(s.world, cam, tex_idx, rome.scene3d.core.MESH_CUBE, mut s.r3d)
+    let octa_first: u32 = s.r3d.queued_count().to_u32()
+    let octa_cnt: u32 = gather_mesh_kind(s.world, cam, tex_idx, rome.scene3d.core.MESH_OCTA, mut s.r3d)
+
+    let byte_len: u64 = s.width.to_u64() * s.height.to_u64() * 4u64
+    let t0 = std.perf.now_ns()
+    let st = rome.host.Gfx.begin_frame(surf)?
+    if st == 0i32 {
+        s.r3d.upload_queued(surf)?
+        let _ = rome.host.Gfx.begin_pass(
+            surf,
+            rome.host.ClearColor.rgba(0.06f32, 0.09f32, 0.14f32, 1.0f32),
+            0.0f32,
+            rome.host.CLEAR_COLOR | rome.host.CLEAR_DEPTH,
+        )?
+        s.r3d.begin_draw(surf, s.mega, vp, math.Vec3.new(0.45f32, 0.85f32, 0.35f32), 0.30f32)
+        s.r3d.draw_span(surf, s.plane_span, plane_first, plane_cnt)
+        s.r3d.draw_span(surf, s.cube_span, cube_first, cube_cnt)
+        s.r3d.draw_span(surf, s.octa_span, octa_first, octa_cnt)
+        rome.host.Gfx.end_pass(surf)
+        let _ = rome.host.Gfx.end_frame_readback(surf, mut s.rgba_buf.slice_mut(0u64, byte_len))?
+    }
+    let render_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+
+    let raw = s.rgba_buf.view_of()
+    let bg_r: u8 = if byte_len >= 4u64 { raw[0u64] } else { 0u8 }
+    let bg_g: u8 = if byte_len >= 4u64 { raw[1u64] } else { 0u8 }
+    let bg_b: u8 = if byte_len >= 4u64 { raw[2u64] } else { 0u8 }
+    let stats = rome.agent.analyze_rgba(raw, s.width, s.height, bg_r, bg_g, bg_b, 8u8)
+    let diff_px: u64 = if s.has_prev_frame {
+        rome.agent.count_diff_pixels_rgba(s.prev_rgba_buf.view_of(), raw, s.width, s.height, 4u8)
+    } else {
+        0u64
+    }
+    let prev_sl = s.prev_rgba_buf.slice_mut(0u64, byte_len)
+    for bi in 0u64..byte_len {
+        prev_sl[bi] = raw[bi]
+    }
+    s.has_prev_frame = true
+
+    Capture3DResult {
+        tick: s.world.tick,
+        world_hash: s.world.world_hash(),
+        width: s.width,
+        height: s.height,
+        instances: s.r3d.queued_count(),
+        render_us,
+        diff_pixels: diff_px,
+        stats,
+    }
+}
+
+pub fn scene3d_tool_specs() -> Vec<rome.mcp.ToolSpec> {
+    [
+        rome.mcp.ToolSpec {
+            name: "inspect",
+            description: "Inspect 3D camera pose (Floating Origin), Mega-Buffer counts, tick, and hash.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+            read_only: true,
+        },
+        rome.mcp.ToolSpec {
+            name: "step_input",
+            description: "Drive Free-Cam 3D with WASD/QE keys and raw mouse_dx/mouse_dy deltas.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"keys\":{\"type\":\"string\"},\"mouse_dx\":{\"type\":\"number\"},\"mouse_dy\":{\"type\":\"number\"},\"steps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":2000}}}",
+            read_only: false,
+        },
+        rome.mcp.ToolSpec {
+            name: "capture_frame",
+            description: "Render headless Offscreen Vulkan 3D Reverse-Z frame and return PNG + PixelStats.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+            read_only: true,
+        },
+        rome.mcp.ToolSpec {
+            name: "reset",
+            description: "Reset 3D camera and scene animation back to initial pose.",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+            read_only: false,
+        },
+    ]
+}
+
+pub fn scene3d_resource_specs() -> Vec<rome.mcp.ResourceSpec> {
+    [
+        rome.mcp.ResourceSpec {
+            uri: "rome://scene3d/inspect",
+            name: "scene3d_inspect",
+            description: "Live 3D scene camera and Mega-Buffer snapshot.",
+            mime_type: "application/json",
+        },
+    ]
+}
+
+priv fn build_inspect(s: Session3D) -> Inspect3DResult {
+    Inspect3DResult {
+        tick: s.world.tick,
+        world_hash: s.world.world_hash(),
+        cam_x: s.world.cam_x,
+        cam_y: s.world.cam_y,
+        cam_z: s.world.cam_z,
+        yaw: s.world.yaw,
+        pitch: s.world.pitch,
+        spin_rad: s.world.spin_rad,
+        mega_verts: s.mega.vertex_count(),
+        mega_indices: s.mega.indices.len(),
+    }
+}
+
+pub fn Session3D.handle_mcp(
+    mut s: Session3D,
+    surf: rome.host.SurfaceHandle,
+    req: rome.mcp.Request,
+) -> rome.mcp.Reply needs { rome.host.Gfx } {
+    match req {
+        .Resource { uri } => {
+            if uri == "rome://scene3d/inspect" {
+                let info = build_inspect(s)
+                rome.mcp.Reply.Resource(rome.mcp.ResourceReply.Text {
+                    mime_type: "application/json",
+                    text: std.json.encode(info),
+                })
+            } else {
+                rome.mcp.Reply.Resource(rome.mcp.ResourceReply.NotFound("unknown resource"))
+            }
+        }
+        .Tool { name, arguments_raw } => {
+            let args: str = if arguments_raw.is_empty() { "{}" } else { arguments_raw }
+            let p_bytes: [u8] = args
+            let cur = std.json.Cursor.new(p_bytes)
+            match name {
+                "inspect" => rome.mcp.reply_json(build_inspect(s)),
+                "capture_frame" => {
+                    try {
+                        let cap = s.capture_frame(surf)?
+                        let byte_len: u64 = s.width.to_u64() * s.height.to_u64() * 4u64
+                        match rome.agent.encode_png_rgba_opt(s.rgba_buf.view_of()[0u64..byte_len], s.width, s.height) {
+                            .Some(png_bytes) => rome.mcp.reply_frame_png(cap, move png_bytes),
+                            .None => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("png encode failed")),
+                        }
+                    } catch {
+                        rome.host.Error.InitFailed {} => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("gfx init failed")),
+                        rome.host.Error.ResourceFailed {} => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("gfx resource failed")),
+                        rome.host.Error.PresentFailed { code } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("gfx failed: ${code}")),
+                    }
+                }
+                "step_input" => {
+                    try {
+                        let keys: str = if cur.get_field("keys")? is .Some(kc) { kc.as_str()? } else { "" }
+                        let mdx: f64 = cur.f64_or("mouse_dx", 0.0f64)?
+                        let mdy: f64 = cur.f64_or("mouse_dy", 0.0f64)?
+                        let steps_i: i64 = cur.i64_or("steps", 1i64)?
+                        let steps: u64 = if steps_i < 1i64 { 1u64 } else if steps_i > 2000i64 { 2000u64 } else { steps_i.to_u64() }
+                        let mx: i8 = 0i8
+                        let my: i8 = 0i8
+                        let mz: i8 = 0i8
+                        if keys.contains("D") || keys.contains("d") { mx = mx + 1i8 }
+                        if keys.contains("A") || keys.contains("a") { mx = mx - 1i8 }
+                        if keys.contains("W") || keys.contains("w") { mz = mz + 1i8 }
+                        if keys.contains("S") || keys.contains("s") { mz = mz - 1i8 }
+                        if keys.contains("E") || keys.contains("e") { my = my + 1i8 }
+                        if keys.contains("Q") || keys.contains("q") { my = my - 1i8 }
+                        for i in 0u64..steps {
+                            s.world.step_tick(rome.scene3d.core.Input3D {
+                                move_x: mx,
+                                move_y: my,
+                                move_z: mz,
+                                look_dx: if i == 0u64 { mdx } else { 0.0f64 },
+                                look_dy: if i == 0u64 { mdy } else { 0.0f64 },
+                            })
+                        }
+                        rome.mcp.reply_json(build_inspect(s))
+                    } catch {
+                        std.json.Bad { .. } => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("invalid step_input params")),
+                    }
+                }
+                "reset" => {
+                    s.world = rome.scene3d.core.Scene3DWorld.new()
+                    s.has_prev_frame = false
+                    rome.mcp.reply_json(build_inspect(s))
+                }
+                _ => rome.mcp.Reply.Tool(rome.mcp.ToolReply.Err("unknown tool")),
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let ok: bool = provide { std.sys.SystemStdio, rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            try {
+                let s = Session3D.new(DEFAULT_WIDTH, DEFAULT_HEIGHT)
+                let surf = rome.host.Gfx.open_offscreen_depth(s.width, s.height, true)?
+                s.attach_gpu(surf)?
+                let tools = scene3d_tool_specs()
+                let resources = scene3d_resource_specs()
+                let _handled = rome.mcp.serve_stdio(
+                    "rome-scene3d-dev",
+                    "0.1.0",
+                    "Headless Offscreen Vulkan 3D Reverse-Z MCP server.",
+                    tools.view_of(),
+                    resources.view_of(),
+                ) { req =>
+                    s.handle_mcp(surf, req)
+                }?
+                s.destroy_gpu(surf)
+                rome.host.Gfx.close(surf)
+                true
+            } catch {
+                rome.host.Error.InitFailed {} => false,
+                rome.host.Error.ResourceFailed {} => false,
+                rome.host.Error.PresentFailed { .. } => false,
+                rome.mcp.Error.Mcp { .. } => false,
+                rome.mcp.Error.Stdio { .. } => false,
+            }
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}

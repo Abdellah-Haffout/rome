@@ -1,0 +1,9 @@
+Package {
+    name: "rome.render3d"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "rome.host", caps: [] }
+        Dep { name: "math", source: .Blood }
+    ]
+}

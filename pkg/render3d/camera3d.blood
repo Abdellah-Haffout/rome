@@ -1,0 +1,77 @@
+namespace rome.render3d
+
+// ============================================================================
+// Floating-Origin 3D Camera over official `math` (`[pure]`, `caps: []`)
+// Permanent Rome Contract:
+//   - Right-Handed, +Y Up, -Z Forward
+//   - Single Y-flip inside projection (`P[1][1] = -P[1][1]`), positive Viewport, CCW
+//   - Infinite Reverse-Z (`D32_SFLOAT`, Clear Depth = 0.0, GREATER_OR_EQUAL)
+// ============================================================================
+
+pub const PI: f32 = 3.14159265359f32
+pub const MAX_PITCH_RAD: f32 = 1.5358897f32 // ~88 degrees
+
+/// Floating-Origin 3D camera (`f64` world position eliminates precision jitter across 100+ km).
+@derive(Copy)
+pub struct Camera3D {
+    pub pos: math.DVec3,
+    pub yaw: f32,   // radians around +Y; 0 faces -Z, negative turns right (+X)
+    pub pitch: f32, // radians; positive looks up (+Y)
+    pub fov_y_rad: f32,
+    pub z_near: f32,
+}
+
+pub fn Camera3D.new(pos: math.DVec3, yaw: f32, pitch: f32, fov_y_rad: f32, z_near: f32) -> Camera3D {
+    let clamped_pitch = std.f32.min(std.f32.max(pitch, -MAX_PITCH_RAD), MAX_PITCH_RAD)
+    let near_val = if z_near > 0.001f32 { z_near } else { 0.1f32 }
+    Camera3D { pos, yaw, pitch: clamped_pitch, fov_y_rad, z_near: near_val }
+}
+
+/// Applies raw mouse delta (`mouse_dx`, `mouse_dy`) with `sensitivity` rad/pixel.
+pub fn Camera3D.apply_look(mut cam: Camera3D, dx: f64, dy: f64, sensitivity: f32) {
+    cam.yaw = cam.yaw - dx.to_f32() * sensitivity
+    let next_pitch = cam.pitch - dy.to_f32() * sensitivity
+    cam.pitch = std.f32.min(std.f32.max(next_pitch, -MAX_PITCH_RAD), MAX_PITCH_RAD)
+}
+
+/// Unit forward direction in RH (+Y Up, -Z Forward when yaw=0, pitch=0).
+pub fn Camera3D.forward(cam: Camera3D) -> math.Vec3 {
+    let (sy, cy) = std.f32.sin_cos(cam.yaw)
+    let (sp, cp) = std.f32.sin_cos(cam.pitch)
+    math.Vec3.new(-sy * cp, sp, -cy * cp).normalize_or_zero()
+}
+
+/// Unit horizontal forward direction on the XZ ground plane (for grounded WASD motion).
+pub fn Camera3D.forward_flat(cam: Camera3D) -> math.Vec3 {
+    let (sy, cy) = std.f32.sin_cos(cam.yaw)
+    math.Vec3.new(-sy, 0.0f32, -cy).normalize_or_zero()
+}
+
+/// Unit right direction on the XZ plane (`forward_flat × +Y`).
+pub fn Camera3D.right_flat(cam: Camera3D) -> math.Vec3 {
+    cam.forward_flat().cross(math.Vec3.Y).normalize_or_zero()
+}
+
+/// Camera-origin view matrix (`eye = Vec3.ZERO`, world positions subtracted in `f64` first!).
+pub fn Camera3D.view_relative(cam: Camera3D) -> math.Mat4 {
+    math.Mat4.look_to_rh(math.Vec3.ZERO, cam.forward(), math.Vec3.Y)
+}
+
+/// Infinite Reverse-Z projection with the single Vulkan Y-flip (`P[1][1] = -P[1][1]`).
+pub fn Camera3D.proj_reverse_z(cam: Camera3D, aspect: f32) -> math.Mat4 {
+    let p = math.Mat4.perspective_infinite_reverse_rh(cam.fov_y_rad, aspect, cam.z_near)
+    p.y_axis.y = -p.y_axis.y
+    p
+}
+
+/// Combined camera-relative View-Projection matrix (`P * V_rel`).
+pub fn Camera3D.vp_matrix(cam: Camera3D, aspect: f32) -> math.Mat4 {
+    cam.proj_reverse_z(aspect).mul(cam.view_relative())
+}
+
+/// Converts an `f64` world position into camera-relative `f32` offset (sub-mm precision at 100+ km).
+@inline
+pub fn Camera3D.relative_pos(cam: Camera3D, world_pos: math.DVec3) -> math.Vec3 {
+    let d = math.DVec3.sub(world_pos, cam.pos)
+    math.Vec3.new(d.x.to_f32(), d.y.to_f32(), d.z.to_f32())
+}

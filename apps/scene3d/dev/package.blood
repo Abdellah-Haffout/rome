@@ -1,0 +1,15 @@
+Package {
+    name: "rome.scene3d.dev"
+    version: "0.1.0"
+    entry: "rome.scene3d.dev.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "rome.core", caps: [] }
+        Dep { name: "rome.host", caps: [], allow_ffi: true }
+        Dep { name: "rome.render3d", caps: [] }
+        Dep { name: "rome.scene3d.core", caps: [] }
+        Dep { name: "rome.agent", caps: [] }
+        Dep { name: "rome.mcp", caps: [.Stdio] }
+        Dep { name: "math", source: .Blood }
+    ]
+}

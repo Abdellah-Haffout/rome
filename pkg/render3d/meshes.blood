@@ -1,0 +1,221 @@
+namespace rome.render3d
+
+// ============================================================================
+// Unified 3D Mega-Buffer (Single Vertex + Index Buffer Sub-Allocation)
+// Vertex3D layout: 32 B (`pos: vec3` @0, `normal: vec3` @12, `uv: vec2` @24).
+// All procedural meshes obey strict Right-Handed CCW outward winding.
+// ============================================================================
+
+pub const VERTEX_STRIDE_BYTES: u32 = 32u32
+pub const VERTEX_WORDS: u64 = 8u64
+
+/// Sub-range of one mesh inside a `MegaBuffer3D`.
+@derive(Copy, Eq, Show)
+pub struct MeshSpan {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub vertex_offset: i32,
+}
+
+/// CPU staging + unified GPU vertex/index Mega-Buffer (zero per-mesh buffer churn).
+pub struct MegaBuffer3D {
+    pub vert_words: Vec<u32>,
+    pub indices: Vec<u32>,
+    pub vert_buf: rome.host.BufferHandle,
+    pub idx_buf: rome.host.BufferHandle,
+    pub uploaded_verts: u64,
+    pub uploaded_indices: u64,
+}
+
+pub fn MegaBuffer3D.new() -> MegaBuffer3D {
+    MegaBuffer3D {
+        vert_words: Vec.new<u32>(),
+        indices: Vec.new<u32>(),
+        vert_buf: rome.host.BufferHandle { id: 0u32 },
+        idx_buf: rome.host.BufferHandle { id: 0u32 },
+        uploaded_verts: 0u64,
+        uploaded_indices: 0u64,
+    }
+}
+
+/// Current number of vertices appended to CPU staging.
+@inline
+pub fn MegaBuffer3D.vertex_count(m: MegaBuffer3D) -> u64 {
+    m.vert_words.len() / VERTEX_WORDS
+}
+
+/// Appends one `32 B` vertex (`pos`, `normal`, `uv`) into contiguous staging words.
+@inline
+pub fn MegaBuffer3D.push_vertex(
+    mut m: MegaBuffer3D,
+    px: f32,
+    py: f32,
+    pz: f32,
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    u: f32,
+    v: f32,
+) {
+    m.vert_words.push(std.f32.to_bits(px))
+    m.vert_words.push(std.f32.to_bits(py))
+    m.vert_words.push(std.f32.to_bits(pz))
+    m.vert_words.push(std.f32.to_bits(nx))
+    m.vert_words.push(std.f32.to_bits(ny))
+    m.vert_words.push(std.f32.to_bits(nz))
+    m.vert_words.push(std.f32.to_bits(u))
+    m.vert_words.push(std.f32.to_bits(v))
+}
+
+priv fn push_quad_ccw(
+    mut m: MegaBuffer3D,
+    p0: math.Vec3,
+    p1: math.Vec3,
+    p2: math.Vec3,
+    p3: math.Vec3,
+    n: math.Vec3,
+    uv_scale: f32,
+) {
+    m.push_vertex(p0.x, p0.y, p0.z, n.x, n.y, n.z, 0.0f32, uv_scale)
+    m.push_vertex(p1.x, p1.y, p1.z, n.x, n.y, n.z, uv_scale, uv_scale)
+    m.push_vertex(p2.x, p2.y, p2.z, n.x, n.y, n.z, uv_scale, 0.0f32)
+    m.push_vertex(p3.x, p3.y, p3.z, n.x, n.y, n.z, 0.0f32, 0.0f32)
+}
+
+/// Appends a unit cube (`[-0.5, +0.5]^3`) with flat outward normals and RH CCW triangles.
+pub fn MegaBuffer3D.append_unit_cube(mut m: MegaBuffer3D) -> MeshSpan {
+    let v_off: i32 = m.vertex_count().to_u32().to_i32()
+    let f_idx: u32 = m.indices.len().to_u32()
+    let h: f32 = 0.5f32
+
+    // +Z front (CCW viewed from +Z)
+    push_quad_ccw(mut m,
+        math.Vec3.new(-h, -h,  h), math.Vec3.new( h, -h,  h),
+        math.Vec3.new( h,  h,  h), math.Vec3.new(-h,  h,  h),
+        math.Vec3.Z, 1.0f32)
+    // -Z back (CCW viewed from -Z)
+    push_quad_ccw(mut m,
+        math.Vec3.new( h, -h, -h), math.Vec3.new(-h, -h, -h),
+        math.Vec3.new(-h,  h, -h), math.Vec3.new( h,  h, -h),
+        math.Vec3.new(0.0f32, 0.0f32, -1.0f32), 1.0f32)
+    // +X right (CCW viewed from +X)
+    push_quad_ccw(mut m,
+        math.Vec3.new( h, -h,  h), math.Vec3.new( h, -h, -h),
+        math.Vec3.new( h,  h, -h), math.Vec3.new( h,  h,  h),
+        math.Vec3.X, 1.0f32)
+    // -X left (CCW viewed from -X)
+    push_quad_ccw(mut m,
+        math.Vec3.new(-h, -h, -h), math.Vec3.new(-h, -h,  h),
+        math.Vec3.new(-h,  h,  h), math.Vec3.new(-h,  h, -h),
+        math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), 1.0f32)
+    // +Y top (CCW viewed from +Y)
+    push_quad_ccw(mut m,
+        math.Vec3.new(-h,  h,  h), math.Vec3.new( h,  h,  h),
+        math.Vec3.new( h,  h, -h), math.Vec3.new(-h,  h, -h),
+        math.Vec3.Y, 1.0f32)
+    // -Y bottom (CCW viewed from -Y)
+    push_quad_ccw(mut m,
+        math.Vec3.new(-h, -h, -h), math.Vec3.new( h, -h, -h),
+        math.Vec3.new( h, -h,  h), math.Vec3.new(-h, -h,  h),
+        math.Vec3.new(0.0f32, -1.0f32, 0.0f32), 1.0f32)
+
+    for face in 0u32..6u32 {
+        let b: u32 = face * 4u32
+        m.indices.push(b)
+        m.indices.push(b + 1u32)
+        m.indices.push(b + 2u32)
+        m.indices.push(b)
+        m.indices.push(b + 2u32)
+        m.indices.push(b + 3u32)
+    }
+    MeshSpan { first_index: f_idx, index_count: 36u32, vertex_offset: v_off }
+}
+
+/// Appends a unit horizontal plane (`[-0.5, +0.5]` on XZ at `y = 0`, normal `+Y`, RH CCW).
+pub fn MegaBuffer3D.append_unit_plane(mut m: MegaBuffer3D, uv_tile: f32) -> MeshSpan {
+    let v_off: i32 = m.vertex_count().to_u32().to_i32()
+    let f_idx: u32 = m.indices.len().to_u32()
+    let h: f32 = 0.5f32
+    push_quad_ccw(mut m,
+        math.Vec3.new(-h, 0.0f32,  h), math.Vec3.new( h, 0.0f32,  h),
+        math.Vec3.new( h, 0.0f32, -h), math.Vec3.new(-h, 0.0f32, -h),
+        math.Vec3.Y, uv_tile)
+    m.indices.push(0u32)
+    m.indices.push(1u32)
+    m.indices.push(2u32)
+    m.indices.push(0u32)
+    m.indices.push(2u32)
+    m.indices.push(3u32)
+    MeshSpan { first_index: f_idx, index_count: 6u32, vertex_offset: v_off }
+}
+
+priv fn push_tri_ccw(mut m: MegaBuffer3D, a: math.Vec3, b: math.Vec3, c: math.Vec3, base: u32) {
+    let ab = math.Vec3.sub(b, a)
+    let ac = math.Vec3.sub(c, a)
+    let n = ab.cross(ac).normalize_or_zero()
+    m.push_vertex(a.x, a.y, a.z, n.x, n.y, n.z, 0.5f32, 0.0f32)
+    m.push_vertex(b.x, b.y, b.z, n.x, n.y, n.z, 0.0f32, 1.0f32)
+    m.push_vertex(c.x, c.y, c.z, n.x, n.y, n.z, 1.0f32, 1.0f32)
+    m.indices.push(base)
+    m.indices.push(base + 1u32)
+    m.indices.push(base + 2u32)
+}
+
+/// Appends a flat-shaded unit octahedron (radius `0.5`, RH CCW outward faces).
+pub fn MegaBuffer3D.append_octahedron(mut m: MegaBuffer3D) -> MeshSpan {
+    let v_off: i32 = m.vertex_count().to_u32().to_i32()
+    let f_idx: u32 = m.indices.len().to_u32()
+    let h: f32 = 0.5f32
+    let top = math.Vec3.new(0.0f32, h, 0.0f32)
+    let bot = math.Vec3.new(0.0f32, -h, 0.0f32)
+    let px = math.Vec3.new(h, 0.0f32, 0.0f32)
+    let nx = math.Vec3.new(-h, 0.0f32, 0.0f32)
+    let pz = math.Vec3.new(0.0f32, 0.0f32, h)
+    let nz = math.Vec3.new(0.0f32, 0.0f32, -h)
+
+    // Upper pyramid (CCW looking from outside)
+    push_tri_ccw(mut m, top, nx, pz, 0u32)
+    push_tri_ccw(mut m, top, pz, px, 3u32)
+    push_tri_ccw(mut m, top, px, nz, 6u32)
+    push_tri_ccw(mut m, top, nz, nx, 9u32)
+    // Lower pyramid (CCW looking from outside)
+    push_tri_ccw(mut m, bot, pz, nx, 12u32)
+    push_tri_ccw(mut m, bot, px, pz, 15u32)
+    push_tri_ccw(mut m, bot, nz, px, 18u32)
+    push_tri_ccw(mut m, bot, nx, nz, 21u32)
+    MeshSpan { first_index: f_idx, index_count: 24u32, vertex_offset: v_off }
+}
+
+/// Allocates and uploads the single GPU vertex + index Mega-Buffer.
+pub fn MegaBuffer3D.upload_gpu(
+    mut m: MegaBuffer3D,
+    surf: rome.host.SurfaceHandle,
+) needs { rome.host.Gfx } fails { rome.host.Error } {
+    if m.vert_words.len() == 0u64 || m.indices.len() == 0u64 {
+        fail rome.host.Error.ResourceFailed {}
+    }
+    let v_bytes: u64 = m.vert_words.len() * 4u64
+    let i_bytes: u64 = m.indices.len() * 4u64
+    let vb = rome.host.Gfx.create_buffer(surf, v_bytes, rome.host.BUF_VERTEX)?
+    let ib = rome.host.Gfx.create_buffer(surf, i_bytes, rome.host.BUF_INDEX)?
+    let _ = rome.host.Gfx.upload_buffer_u32(surf, vb, 0u64, m.vert_words.view_of())?
+    let _ = rome.host.Gfx.upload_buffer_u32(surf, ib, 0u64, m.indices.view_of())?
+    m.vert_buf = vb
+    m.idx_buf = ib
+    m.uploaded_verts = m.vertex_count()
+    m.uploaded_indices = m.indices.len()
+}
+
+/// Binds both vertex and index streams of the Mega-Buffer in the active render pass.
+pub fn MegaBuffer3D.bind(m: MegaBuffer3D, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
+    rome.host.Gfx.bind_vertex_buffer(surf, 0u32, m.vert_buf, 0u64)
+    rome.host.Gfx.bind_index_buffer(surf, m.idx_buf, 0u64, rome.host.INDEX_U32)
+}
+
+/// Schedules deferred GPU destruction of the Mega-Buffer.
+pub fn MegaBuffer3D.destroy(mut m: MegaBuffer3D, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
+    rome.host.Gfx.destroy_buffer(surf, m.vert_buf)
+    rome.host.Gfx.destroy_buffer(surf, m.idx_buf)
+    m.vert_buf = rome.host.BufferHandle { id: 0u32 }
+    m.idx_buf = rome.host.BufferHandle { id: 0u32 }
+}

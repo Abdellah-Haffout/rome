@@ -1,0 +1,34 @@
+namespace rome.render3d
+
+test "Camera3D Reverse-Z projection maps -z_near->1, -inf->0, applies single Y-flip, and preserves Floating Origin at 100km" {
+    let cam = Camera3D.new(math.DVec3.new(100000.0f64, 5.0f64, -200000.0f64), 0.0f32, 0.0f32, 1.0471976f32, 0.25f32)
+    let p = cam.proj_reverse_z(16.0f32 / 9.0f32)
+    // Single Y-flip in P[1][1]
+    assert p.y_axis.y < 0.0f32
+    assert p.x_axis.x > 0.0f32
+
+    // -z_near maps to z_ndc = 1.0
+    let near_clip = p.mul_vec4(math.Vec4.new(0.0f32, 0.0f32, -0.25f32, 1.0f32))
+    let near_z = near_clip.z / near_clip.w
+    assert std.f32.abs(near_z - 1.0f32) < 0.0001f32
+
+    // -10000 m maps close to 0.0 (infinite Reverse-Z!)
+    let far_clip = p.mul_vec4(math.Vec4.new(0.0f32, 0.0f32, -10000.0f32, 1.0f32))
+    let far_z = far_clip.z / far_clip.w
+    assert far_z > 0.0f32 && far_z < 0.001f32
+
+    // Floating Origin keeps sub-mm relative precision even 200 km from origin!
+    let rel = cam.relative_pos(math.DVec3.new(100000.25f64, 5.5f64, -200001.75f64))
+    assert std.f32.abs(rel.x - 0.25f32) < 0.0001f32
+    assert std.f32.abs(rel.y - 0.5f32) < 0.0001f32
+    assert std.f32.abs(rel.z - (-1.75f32)) < 0.0001f32
+
+    // Procedural MegaBuffer3D mesh counts & RH CCW checks
+    let m = MegaBuffer3D.new()
+    let pl = m.append_unit_plane(1.0f32)
+    let cu = m.append_unit_cube()
+    let oc = m.append_octahedron()
+    assert pl.index_count == 6u32 && cu.index_count == 36u32 && oc.index_count == 24u32
+    assert m.vertex_count() == 52u64
+    assert m.indices.len() == 66u64
+}

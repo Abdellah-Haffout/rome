@@ -1,0 +1,236 @@
+namespace rome.scene3d
+
+// ============================================================================
+// Live Windowed 3D Scene (`apps/scene3d/ship` — ZERO `tools/*`!)
+// Permanent Contract: RH +Y Up, single Y-flip, CCW, CULL_BACK, Reverse-Z D32.
+// Controls: WASD move | Q/E down/up | Mouse look | Tab toggle cursor lock | ESC quit.
+// ============================================================================
+
+priv const FOV_Y_RAD: f32 = 1.0471976f32 // 60 deg
+priv const Z_NEAR: f32 = 0.25f32
+
+pub struct Scene3DRig {
+    pub mega: rome.render3d.MegaBuffer3D,
+    pub r3d: rome.render3d.MeshRenderer3D,
+    pub plane_span: rome.render3d.MeshSpan,
+    pub cube_span: rome.render3d.MeshSpan,
+    pub octa_span: rome.render3d.MeshSpan,
+    pub checker_tex: rome.host.TextureHandle,
+}
+
+priv fn build_checker_pixels() -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+    for y in 0u32..16u32 {
+        for x in 0u32..16u32 {
+            let dark: bool = ((x / 4u32) + (y / 4u32)) % 2u32 == 0u32
+            if dark {
+                px.push(48u8); px.push(56u8); px.push(68u8); px.push(255u8)
+            } else {
+                px.push(84u8); px.push(96u8); px.push(114u8); px.push(255u8)
+            }
+        }
+    }
+    px
+}
+
+pub fn Scene3DRig.attach_gpu(surf: rome.host.SurfaceHandle) -> Scene3DRig needs { rome.host.Gfx } fails { rome.host.Error } {
+    let mega = rome.render3d.MegaBuffer3D.new()
+    let plane_span = mega.append_unit_plane(32.0f32)
+    let cube_span = mega.append_unit_cube()
+    let octa_span = mega.append_octahedron()
+    mega.upload_gpu(surf)?
+
+    let r3d = rome.render3d.MeshRenderer3D.detached(512u64)
+    r3d.attach_gpu(surf)?
+
+    let checker = build_checker_pixels()
+    let checker_tex = rome.host.Gfx.create_texture(
+        surf,
+        16u32,
+        16u32,
+        rome.host.TEX_FMT_RGBA8_SRGB,
+        rome.host.TEX_SAMPLED,
+        checker.view_of(),
+    )?
+    Scene3DRig { mega, r3d, plane_span, cube_span, octa_span, checker_tex }
+}
+
+pub fn Scene3DRig.destroy(mut rig: Scene3DRig, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
+    rome.host.Gfx.destroy_texture(surf, rig.checker_tex)
+    rig.r3d.destroy(surf)
+    rig.mega.destroy(surf)
+    rig.checker_tex = rome.host.TextureHandle { id: 0u32 }
+}
+
+/// Renders one Reverse-Z 3D frame (groups plane -> cubes -> octahedrons for 3 indexed draws total!).
+pub fn render_frame(
+    world: rome.scene3d.core.Scene3DWorld,
+    mut rig: Scene3DRig,
+    surf: rome.host.SurfaceHandle,
+    fb_w: u32,
+    fb_h: u32,
+    mut out_rgba: [u8],
+) -> u64 needs { rome.host.Gfx } fails { rome.host.Error } {
+    let aspect: f32 = if fb_h > 0u32 { fb_w.to_f32() / fb_h.to_f32() } else { 16.0f32 / 9.0f32 }
+    let cam = rome.render3d.Camera3D.new(
+        math.DVec3.new(world.cam_x, world.cam_y, world.cam_z),
+        world.yaw,
+        world.pitch,
+        FOV_Y_RAD,
+        Z_NEAR,
+    )
+    let vp = cam.vp_matrix(aspect)
+    let tex_idx = rig.checker_tex.bindless_idx()
+
+    rig.r3d.clear()
+    let plane_first: u32 = rig.r3d.queued_count().to_u32()
+    let plane_cnt: u32 = 0u32
+    rome.scene3d.core.for_each_scene_item(world) { kind, wx, wy, wz, ry, sx, sy, sz, rgba, textured =>
+        if kind == rome.scene3d.core.MESH_PLANE {
+            let tid = if textured { tex_idx } else { rome.render3d.NO_TEXTURE_IDX }
+            let _ = rig.r3d.push_trs_relative(
+                cam,
+                math.DVec3.new(wx, wy, wz),
+                math.Quat.from_rotation_y(ry),
+                math.Vec3.new(sx, sy, sz),
+                rgba,
+                tid,
+            )
+            plane_cnt = plane_cnt.wrapping_add(1u32)
+        }
+    }
+    let cube_first: u32 = rig.r3d.queued_count().to_u32()
+    let cube_cnt: u32 = 0u32
+    rome.scene3d.core.for_each_scene_item(world) { kind, wx, wy, wz, ry, sx, sy, sz, rgba, textured =>
+        if kind == rome.scene3d.core.MESH_CUBE {
+            let tid = if textured { tex_idx } else { rome.render3d.NO_TEXTURE_IDX }
+            let _ = rig.r3d.push_trs_relative(
+                cam,
+                math.DVec3.new(wx, wy, wz),
+                math.Quat.from_rotation_y(ry),
+                math.Vec3.new(sx, sy, sz),
+                rgba,
+                tid,
+            )
+            cube_cnt = cube_cnt.wrapping_add(1u32)
+        }
+    }
+    let octa_first: u32 = rig.r3d.queued_count().to_u32()
+    let octa_cnt: u32 = 0u32
+    rome.scene3d.core.for_each_scene_item(world) { kind, wx, wy, wz, ry, sx, sy, sz, rgba, textured =>
+        if kind == rome.scene3d.core.MESH_OCTA {
+            let tid = if textured { tex_idx } else { rome.render3d.NO_TEXTURE_IDX }
+            let _ = rig.r3d.push_trs_relative(
+                cam,
+                math.DVec3.new(wx, wy, wz),
+                math.Quat.from_rotation_y(ry),
+                math.Vec3.new(sx, sy, sz),
+                rgba,
+                tid,
+            )
+            octa_cnt = octa_cnt.wrapping_add(1u32)
+        }
+    }
+
+    let st = rome.host.Gfx.begin_frame(surf)?
+    if st == 0i32 {
+        rig.r3d.upload_queued(surf)?
+        // Clear depth = 0.0 (Reverse-Z infinite far plane!).
+        let _ = rome.host.Gfx.begin_pass(
+            surf,
+            rome.host.ClearColor.rgba(0.06f32, 0.09f32, 0.14f32, 1.0f32),
+            0.0f32,
+            rome.host.CLEAR_COLOR | rome.host.CLEAR_DEPTH,
+        )?
+        rig.r3d.begin_draw(surf, rig.mega, vp, math.Vec3.new(0.45f32, 0.85f32, 0.35f32), 0.30f32)
+        rig.r3d.draw_span(surf, rig.plane_span, plane_first, plane_cnt)
+        rig.r3d.draw_span(surf, rig.cube_span, cube_first, cube_cnt)
+        rig.r3d.draw_span(surf, rig.octa_span, octa_first, octa_cnt)
+        rome.host.Gfx.end_pass(surf)
+        if out_rgba.len() > 0u64 {
+            let _ = rome.host.Gfx.end_frame_readback(surf, mut out_rgba)?
+        } else {
+            let _ = rome.host.Gfx.end_frame(surf)?
+        }
+    }
+    rig.r3d.queued_count()
+}
+
+pub fn main() -> u8 {
+    let ok: bool = provide { std.sys.SystemStdio, rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            try {
+                let world = rome.scene3d.core.Scene3DWorld.new()
+                let config = rome.host.WindowConfig {
+                    width: 1280u32,
+                    height: 720u32,
+                    title: "Rome 3D (Reverse-Z + Floating Origin + Mega-Buffer + BDA) [WASD/QE | Mouse | Tab lock | ESC]",
+                    present_mode: .Mailbox,
+                    enable_depth: true,
+                }
+                let surf = rome.host.Gfx.open(config)?
+                let locked: bool = true
+                let tab_prev: bool = false
+                rome.host.Gfx.set_cursor_locked(surf, locked)
+                let rig = Scene3DRig.attach_gpu(surf)?
+                let empty_rb: [u8; 0] = []
+                let prev_ns: u64 = std.perf.now_ns()
+                let accum_ns: u64 = 0u64
+
+                loop {
+                    let ps = rome.host.Gfx.poll(surf)
+                    if !ps.open || ps.is_key_down(rome.host.KEY_CODE_ESCAPE) {
+                        break
+                    }
+                    let tab_now: bool = ps.is_key_down(rome.host.KEY_CODE_TAB)
+                    if tab_now && !tab_prev {
+                        locked = !locked
+                        rome.host.Gfx.set_cursor_locked(surf, locked)
+                    }
+                    tab_prev = tab_now
+
+                    let now_ns: u64 = std.perf.now_ns()
+                    let dt_ns: u64 = now_ns.wrapping_sub(prev_ns)
+                    prev_ns = now_ns
+                    let clamped: u64 = if dt_ns > 50000000u64 { 50000000u64 } else { dt_ns }
+                    accum_ns = accum_ns.wrapping_add(clamped)
+
+                    let mx: i8 = 0i8
+                    let my: i8 = 0i8
+                    let mz: i8 = 0i8
+                    if ps.is_key_down(rome.host.KEY_CODE_D) { mx = mx + 1i8 }
+                    if ps.is_key_down(rome.host.KEY_CODE_A) { mx = mx - 1i8 }
+                    if ps.is_key_down(rome.host.KEY_CODE_W) { mz = mz + 1i8 }
+                    if ps.is_key_down(rome.host.KEY_CODE_S) { mz = mz - 1i8 }
+                    if ps.is_key_down(rome.host.KEY_CODE_E) { my = my + 1i8 }
+                    if ps.is_key_down(rome.host.KEY_CODE_Q) { my = my - 1i8 }
+
+                    let look_dx: f64 = if locked { ps.mouse_dx } else { 0.0f64 }
+                    let look_dy: f64 = if locked { ps.mouse_dy } else { 0.0f64 }
+                    let first_sub: bool = true
+                    while accum_ns >= rome.scene3d.core.FIXED_DT_NS {
+                        let inp = rome.scene3d.core.Input3D {
+                            move_x: mx,
+                            move_y: my,
+                            move_z: mz,
+                            look_dx: if first_sub { look_dx } else { 0.0f64 },
+                            look_dy: if first_sub { look_dy } else { 0.0f64 },
+                        }
+                        world.step_tick(inp)
+                        first_sub = false
+                        accum_ns = accum_ns.wrapping_sub(rome.scene3d.core.FIXED_DT_NS)
+                    }
+                    let _ = render_frame(world, mut rig, surf, ps.fb_width, ps.fb_height, mut empty_rb)?
+                }
+                rig.destroy(surf)
+                rome.host.Gfx.close(surf)
+                true
+            } catch {
+                rome.host.Error.InitFailed {} => false,
+                rome.host.Error.ResourceFailed {} => false,
+                rome.host.Error.PresentFailed { .. } => false,
+            }
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}

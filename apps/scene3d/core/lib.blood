@@ -1,0 +1,148 @@
+namespace rome.scene3d.core
+
+// ============================================================================
+// Pure 3D Scene Simulation (`apps/scene3d/core`, `caps: []`)
+// Zero GPU / window / tools dependencies.
+// Lives at Floating-Origin world anchor `(10000, 0, 0)` (10 km from origin)
+// to prove sub-millimeter `f64` precision + `Reverse-Z` + `CCW` + `CULL_BACK`.
+// ============================================================================
+
+pub const FIXED_DT_NS: u64 = 16666667u64
+pub const FIXED_DT_S: f32 = 0.016666667f32
+pub const WORLD_ANCHOR_X: f64 = 10000.0f64
+pub const WORLD_ANCHOR_Y: f64 = 0.0f64
+pub const WORLD_ANCHOR_Z: f64 = 0.0f64
+pub const MOVE_SPEED_MPS: f64 = 14.0f64
+pub const LOOK_SENS_RAD: f32 = 0.0025f32
+pub const MAX_PITCH_RAD: f32 = 1.5358897f32
+
+@derive(Copy, Show)
+pub struct Input3D {
+    pub move_x: i8,
+    pub move_y: i8,
+    pub move_z: i8,
+    pub look_dx: f64,
+    pub look_dy: f64,
+}
+
+pub fn Input3D.idle() -> Input3D {
+    Input3D { move_x: 0i8, move_y: 0i8, move_z: 0i8, look_dx: 0.0f64, look_dy: 0.0f64 }
+}
+
+@derive(Copy)
+pub struct Scene3DWorld {
+    pub cam_x: f64,
+    pub cam_y: f64,
+    pub cam_z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub spin_rad: f32,
+    pub tick: u64,
+    pub pillar_count: u64,
+}
+
+pub fn Scene3DWorld.new() -> Scene3DWorld {
+    Scene3DWorld {
+        cam_x: WORLD_ANCHOR_X,
+        cam_y: 2.2f64,
+        cam_z: 11.5f64,
+        yaw: 0.0f32,
+        pitch: -0.10f32,
+        spin_rad: 0.0f32,
+        tick: 0u64,
+        pillar_count: 36u64,
+    }
+}
+
+/// Deterministic fixed-step camera motion + rotating crystal phase (`0 allocs`).
+pub fn Scene3DWorld.step_tick(mut w: Scene3DWorld, inp: Input3D) {
+    w.yaw = w.yaw - inp.look_dx.to_f32() * LOOK_SENS_RAD
+    let next_pitch = w.pitch - inp.look_dy.to_f32() * LOOK_SENS_RAD
+    w.pitch = std.f32.min(std.f32.max(next_pitch, -MAX_PITCH_RAD), MAX_PITCH_RAD)
+
+    let (sy, cy) = std.f32.sin_cos(w.yaw)
+    let fwd_x: f64 = (-sy).to_f64()
+    let fwd_z: f64 = (-cy).to_f64()
+    let right_x: f64 = cy.to_f64()
+    let right_z: f64 = (-sy).to_f64()
+
+    let dz: f64 = inp.move_z.to_i32().to_f64()
+    let dx: f64 = inp.move_x.to_i32().to_f64()
+    let dy: f64 = inp.move_y.to_i32().to_f64()
+    let step: f64 = MOVE_SPEED_MPS * FIXED_DT_S.to_f64()
+
+    w.cam_x = w.cam_x + (fwd_x * dz + right_x * dx) * step
+    w.cam_z = w.cam_z + (fwd_z * dz + right_z * dx) * step
+    w.cam_y = w.cam_y + dy * step
+    if w.cam_y < 0.75f64 {
+        w.cam_y = 0.75f64
+    }
+    w.spin_rad = w.spin_rad + 1.1f32 * FIXED_DT_S
+    w.tick = w.tick.wrapping_add(1u64)
+}
+
+pub fn Scene3DWorld.world_hash(w: Scene3DWorld) -> u64 {
+    let h = rome.core.WorldHasher.new(0x53433344u64)
+    h.write_u64(w.tick)
+    h.write_u64(std.f64.to_bits(w.cam_x))
+    h.write_u64(std.f64.to_bits(w.cam_y))
+    h.write_u64(std.f64.to_bits(w.cam_z))
+    h.write_u64(std.f32.to_bits(w.yaw).to_u64())
+    h.write_u64(std.f32.to_bits(w.pitch).to_u64())
+    h.write_u64(std.f32.to_bits(w.spin_rad).to_u64())
+    h.finish()
+}
+
+pub const MESH_PLANE: u32 = 0u32
+pub const MESH_CUBE: u32 = 1u32
+pub const MESH_OCTA: u32 = 2u32
+
+@inline
+pub fn pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
+/// Shared pure scene description consumed by both `apps/scene3d/ship` and `apps/scene3d/dev`.
+/// Emits `(mesh_kind, wx, wy, wz, rot_y, sx, sy, sz, rgba, textured)`.
+pub fn for_each_scene_item(
+    w: Scene3DWorld,
+    emit: (u32, f64, f64, f64, f32, f32, f32, f32, u32, bool) -> (),
+) {
+    let ax: f64 = WORLD_ANCHOR_X
+    let ay: f64 = WORLD_ANCHOR_Y
+    let az: f64 = WORLD_ANCHOR_Z
+
+    // 1) Textured ground plane (checkerboard shows perspective & Reverse-Z horizon stability).
+    emit(MESH_PLANE, ax, ay, az - 40.0f64, 0.0f32, 160.0f32, 1.0f32, 160.0f32, pack_rgba(220u8, 226u8, 236u8, 255u8), true)
+
+    // 2) Reverse-Z occlusion pair dead-center in front of initial camera:
+    //    Near coral-red cube (z=+4.0) MUST occlude larger far blue cube (z=-1.5).
+    emit(MESH_CUBE, ax, ay + 1.8f64, az - 1.5f64, 0.0f32, 3.6f32, 3.6f32, 3.6f32, pack_rgba(38u8, 108u8, 235u8, 255u8), false)
+    emit(MESH_CUBE, ax, ay + 1.5f64, az + 4.0f64, 0.0f32, 1.5f32, 1.5f32, 1.5f32, pack_rgba(235u8, 68u8, 56u8, 255u8), false)
+
+    // 3) Right-handed RGB axis triad (+X red, +Y green, +Z blue) on left side of plaza.
+    let tx: f64 = ax - 4.5f64
+    let tz: f64 = az + 3.5f64
+    emit(MESH_CUBE, tx + 1.0f64, ay + 0.18f64, tz, 0.0f32, 2.0f32, 0.24f32, 0.24f32, pack_rgba(240u8, 55u8, 55u8, 255u8), false)
+    emit(MESH_CUBE, tx, ay + 1.18f64, tz, 0.0f32, 0.24f32, 2.0f32, 0.24f32, pack_rgba(55u8, 220u8, 85u8, 255u8), false)
+    emit(MESH_CUBE, tx, ay + 0.18f64, tz + 1.0f64, 0.0f32, 0.24f32, 0.24f32, 2.0f32, pack_rgba(65u8, 135u8, 255u8, 255u8), false)
+
+    // 4) Distant tower 450 m away (proves infinite Reverse-Z far plane never clips at 100 m!).
+    emit(MESH_CUBE, ax + 18.0f64, ay + 40.0f64, az - 450.0f64, 0.2f32, 24.0f32, 80.0f32, 24.0f32, pack_rgba(64u8, 200u8, 225u8, 255u8), false)
+
+    // 5) 6x6 architectural pillars with floating spinning octahedrons.
+    for gz in 0i32..6i32 {
+        for gx in 0i32..6i32 {
+            let px: f64 = ax + (gx.to_f64() - 2.5f64) * 5.2f64
+            let pz: f64 = az - 10.0f64 - gz.to_f64() * 5.6f64
+            let ph: f32 = 2.0f32 + ((gx * 3 + gz * 5) % 4).to_f32() * 1.15f32
+            let cr: u8 = (90i32 + gx * 26i32).to_u8()
+            let cg: u8 = (120i32 + gz * 20i32).to_u8()
+            let cb: u8 = (195i32 - gx * 12i32).to_u8()
+            emit(MESH_CUBE, px, ay + (ph * 0.5f32).to_f64(), pz, 0.0f32, 1.35f32, ph, 1.35f32, pack_rgba(cr, cg, cb, 255u8), false)
+            let phase: f32 = w.spin_rad + (gx + gz).to_f32() * 0.45f32
+            let bob: f64 = (std.f32.sin(phase * 1.5f32) * 0.35f32).to_f64()
+            emit(MESH_OCTA, px, ay + ph.to_f64() + 1.15f64 + bob, pz, phase, 0.95f32, 1.3f32, 0.95f32, pack_rgba(255u8, 208u8, 72u8, 255u8), false)
+        }
+    }
+}
