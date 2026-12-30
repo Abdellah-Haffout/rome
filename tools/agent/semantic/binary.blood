@@ -241,7 +241,7 @@ pub struct WorldDiff {
     pub tables: Vec<TableDelta>,
 }
 
-/// Scans `words` using Blood `0.0.26` `std.simd.u64x4` (256 bits/iter!) to skip clean 256-row
+/// Scans `words` using `std.simd.u64x4` (256 bits/iter, Blood `0.0.27`) to skip clean 256-row
 /// blocks in a single SIMD instruction, emitting only dirty rows (`O(changed)`).
 @inline(never)
 pub fn scan_dirty_words_simd(

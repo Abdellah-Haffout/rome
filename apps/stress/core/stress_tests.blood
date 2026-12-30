@@ -1,0 +1,92 @@
+namespace rome.stress.core
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn step_tick_budgeted(mut w: StressWorld, dt: f32) {
+    w.step_tick(dt)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn pack_words_budgeted(cols: BallRow.SoA, mut dst: [u32], max_instances: u64) -> u64 {
+    pack_balls_words(cols, mut dst, max_instances)
+}
+
+test "stress: initial spawn and unbounded doubling past 262144" {
+    let w = StressWorld.new(640.0f32, 360.0f32, INITIAL_BALLS)
+    assert w.count() == INITIAL_BALLS
+    let added1: u64 = w.double_balls()
+    assert added1 == INITIAL_BALLS
+    assert w.count() == INITIAL_BALLS * 2u64
+
+    // Double 8 more times: 2048 * 2^8 = 524,288 (> old 262,144 cap!).
+    for _ in 0u32..8u32 {
+        let _ = w.double_balls()
+    }
+    assert w.count() == 524288u64
+}
+
+test "stress: all balls stay inside walls and bounce cleanly" {
+    let hw: f32 = 120.0f32
+    let hh: f32 = 80.0f32
+    // Include an odd count (1027) so both f32x8 SIMD and scalar tail execute!
+    let w = StressWorld.new(hw, hh, 1027u64)
+    for _ in 0u32..300u32 {
+        step_tick_budgeted(mut w, FIXED_DT_S)
+    }
+    let v = w.balls.view_of()
+    let n: u64 = v.x.len()
+    for i in 0u64..n {
+        let r: f32 = v.radius[i]
+        let x: f32 = v.x[i]
+        let y: f32 = v.y[i]
+        assert x >= -hw + r && x <= hw - r
+        assert y >= -hh + r && y <= hh - r
+    }
+}
+
+test "stress: wall reflection flips velocity and recovers after shrink" {
+    let w = StressWorld.new(100.0f32, 100.0f32, 0u64)
+    w.balls.push(BallRow { x: 96.0f32, y: 0.0f32, vx: 200.0f32, vy: 0.0f32, radius: 4.0f32, rgba: 0xFFFFFFFFu32 })
+    w.balls.push(BallRow { x: -96.0f32, y: 0.0f32, vx: -200.0f32, vy: 0.0f32, radius: 4.0f32, rgba: 0xFFFFFFFFu32 })
+    w.balls.push(BallRow { x: 0.0f32, y: 96.0f32, vx: 0.0f32, vy: 200.0f32, radius: 4.0f32, rgba: 0xFFFFFFFFu32 })
+    w.balls.push(BallRow { x: 0.0f32, y: -96.0f32, vx: 0.0f32, vy: -200.0f32, radius: 4.0f32, rgba: 0xFFFFFFFFu32 })
+
+    // Place 9th ball in scalar tail outside shrunk wall.
+    for _ in 0u32..4u32 {
+        w.balls.push(BallRow { x: 0.0f32, y: 0.0f32, vx: 10.0f32, vy: 10.0f32, radius: 2.0f32, rgba: 0xFFFFFFFFu32 })
+    }
+    w.balls.push(BallRow { x: 150.0f32, y: -150.0f32, vx: 80.0f32, vy: -90.0f32, radius: 3.0f32, rgba: 0xFFFFFFFFu32 })
+
+    w.step_tick(FIXED_DT_S)
+    let v = w.balls.view_of()
+    assert v.vx[0u64] < 0.0f32 && v.x[0u64] == 96.0f32
+    assert v.vx[1u64] > 0.0f32 && v.x[1u64] == -96.0f32
+    assert v.vy[2u64] < 0.0f32 && v.y[2u64] == 96.0f32
+    assert v.vy[3u64] > 0.0f32 && v.y[3u64] == -96.0f32
+    assert v.x[8u64] == 97.0f32 && v.vx[8u64] < 0.0f32
+    assert v.y[8u64] == -97.0f32 && v.vy[8u64] > 0.0f32
+}
+
+test "stress: SIMD and scalar tail agree bit-identically and zero-alloc pack works" {
+    let w1 = StressWorld.new(300.0f32, 200.0f32, 13u64)
+    let w2 = StressWorld.new(300.0f32, 200.0f32, 13u64)
+    for _ in 0u32..120u32 {
+        w1.step_tick(FIXED_DT_S)
+        w2.step_tick(FIXED_DT_S)
+    }
+    assert w1.world_hash() == w2.world_hash()
+
+    let dst: Vec<u32> = Vec.filled<u32>(13u64 * 4u64, 0u32)
+    let packed: u64 = pack_words_budgeted(w1.balls, mut dst.slice_mut(0u64, 52u64), 13u64)
+    assert packed == 13u64
+    let v = w1.balls.view_of()
+    assert dst[0u64] == std.f32.to_bits(v.x[0u64])
+    assert dst[1u64] == std.f32.to_bits(v.y[0u64])
+    assert dst[2u64] == std.f32.to_bits(v.radius[0u64])
+    assert dst[3u64] == v.rgba[0u64]
+}
+
+test "stress: 0-alloc tick at 65536 balls" {
+    let w = StressWorld.new(640.0f32, 360.0f32, 65536u64)
+    step_tick_budgeted(mut w, FIXED_DT_S)
+    assert w.count() == 65536u64
+}

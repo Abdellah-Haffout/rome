@@ -2,7 +2,7 @@
 name: rome-engine
 description: >-
   Guides architecture, implementation, code review, and performance verification
-  for the Rome game engine in Blood 0.0.26. Use whenever designing, writing,
+  for the Rome game engine in Blood 0.0.27. Use whenever designing, writing,
   benchmarking, reviewing, or planning any package inside the Rome workspace
   (pkg/*, tools/*, or apps/*).
 ---
@@ -29,9 +29,9 @@ Before starting **any** next step, always run [`rome-step-gate`](../rome-step-ga
 4. **Shortest data path (no detours).** Hash and pack raw IEEE-754/integer bits directly (`std.f32.to_bits` / `std.bytes.Reader`). Inline coordinates (`Entry2D`/`Entry3D`) inside CSR spatial indices. `JSON` exists **only** at the outer `stdio` edge in `tools/agent`.
 5. **Compiler-enforced boundaries.** Pure packages (`core`, `sim`, `agent`, `demo/core`, `mini/core`) declare `caps: []` explicitly (`pkg/core/execution/parallel.blood` uses per-function `needs { std.tasks.Tasks }`). Confine `allow_ffi: true` solely to `pkg/host`. `pkg/*` and `apps/*/ship` must **never** depend on `tools/*`, and `2d/` vs `3d/` folders stay cleanly separated with zero folder cycles (verified via `blood map --deps`). Validate hot paths with `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` and `std.perf.*`.
 6. **Measured truth only.** Never claim performance or parity without running `blood bench`, `blood profile <fn> --prove`, and `blood profile <entry> --static`, and checking real numbers. State unbuilt/unbenchmarked targets honestly (e.g. 3D spatial modules are unit-tested only until benchmarked).
-7. **Blood-native layout and primitives (`Blood 0.0.26`).** Dot-namespaced packages (`rome.core`, `rome.sim`, `rome.host`, `rome.agent`), `pkg/` + `tools/` + `apps/` layout. Leverage Blood `0.0.26` strengths: compile-time `[access]` disjointness, `@derive(std.SoA)`, custom `@deriver` via `std.meta` (including cross-package 1-field proxy reflection), `std.simd.f32x8` + `u64x4`/`u32x16`, `std.json.Cursor`, `std.sys.Stdio.Capture`, `math.DVec2/3`, `gpu.LruIndex`, `Ffi.linux.c_sources`, and `@ptr` zero-copy slices.
+7. **Blood-native layout and primitives (`Blood 0.0.27`).** Dot-namespaced packages (`rome.core`, `rome.sim`, `rome.host`, `rome.render2d`, `rome.agent`), `pkg/` + `tools/` + `apps/` layout. Leverage Blood `0.0.27` strengths: compile-time `[access]` disjointness, `@derive(std.SoA)`, custom `@deriver` via `std.meta` (including cross-package 1-field proxy reflection), `std.simd.f32x8` + `u64x4`/`u32x16`, `std.Box<T: ?Discard>` + `into_inner`, service-op default parameters, `std.json.Cursor`, `std.sys.Stdio.Capture`, `math.DVec2/3`, `gpu.LruIndex`, `Ffi.linux.c_sources`, and `@ptr` zero-copy slices.
 
-## Verified Architecture Rules (`Blood 0.0.26`)
+## Verified Architecture Rules (`Blood 0.0.27`)
 
 - **Static Plugins (No `dyn`, No `TypeId`, No Bevy Runtime Scheduler):** Compose features as `State struct` + pure functions checked by Blood `[access]` at compile time (`0 ns`). Cross-package tools reflect game structs read-only via 1-field `@derive(rome.agent.ComponentSchema)` proxies without adding any `game -> tool` dependency.
 - **Open-World Two-Tier Spatial (`pkg/sim`, `caps: []`, zero `Tasks`):** `sector` (`i32` + local `f32` + `Floating Origin` + `Lod`) + unbounded `HashGrid` (inline `Entry`, stack `[u64; 16]` bucket dedup) + 2-level `Flat-Array BVH` (`TLAS/BLAS`, Morton Radix Sort `0 allocs`, `79.4 ns` 2 km ray pick, `18.2 µs` frustum cull).
@@ -39,9 +39,9 @@ Before starting **any** next step, always run [`rome-step-gate`](../rome-step-ga
 - **SIMD & Loop-Proof Rules:** Upfront column guards + `while i + 8u64 <= n` + `f32x8.fma` + scalar `std.f32.fma` tail (no dummy padding rows); exclusive ranges `a..b.wrapping_add(1u64)` instead of `a..=b`; separate multi-grid query passes; never pass two `mut` fields of one `SoAView` in one call.
 - **Display Host (`pkg/host`, Phase 4):** Thin C ABI `rome_gfx` shim over `Vulkan` (`Ffi.linux.c_sources`, `render_finished[image_index]`, selectable `PresentMode`, optional `ROME_VK_VALIDATION=1`, raw `KEY_ESC` with no forced quit policy, refcounted `GLFW`) supporting both **Windowed** (`GLFW + VkSwapchainKHR`, for shipping games & window smoke tests) and **Headless Offscreen** (pure `Vulkan` with zero `GLFW`/display dependency, sharing the exact same `VkPipeline` + `SRGB` format + `@ptr` instance buffers, returning raw `RGBA8` bytes only on demand). In dev wrappers (`apps/*_dev`), the agent drives games headlessly over synchronous `stdio` JSON-RPC with `VirtualInput`, `frame_pixel_stats`, on-demand pure-Blood `PNG` (in `tools/agent`), `DebugOverlay`, and in-session benching. For open-world rendering, run simulation on `Fixed` timestep, store `prev_x, prev_y` **inside the `SoA` table** (initialized `prev = curr` on `spawn` and shifted by `±sector_size` on `sector.Pos2D` crossing so `swap_remove` never teleports!), and pack visible instances (`Frustum Cull` + `Floating Origin` + `lerp`) into one contiguous `visible_instances` staging buffer uploaded via `@ptr` to `VkBuffer`.
 
-## Blood 0.0.26 Reference
+## Blood 0.0.27 Reference
 
-Read [blood_0_0_26_cheatsheet.md](./references/blood_0_0_26_cheatsheet.md) before writing or modifying `.blood` files, SIMD loops, `package.blood` manifests, or benchmarks.
+Read [blood_0_0_27_cheatsheet.md](./references/blood_0_0_27_cheatsheet.md) before writing or modifying `.blood` files, SIMD loops, `package.blood` manifests, or benchmarks.
 
 ## Mandatory Workflow per Change
 

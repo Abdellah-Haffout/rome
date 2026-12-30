@@ -422,7 +422,7 @@ pub const VMOUSE_RIGHT: u32 = 1u32 << 1u32
 pub const VMOUSE_MIDDLE: u32 = 1u32 << 2u32
 
 /// Agent-injected raw input state mirroring `rome.host.PollState` (512 keys + mouse delta + lock).
-/// Uses `Vec<u64>` (8 words) on the cold JSON edge so `@derive(std.Json)` works natively in Blood `0.0.26`.
+/// Uses `Vec<u64>` (8 words) on the cold JSON edge so `@derive(std.Json)` works natively in Blood `0.0.27`.
 @derive(Eq, Show, std.Json)
 pub struct VirtualInput {
     pub key_words: Vec<u64>,

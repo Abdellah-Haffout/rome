@@ -1,0 +1,285 @@
+namespace rome.stress
+
+// ============================================================================
+// Pure Shipping Wall-Bounce Stress Window (`apps/stress/ship` — ZERO `tools/*`)
+// - No artificial entity cap: CPU SoA and GPU/staging buffers grow dynamically on `Space`
+// - Steady-state `step_tick` and `gather_instances` stay `0 allocs / 0 copies`
+// - Prints live entity count and frame timings to `stdout`
+// Controls:
+//   `Space` -> double live entity count (limited only by RAM / VRAM / Vulkan / u32 draw ABI)
+//   `ESC`   -> quit
+// ============================================================================
+
+pub const MAX_SIM_SUBSTEPS: u32 = 4u32
+/// ABI ceiling imposed by `u32` instance count in `rome.host.Gfx.draw` (not a software cap).
+pub const DRAW_U32_LIMIT: u64 = 0xFFFFFFFFu64
+
+@derive(Copy, Eq, Show)
+pub struct StressFrameStats {
+    pub entity_count: u64,
+    pub buffer_cap: u64,
+    pub sim_us: u32,
+    pub gather_us: u32,
+    pub present_us: u32,
+    pub frame_us: u32,
+}
+
+pub struct StressApp {
+    pub world: rome.stress.core.StressWorld,
+    pub clock: rome.core.SimClock,
+    pub r2d: rome.render2d.CircleRenderer2D,
+    pub accum_ns: u64,
+    pub space_was_down: bool,
+}
+
+pub fn StressApp.new() -> StressApp {
+    let default_aspect: f32 = 1280.0f32 / 720.0f32
+    let hw: f32 = rome.stress.core.WORLD_HALF_HEIGHT * default_aspect
+    let hh: f32 = rome.stress.core.WORLD_HALF_HEIGHT
+    StressApp {
+        world: rome.stress.core.StressWorld.new(hw, hh, rome.stress.core.INITIAL_BALLS),
+        clock: rome.core.SimClock.fixed(rome.stress.core.FIXED_DT_NS),
+        r2d: rome.render2d.CircleRenderer2D.detached(rome.stress.core.INITIAL_BALLS),
+        accum_ns: 0u64,
+        space_was_down: false,
+    }
+}
+
+/// Computes `(to_add, target_total)` for a doubling step without exceeding the `u32` draw ABI.
+@inline
+pub fn plan_double_target(cur: u64) -> Option<(u64, u64)> {
+    let to_add: u64 = if cur == 0u64 { rome.stress.core.INITIAL_BALLS } else { cur }
+    if cur >= DRAW_U32_LIMIT || to_add > DRAW_U32_LIMIT - cur {
+        .None
+    } else {
+        .Some((to_add, cur + to_add))
+    }
+}
+
+/// Detects the rising edge of `Space` without spawning on key hold.
+@inline
+pub fn StressApp.consume_space_edge(mut app: StressApp, ps: rome.host.PollState) -> bool {
+    let space_down: bool = ps.is_key_down(rome.host.KEY_CODE_SPACE)
+    let pressed: bool = space_down && !app.space_was_down
+    app.space_was_down = space_down
+    pressed
+}
+
+/// Grows CPU `staging_words` to hold at least `needed` instances.
+pub fn StressApp.ensure_cpu_capacity(mut app: StressApp, needed: u64) -> bool {
+    if needed <= app.r2d.max_instances {
+        return true
+    }
+    if needed > DRAW_U32_LIMIT {
+        return false
+    }
+    app.r2d.staging_words = Vec.filled<u32>(needed << 2u64, 0u32)
+    app.r2d.max_instances = needed
+    true
+}
+
+/// Grows GPU ReBAR buffer FIRST (so failed allocation leaves the old buffer and count intact),
+/// then grows CPU staging, and retires the old buffer via deferred free (zero `vkDeviceWaitIdle` stall).
+priv fn StressApp.ensure_gpu_capacity(
+    mut app: StressApp,
+    surf: rome.host.SurfaceHandle,
+    needed: u64,
+) -> bool needs { rome.host.Gfx } {
+    if needed <= app.r2d.max_instances {
+        return true
+    }
+    if needed > DRAW_U32_LIMIT {
+        return false
+    }
+    let byte_size: u64 = needed << 4u64
+    let new_buf_opt: Option<rome.host.BufferHandle> = try {
+        .Some(rome.host.Gfx.create_buffer(
+            surf,
+            byte_size,
+            rome.host.BUF_VERTEX | rome.host.BUF_PER_FRAME,
+        )?)
+    } catch {
+        rome.host.Error.InitFailed {} => .None,
+        rome.host.Error.ResourceFailed {} => .None,
+        rome.host.Error.PresentFailed { .. } => .None,
+    }
+    match new_buf_opt {
+        .Some(new_buf) => {
+            let old_buf = app.r2d.inst_buf
+            let _ = app.ensure_cpu_capacity(needed)
+            app.r2d.inst_buf = new_buf
+            if old_buf.id != 0u32 {
+                rome.host.Gfx.destroy_buffer(surf, old_buf)
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Handles `Space` rising edge on a live GPU surface. Returns `(added, target_if_failed)`.
+pub fn StressApp.handle_input_gpu(
+    mut app: StressApp,
+    surf: rome.host.SurfaceHandle,
+    ps: rome.host.PollState,
+) -> (u64, u64) needs { rome.host.Gfx } {
+    if !app.consume_space_edge(ps) {
+        return (0u64, 0u64)
+    }
+    let cur: u64 = app.world.count()
+    match plan_double_target(cur) {
+        .Some((to_add, target)) => {
+            if !app.ensure_gpu_capacity(surf, target) {
+                return (0u64, target)
+            }
+            let added: u64 = app.world.spawn_random(to_add)
+            (added, 0u64)
+        }
+        .None => (0u64, DRAW_U32_LIMIT),
+    }
+}
+
+/// Packs all live balls directly into `r2d.staging_words` (`0 allocs / 0 copies`).
+@inline(never)
+pub fn StressApp.gather_instances(mut app: StressApp) -> u64 {
+    let cap: u64 = app.r2d.max_instances
+    let n: u64 = rome.stress.core.pack_balls_words(
+        app.world.balls,
+        mut app.r2d.staging_words.slice_mut(0u64, app.r2d.staging_words.len()),
+        cap,
+    )
+    app.r2d.queued = n
+    n
+}
+
+/// Advances fixed-timestep physics and submits one instanced Vulkan 1.3 frame.
+/// Returns `(stats, added_count, failed_target_count)`.
+pub fn StressApp.step_and_render(
+    mut app: StressApp,
+    surf: rome.host.SurfaceHandle,
+    ps: rome.host.PollState,
+    dt_frame_ns: u64,
+) -> (StressFrameStats, u64, u64) needs { rome.host.Gfx } fails { rome.host.Error } {
+    let t_frame0: u64 = std.perf.now_ns()
+
+    let fb_w: f32 = if ps.fb_width > 0u32 { ps.fb_width.to_f32() } else { 1280.0f32 }
+    let fb_h: f32 = if ps.fb_height > 0u32 { ps.fb_height.to_f32() } else { 720.0f32 }
+    let aspect: f32 = fb_w / fb_h
+    let half_h: f32 = rome.stress.core.WORLD_HALF_HEIGHT
+    let half_w: f32 = half_h * aspect
+    app.world.set_bounds(half_w, half_h)
+
+    let (added, failed_target) = app.handle_input_gpu(surf, ps)
+
+    let clamped_ns: u64 = if dt_frame_ns > 50000000u64 { 50000000u64 } else { dt_frame_ns }
+    let t_sim0: u64 = std.perf.now_ns()
+    app.accum_ns = app.accum_ns.wrapping_add(clamped_ns)
+    let sim_ticks: u32 = 0u32
+    while app.accum_ns >= rome.stress.core.FIXED_DT_NS && sim_ticks < MAX_SIM_SUBSTEPS {
+        let dt: f32 = app.clock.advance(rome.stress.core.FIXED_DT_NS)
+        app.world.step_tick(dt)
+        app.accum_ns = app.accum_ns.wrapping_sub(rome.stress.core.FIXED_DT_NS)
+        sim_ticks = sim_ticks.wrapping_add(1u32)
+    }
+    if app.accum_ns >= rome.stress.core.FIXED_DT_NS {
+        app.accum_ns = app.accum_ns % rome.stress.core.FIXED_DT_NS
+    }
+    let sim_us: u32 = ((std.perf.now_ns() - t_sim0) / 1000u64).to_u32()
+
+    let t_g0: u64 = std.perf.now_ns()
+    let count: u64 = app.gather_instances()
+    let gather_us: u32 = ((std.perf.now_ns() - t_g0) / 1000u64).to_u32()
+
+    let min_world_r: f32 = (half_h * 2.0f32 / fb_h) * 1.25f32
+    let t_p0: u64 = std.perf.now_ns()
+    let empty_rb: [u8; 0] = []
+    let _rc = app.r2d.submit_queued(
+        surf,
+        rome.host.ClearColor.rgba(0.03f32, 0.04f32, 0.065f32, 1.0f32),
+        1.0f32 / half_w,
+        1.0f32 / half_h,
+        min_world_r,
+        mut empty_rb,
+    )?
+    let present_us: u32 = ((std.perf.now_ns() - t_p0) / 1000u64).to_u32()
+    let frame_us: u32 = ((std.perf.now_ns() - t_frame0) / 1000u64).to_u32()
+
+    (
+        StressFrameStats {
+            entity_count: count,
+            buffer_cap: app.r2d.max_instances,
+            sim_us,
+            gather_us,
+            present_us,
+            frame_us,
+        },
+        added,
+        failed_target,
+    )
+}
+
+pub fn main() -> u8 {
+    let ok: bool = provide { std.sys.SystemStdio, rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            try {
+                let app = StressApp.new()
+                let config = rome.host.WindowConfig {
+                    width: 1280u32,
+                    height: 720u32,
+                    title: "Rome Stress — Bouncing Entities [Space: x2 unbounded | ESC: quit]",
+                    present_mode: .Mailbox,
+                    enable_depth: false,
+                }
+                let surf = rome.host.Gfx.open(config)?
+                app.r2d.attach_gpu(surf)?
+                let info = rome.host.Gfx.gpu_info(surf)
+                std.sys.Stdio.write_out(
+                    "Entities: ${app.world.count()} | GPU: ${info.device_name} | Controls: Space=x2, ESC=quit\n",
+                )?
+
+                let prev_ns: u64 = std.perf.now_ns()
+                let report_ns: u64 = prev_ns
+                let frames_in_sec: u64 = 0u64
+                loop {
+                    let ps = rome.host.Gfx.poll(surf)
+                    if !ps.open || ps.is_key_down(rome.host.KEY_CODE_ESCAPE) {
+                        break
+                    }
+                    let now_ns: u64 = std.perf.now_ns()
+                    let dt_ns: u64 = now_ns.wrapping_sub(prev_ns)
+                    prev_ns = now_ns
+
+                    let (stats, added, failed_target) = app.step_and_render(surf, ps, dt_ns)?
+                    frames_in_sec = frames_in_sec.wrapping_add(1u64)
+
+                    if added > 0u64 {
+                        std.sys.Stdio.write_out(
+                            "Entities: ${stats.entity_count} (+${added}) | BufferCap: ${stats.buffer_cap}\n",
+                        )?
+                    }
+                    if failed_target > 0u64 {
+                        std.sys.Stdio.write_out(
+                            "Entities: ${stats.entity_count} | GPU buffer allocation failed for ${failed_target} (hardware/Vulkan/ABI limit reached)\n",
+                        )?
+                    }
+                    if now_ns.wrapping_sub(report_ns) >= 1000000000u64 {
+                        std.sys.Stdio.write_out(
+                            "Entities: ${stats.entity_count} | FPS: ${frames_in_sec} | sim: ${stats.sim_us} us | gather: ${stats.gather_us} us | present: ${stats.present_us} us | frame: ${stats.frame_us} us\n",
+                        )?
+                        frames_in_sec = 0u64
+                        report_ns = now_ns
+                    }
+                }
+                app.r2d.destroy(surf)
+                rome.host.Gfx.close(surf)
+                true
+            } catch {
+                rome.host.Error.InitFailed {} => false,
+                rome.host.Error.ResourceFailed {} => false,
+                rome.host.Error.PresentFailed { .. } => false,
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,12 @@
+Package {
+    name: "rome.stress"
+    version: "0.1.0"
+    entry: "rome.stress.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "rome.core", caps: [] }
+        Dep { name: "rome.host", caps: [], allow_ffi: true }
+        Dep { name: "rome.render2d", caps: [] }
+        Dep { name: "rome.stress.core", caps: [] }
+    ]
+}
