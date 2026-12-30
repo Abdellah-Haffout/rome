@@ -1,0 +1,97 @@
+namespace rome.assets
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push((v >> 8u16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+test "load_glb parses valid GLB 2.0 with embedded PNG texture, u16 indices, UVs, flat normal fallback, and node TRS" {
+    // 2x2 opaque orange PNG encoded cleanly via official `image.png_encode`.
+    let px: Vec<u8> = [
+        255u8, 140u8, 32u8, 255u8,  255u8, 140u8, 32u8, 255u8,
+        255u8, 140u8, 32u8, 255u8,  255u8, 140u8, 32u8, 255u8,
+    ]
+    let png = image.png_encode(image.Image { w: 2u32, h: 2u32, pixels: px })?
+
+    // Build BIN chunk: [positions (36 B)] [uvs (24 B)] [u16 indices (6 B) + 2B pad] [png bytes]
+    let bin: Vec<u8> = Vec.new<u8>()
+    // Triangle (CCW facing +Z)
+    push_f32_le(mut bin, -1.0f32); push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 0.0f32)
+    push_f32_le(mut bin,  1.0f32); push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 0.0f32)
+    push_f32_le(mut bin,  0.0f32); push_f32_le(mut bin, 1.0f32); push_f32_le(mut bin, 0.0f32)
+    // UVs
+    push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 1.0f32)
+    push_f32_le(mut bin, 1.0f32); push_f32_le(mut bin, 1.0f32)
+    push_f32_le(mut bin, 0.5f32); push_f32_le(mut bin, 0.0f32)
+    // u16 indices
+    push_u16_le(mut bin, 0u16); push_u16_le(mut bin, 1u16); push_u16_le(mut bin, 2u16)
+    bin.push(0u8); bin.push(0u8)
+    let png_off = bin.len()
+    let png_len = png.len()
+    bin.push_bytes(png.view_of())
+    while (bin.len() & 3u64) != 0u64 { bin.push(0u8) }
+
+    let json_str: str = "{\"asset\":{\"version\":\"2.0\"},\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":60,\"byteLength\":6},{\"buffer\":0,\"byteOffset\":${png_off},\"byteLength\":${png_len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"images\":[{\"bufferView\":3,\"mimeType\":\"image/png\"}],\"textures\":[{\"source\":0}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1.0,1.0,1.0,1.0],\"baseColorTexture\":{\"index\":0}}}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},\"indices\":2,\"material\":0}]}],\"nodes\":[{\"mesh\":0,\"translation\":[3.0,1.5,-2.0],\"scale\":[2.0,2.0,2.0]}]}"
+    let jbytes: Vec<u8> = Vec.new<u8>()
+    jbytes.push_bytes(json_str)
+    while (jbytes.len() & 3u64) != 0u64 { jbytes.push(32u8) }
+
+    let total_len: u32 = (12u64 + 8u64 + jbytes.len() + 8u64 + bin.len()).to_u32()
+    let glb: Vec<u8> = Vec.new<u8>()
+    push_u32_le(mut glb, 0x46546C67u32)
+    push_u32_le(mut glb, 2u32)
+    push_u32_le(mut glb, total_len)
+    push_u32_le(mut glb, jbytes.len().to_u32())
+    push_u32_le(mut glb, 0x4E4F534Au32)
+    glb.push_bytes(jbytes.view_of())
+    push_u32_le(mut glb, bin.len().to_u32())
+    push_u32_le(mut glb, 0x004E4942u32)
+    glb.push_bytes(bin.view_of())
+
+    let asset = load_glb(glb.view_of())?
+    assert asset.primitives.len() == 1u64
+    assert asset.materials.len() == 1u64
+    assert asset.textures.len() == 1u64
+    assert asset.nodes.len() == 1u64
+
+    let p = asset.primitives[0u64]
+    assert p.vert_words.len() == 24u64 // 3 verts * 8 words
+    assert p.indices.len() == 3u64
+    assert p.indices[0u64] == 0u32 && p.indices[1u64] == 1u32 && p.indices[2u64] == 2u32
+    // Auto-computed flat normal should be +Z (0, 0, 1).
+    assert std.f32.abs(std.f32.from_bits(p.vert_words[5u64]) - 1.0f32) < 0.0001f32
+
+    let t = asset.textures[0u64]
+    assert t.width == 2u32 && t.height == 2u32
+    assert t.pixels[0u64] == 255u8 && t.pixels[1u64] == 140u8 && t.pixels[2u64] == 32u8
+
+    let n0 = asset.nodes[0u64]
+    assert n0.tx == 3.0f32 && n0.ty == 1.5f32 && n0.tz == -2.0f32 && n0.sx == 2.0f32
+}
+
+test "load_glb rejects invalid magic cleanly" {
+    let bad: [u8; 24] = [0u8; 24]
+    let failed: bool = try {
+        let _ = load_glb(bad)?
+        false
+    } catch {
+        AssetError.InvalidHeader => true,
+        AssetError.InvalidChunk
+        | AssetError.TruncatedBuffer
+        | AssetError.UnsupportedAccessor
+        | AssetError.JsonError
+        | AssetError.ImageError => false,
+    }
+    assert failed
+}

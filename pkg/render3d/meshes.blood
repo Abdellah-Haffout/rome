@@ -186,6 +186,23 @@ pub fn MegaBuffer3D.append_octahedron(mut m: MegaBuffer3D) -> MeshSpan {
     MeshSpan { first_index: f_idx, index_count: 24u32, vertex_offset: v_off }
 }
 
+/// Appends raw pre-packed `32 B` (`8 u32`) vertices and `u32` indices (e.g. from `rome.assets.load_glb`).
+pub fn MegaBuffer3D.append_raw(
+    mut m: MegaBuffer3D,
+    vert_words: [u32],
+    indices: [u32],
+) -> MeshSpan {
+    let v_off: i32 = m.vertex_count().to_u32().to_i32()
+    let f_idx: u32 = m.indices.len().to_u32()
+    for i in 0u64..vert_words.len() {
+        m.vert_words.push(vert_words[i])
+    }
+    for i in 0u64..indices.len() {
+        m.indices.push(indices[i])
+    }
+    MeshSpan { first_index: f_idx, index_count: indices.len().to_u32(), vertex_offset: v_off }
+}
+
 /// Allocates and uploads the single GPU vertex + index Mega-Buffer.
 pub fn MegaBuffer3D.upload_gpu(
     mut m: MegaBuffer3D,

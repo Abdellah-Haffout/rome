@@ -36,6 +36,7 @@ typedef struct RomeTextureSlot {
     int retiring;
     uint32_t width;
     uint32_t height;
+    uint32_t mip_levels;
     uint32_t format_id;
     uint32_t usage_flags;
     VkFormat vk_format;
@@ -82,6 +83,8 @@ typedef struct RomeGfxContext {
     int glfw_ref_held;
     int enable_depth;
     int supports_non_solid_fill;
+    int supports_anisotropy;
+    float max_anisotropy;
     GLFWwindow *window;
 
     VkInstance instance;

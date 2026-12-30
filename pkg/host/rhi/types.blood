@@ -26,6 +26,7 @@ pub const TEX_DEPTH_ATTACHMENT: u32 = 1u32 << 2u32
 pub const TEX_TRANSFER_DST: u32 = 1u32 << 3u32
 pub const TEX_TRANSFER_SRC: u32 = 1u32 << 4u32
 pub const TEX_PER_FRAME: u32 = 1u32 << 5u32
+pub const TEX_GEN_MIPS: u32 = 1u32 << 6u32
 
 // Sampler filters & address modes.
 pub const FILTER_NEAREST: u32 = 0u32

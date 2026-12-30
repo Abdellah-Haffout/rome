@@ -37,11 +37,13 @@ flowchart TB
         Demo["demo/{core,ship,dev} (164k Open World)"]
         Mini["mini/{core,ship,dev} (Playable Mini-Game)"]
         Stress["stress/{core,ship} (Wall-Bounce Stress)"]
+        Stress3D["stress3d/{core,ship} (4.2M 3D @ 29 FPS)"]
+        Scene3D["scene3d/{core,ship,dev} (10km 3D + glTF + Shadows)"]
     end
 
     subgraph Tools["tools/* — إضافات تطوير اختيارية (تُزال 100% عند الشحن)"]
         Agent["tools/agent (rome.agent, caps: [])"]
-        Mcp["tools/mcp (مخطط — المرحلة A)"]
+        Mcp["tools/mcp (rome.mcp, caps: [.Stdio])"]
     end
 
     subgraph Engine["pkg/* — المحرك الخالص"]
@@ -49,8 +51,8 @@ flowchart TB
         Sim["pkg/sim (rome.sim, caps: []) — فصل 2d/ و 3d/"]
         Host["pkg/host (rome.host — الوحيدة بـ ffi)"]
         R2D["pkg/render2d (caps: [])"]
-        R3D["pkg/render3d (مخطط — المرحلة C)"]
-        Assets["pkg/assets (مخطط — المرحلة D)"]
+        R3D["pkg/render3d (caps: [])"]
+        Assets["pkg/assets (caps: [], image)"]
     end
 
     Demo --> Core
@@ -61,15 +63,20 @@ flowchart TB
     Mini --> Sim
     Mini --> R2D
     Mini --> Agent
-    Mini -.-> Mcp
+    Mini --> Mcp
+    Scene3D --> Core
+    Scene3D --> Sim
+    Scene3D --> R3D
+    Scene3D --> Assets
+    Scene3D --> Mcp
     Stress --> Core
     Stress --> R2D
-    Mcp -.-> Agent
+    Stress3D --> Core
+    Stress3D --> R3D
+    Mcp --> Agent
     Agent --> Core
     R2D --> Host
-    R3D -.-> Host
-    R3D -.-> Sim
-    Assets -.-> Core
+    R3D --> Host
     Sim --> Core
 ```
 
@@ -139,11 +146,17 @@ flowchart TB
   - **أرقام `open_world_3d` (`100k`, `--release`):** `hash3d`: بناء `2,213 µs` / استعلام `274 ns` · `bvh3d`: بناء `4,646 µs` / شعاع `2,650 ns` (`1,901/2,000` إصابة) · `Frustum3D`: قص `100k` كرة في **`120 µs`** (`1.2 ns`/كرة، `25,366` مرئياً).
 - **بوابة العبور:** ✅ مكتملة (`0` `VUID-`، `0` `SYNC-HAZARD`، `0` `lint`، أرقام `--release` موثَّقة).
 
-### المرحلة D (`v0.5`) — تحميل `glTF` (`.glb`) المباشر والظلال (`pkg/assets` + `Shadow Map`)
-**الهدف:** تحميل أصول `3D` حقيقية وخامات ببساطة وموثوقية (**يُؤجَّل `mmap` + `AccessAdvice` + `LRU` + `Slab` حتى تكبر الأصول فعلياً لتتجاوز سعة التحميل المباشر**).
-- [ ] مراجعة `sgl-blood` / `nako-renderer` للاستلهام فقط ثم بناء محمّل **`glTF` (`.glb`)** مباشر في الذاكرة + خامات عبر `image.decode`.
-- [ ] `Shadow Map` أولي (مع إمكانية تقييم `text.font` الرسمية لنصوص HUD/Debug و`lz4` عند الحاجة).
-- **بوابة العبور:** قياس زمن التحميل والإطار، وفحص بصري للظلال والخامات عبر `MCP`.
+### المرحلة D (`v0.5`) — تحميل `glTF` (`.glb`) المباشر والظلال (`pkg/assets` + `Shadow Map` + `Mipmaps`) ✅ مكتملة
+**الهدف:** تحميل أصول `3D` حقيقية وخامات ببساطة وموثوقية + ظلال حقيقية + إزالة التموّج البصري (**يُؤجَّل `mmap` + `AccessAdvice` + `LRU` + `Slab`، و`PBR` metallic-roughness/normal maps، و`text.font`، و`lz4`، و`skinning`** حتى وجود حاجة فعلية).
+- [x] إضافة جراحية غير كاسرة في `pkg/host`: راية **`TEX_GEN_MIPS`** (`vkCmdBlitImage` لسلسلة mipmaps كاملة) + تفعيل **`samplerAnisotropy`** (`<= 8.0` على `FILTER_LINEAR`, `maxLod = VK_LOD_CLAMP_NONE`) للقضاء على تموّج لوحة الشطرنج في المسافات البعيدة.
+- [x] **`pkg/assets`** (`rome.assets`, `caps: []`, تبعية وحيدة: `image` الرسمية — **بقاء `pkg/render2d` و`pkg/render3d` بلا تبعية `image`**): محمّل **`glTF 2.0` (`.glb`)** نقي في الذاكرة عبر **`std.json.Cursor`** (`zero-DOM`) + `image.decode`؛ يدعم `POSITION`, `NORMAL` (مع توليد flat normal تلقائياً عند الغياب), `TEXCOORD_0`, فهارس `u8`/`u16`/`u32`, `baseColorFactor`, `baseColorTexture` المضمَّنة، و`node TRS`.
+- [x] ترقية **`pkg/render3d`**: نقل `vp`, `light_vp`, `sun_dir_ambient`, ومعرّفات الظل/الـ sampler إلى **`FrameUniforms3D` (`160 B` `BDA` مزدوج الإطار)** وتقليص `push constants` إلى **`16 B`** دائمة (`frame_bda`, `instances_bda`)؛ إضافة **`Shadow Map` (`2048×2048 D32_SFLOAT`, `depth-only` pass)** مع **`3×3 PCF`** في `mesh3d.frag` و`MegaBuffer3D.append_raw`.
+- [x] دمج مجسّم `.glb` مضمَّن فعلياً (`SAMPLE_CRATE_GLB`, `2,488 B` مع خامة `PNG 64×64` بحجم `681 B`) داخل **`apps/scene3d/{core,ship,dev}`** (3 صناديق مكدَّسة دون حجب محاور `RGB`) مع تمرير `Shadow Pass` ثم `Reverse-Z Main Pass`.
+- **بوابة العبور (أرقام مُقاسة على `RX 9060 XT` / `--release`):**
+  - [x] **`81/81` اختباراً ناجحاً** (`debug` مع `ROME_VK_VALIDATION=1 ROME_VK_SYNC_VALIDATION=1` و`0` أخطاء `VUID-`/`SYNC-HAZARD`، و`--release`) · `blood lint`: **`0` ملاحظات** · `blood map --deps`: `0` تبعيات ممنوعة.
+  - [x] الأداء (`640×360` عبر `MCP`): `glb_load_us = 77 µs` · `shadow_us = 8–35 µs` (حالة مستقرة) · `render_us = 208–600 µs` (تمرير الظل + التمرير الرئيسي + قراءة خلفية `RGBA8`).
+  - [x] أحجام ثنائيات `--release`: `rome_demo` **`491K`** (`+1K`) · `rome_stress` **`192K`** (`+2K`) · `rome_stress3d` **`477K`** (`+2K`) · `rome_mini_game` **`1.1M`** · `rome_scene3d` **`1.1M`** (`175K → 1.1M` بسبب ربط `image.decode` عبر `pkg/assets`) · `rome_scene3d_dev` **`1.7M`** (`905K → 1.7M`).
+  - [x] فحص بصري عبر `MCP`: صناديق `.glb` حادة الخامة ومكدّسة، ظلال `3×3 PCF` ناعمة على الأرض وفوق الصندوق السفلي بلا acne أو peter-panning، واختفاء تموّج الشطرنج البعيد، وبقاء محاور `RGB` مكشوفة بالكامل (`82` مثيلاً إجمالاً، `81` مقصوصة عند الدوران `180°`).
 
 ### المرحلة E — توسّعات تالية (باستخدام المكتبات الرسمية قبل اليدوي)
 > تُنفَّذ بأقصر مسار بيانات وبلا تجريدات زائدة:

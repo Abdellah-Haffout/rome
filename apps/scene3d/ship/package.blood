@@ -8,6 +8,7 @@ Package {
         Dep { name: "rome.sim", caps: [] }
         Dep { name: "rome.host", caps: [], allow_ffi: true }
         Dep { name: "rome.render3d", caps: [] }
+        Dep { name: "rome.assets", caps: [] }
         Dep { name: "rome.scene3d.core", caps: [] }
         Dep { name: "math", source: .Blood }
     ]

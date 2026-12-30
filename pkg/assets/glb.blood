@@ -1,0 +1,546 @@
+namespace rome.assets
+
+// ============================================================================
+// Pure-Blood Binary glTF 2.0 (`.glb`) Loader (`pkg/assets`, `caps: []`)
+// - Reads directly from `[u8]` in memory (no `mmap`/`LRU`/`Slab` prematurely)
+// - Uses `std.json.Cursor` (zero-DOM JSON parsing) + official `image.decode`
+// - Emits Rome's exact `32 B` `Vertex3D` (`pos.xyz, normal.xyz, uv.xy`) words
+//   and `u32` indices ready for direct `MegaBuffer3D` ingestion!
+// ============================================================================
+
+priv const GLB_MAGIC: u32 = 0x46546C67u32       // "glTF"
+priv const GLB_VERSION: u32 = 2u32
+priv const CHUNK_JSON: u32 = 0x4E4F534Au32      // "JSON"
+priv const CHUNK_BIN: u32 = 0x004E4942u32       // "BIN\0"
+
+priv const COMP_UBYTE: u32 = 5121u32
+priv const COMP_USHORT: u32 = 5123u32
+priv const COMP_UINT: u32 = 5125u32
+priv const COMP_FLOAT: u32 = 5126u32
+
+priv const TYPE_SCALAR: u32 = 1u32
+priv const TYPE_VEC2: u32 = 2u32
+priv const TYPE_VEC3: u32 = 3u32
+priv const TYPE_VEC4: u32 = 4u32
+
+@derive(Copy, Eq, Show)
+pub enum AssetError {
+    InvalidHeader,
+    InvalidChunk,
+    TruncatedBuffer,
+    UnsupportedAccessor,
+    JsonError,
+    ImageError,
+}
+
+@derive(Copy, Eq, Show)
+priv struct BufferViewDesc {
+    byte_offset: u64,
+    byte_length: u64,
+    byte_stride: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct AccessorDesc {
+    buffer_view: u64,
+    byte_offset: u64,
+    component_type: u32,
+    count: u64,
+    type_code: u32,
+}
+
+/// Decoded `RGBA8` texture extracted from an embedded GLB `bufferView` via `image.decode`.
+pub struct DecodedTexture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Material description (`pbrMetallicRoughness.baseColorFactor` + optional `baseColorTexture`).
+@derive(Copy, Eq, Show)
+pub struct MaterialDesc {
+    pub base_color_rgba: u32,
+    pub base_color_tex: Option<u32>,
+}
+
+/// One mesh primitive packed straight into `32 B` (`8 u32`) `Vertex3D` words + `u32` indices.
+pub struct PrimitiveData {
+    pub mesh_idx: u32,
+    pub vert_words: Vec<u32>,
+    pub indices: Vec<u32>,
+    pub material_idx: Option<u32>,
+}
+
+/// Basic node TRS placement (`translation`, quaternion `xyzw`, `scale`) and optional mesh index.
+@derive(Copy, Show)
+pub struct GlbNode {
+    pub tx: f32,
+    pub ty: f32,
+    pub tz: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub rz: f32,
+    pub rw: f32,
+    pub sx: f32,
+    pub sy: f32,
+    pub sz: f32,
+    pub mesh_idx: Option<u32>,
+}
+
+/// Loaded `.glb` asset owning all decoded primitives, materials, textures, and nodes.
+pub struct GlbAsset {
+    pub primitives: Vec<PrimitiveData>,
+    pub materials: Vec<MaterialDesc>,
+    pub textures: Vec<DecodedTexture>,
+    pub nodes: Vec<GlbNode>,
+}
+
+@inline
+priv fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() | (bytes[off + 1u64].to_u16() << 8u16)
+}
+
+@inline
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+@inline
+priv fn read_f32_le(bytes: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(bytes, off))
+}
+
+@inline
+priv fn pack_rgba_u8(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
+@inline
+priv fn unit_f64_to_u8(v: f64) -> u8 {
+    let c: f64 = if v < 0.0f64 { 0.0f64 } else if v > 1.0f64 { 1.0f64 } else { v }
+    (c * 255.0f64 + 0.5f64).to_u8()
+}
+
+priv fn parse_type_code(s: str) -> u32 {
+    match s {
+        "SCALAR" => TYPE_SCALAR,
+        "VEC2" => TYPE_VEC2,
+        "VEC3" => TYPE_VEC3,
+        "VEC4" => TYPE_VEC4,
+        _ => 0u32,
+    }
+}
+
+priv fn parse_buffer_views(root: std.json.Cursor) -> Vec<BufferViewDesc> fails { AssetError } {
+    let out: Vec<BufferViewDesc> = Vec.new<BufferViewDesc>()
+    let opt = try { root.opt_field("bufferViews")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+    let Some(arr) = opt else { return out }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        let Some(item) = next else { break }
+        let bv = try {
+            BufferViewDesc {
+                byte_offset: item.u64_or("byteOffset", 0u64)?,
+                byte_length: item.u64_or("byteLength", 0u64)?,
+                byte_stride: item.u64_or("byteStride", 0u64)?,
+            }
+        } catch {
+            std.json.Bad { .. } => fail AssetError.JsonError,
+        }
+        out.push(bv)
+    }
+    out
+}
+
+priv fn parse_accessors(root: std.json.Cursor) -> Vec<AccessorDesc> fails { AssetError } {
+    let out: Vec<AccessorDesc> = Vec.new<AccessorDesc>()
+    let opt = try { root.opt_field("accessors")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+    let Some(arr) = opt else { return out }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        let Some(item) = next else { break }
+        let acc = try {
+            let t_str = item.str_or("type", "")?
+            AccessorDesc {
+                buffer_view: item.u64_or("bufferView", 0u64)?,
+                byte_offset: item.u64_or("byteOffset", 0u64)?,
+                component_type: item.u64_or("componentType", 0u64)?.to_u32(),
+                count: item.u64_or("count", 0u64)?,
+                type_code: parse_type_code(t_str),
+            }
+        } catch {
+            std.json.Bad { .. } => fail AssetError.JsonError,
+        }
+        out.push(acc)
+    }
+    out
+}
+
+priv fn slice_buffer_view(bin: [u8], bv: BufferViewDesc) -> [u8] fails { AssetError } {
+    let end: u64 = bv.byte_offset.wrapping_add(bv.byte_length)
+    if end < bv.byte_offset || end > bin.len() {
+        fail AssetError.TruncatedBuffer
+    }
+    bin[bv.byte_offset..end]
+}
+
+priv fn parse_textures(
+    root: std.json.Cursor,
+    bvs: [BufferViewDesc],
+    bin: [u8],
+) -> Vec<DecodedTexture> fails { AssetError } {
+    let img_bvs: Vec<Option<u64>> = Vec.new<Option<u64>>()
+    let imgs_opt = try { root.opt_field("images")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+    if imgs_opt is .Some(arr) {
+        let cur = arr
+        loop {
+            let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+            let Some(item) = next else { break }
+            let bv_opt = try { item.opt_u64("bufferView")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+            img_bvs.push(bv_opt)
+        }
+    }
+
+    let out: Vec<DecodedTexture> = Vec.new<DecodedTexture>()
+    let tex_opt = try { root.opt_field("textures")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+    let Some(tarr) = tex_opt else { return out }
+    let tcur = tarr
+    loop {
+        let next = try { tcur.next_elem()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        let Some(item) = next else { break }
+        let src_opt = try { item.opt_u64("source")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        let Some(src_idx) = src_opt else { fail AssetError.ImageError }
+        if src_idx >= img_bvs.len() {
+            fail AssetError.ImageError
+        }
+        let Some(bv_idx) = img_bvs[src_idx] else { fail AssetError.ImageError }
+        if bv_idx >= bvs.len() {
+            fail AssetError.TruncatedBuffer
+        }
+        let raw_bytes = slice_buffer_view(bin, bvs[bv_idx])?
+        let decoded = try {
+            image.decode(raw_bytes, image.Caps.default())?
+        } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                fail AssetError.ImageError
+            }
+        }
+        out.push(DecodedTexture {
+            width: decoded.w,
+            height: decoded.h,
+            pixels: decoded.pixels,
+        })
+    }
+    out
+}
+
+priv fn parse_materials(root: std.json.Cursor) -> Vec<MaterialDesc> fails { AssetError } {
+    let out: Vec<MaterialDesc> = Vec.new<MaterialDesc>()
+    let opt = try { root.opt_field("materials")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+    let Some(arr) = opt else { return out }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        let Some(item) = next else { break }
+        let rgba: u32 = 0xFFFFFFFFu32
+        let tex_idx: Option<u32> = .None
+        let pbr_opt = try { item.opt_field("pbrMetallicRoughness")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        if pbr_opt is .Some(pbr) {
+            let bcf_opt = try { pbr.opt_field("baseColorFactor")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+            if bcf_opt is .Some(bcf) {
+                let r = try { bcf.index(0u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                let g = try { bcf.index(1u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                let b = try { bcf.index(2u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                let a = try { bcf.index(3u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                rgba = pack_rgba_u8(unit_f64_to_u8(r), unit_f64_to_u8(g), unit_f64_to_u8(b), unit_f64_to_u8(a))
+            }
+            let bct_opt = try { pbr.opt_field("baseColorTexture")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+            if bct_opt is .Some(bct) {
+                let idx_opt = try { bct.opt_u64("index")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                if idx_opt is .Some(ti) {
+                    tex_idx = .Some(ti.to_u32())
+                }
+            }
+        }
+        out.push(MaterialDesc { base_color_rgba: rgba, base_color_tex: tex_idx })
+    }
+    out
+}
+
+priv fn read_vec3_accessor(
+    acc: AccessorDesc,
+    bvs: [BufferViewDesc],
+    bin: [u8],
+    elem_idx: u64,
+) -> (f32, f32, f32) fails { AssetError } {
+    if acc.component_type != COMP_FLOAT || acc.type_code != TYPE_VEC3 || elem_idx >= acc.count {
+        fail AssetError.UnsupportedAccessor
+    }
+    if acc.buffer_view >= bvs.len() {
+        fail AssetError.TruncatedBuffer
+    }
+    let bv = bvs[acc.buffer_view]
+    let stride: u64 = if bv.byte_stride > 0u64 { bv.byte_stride } else { 12u64 }
+    let off: u64 = bv.byte_offset + acc.byte_offset + elem_idx * stride
+    if off + 12u64 > bin.len() {
+        fail AssetError.TruncatedBuffer
+    }
+    (read_f32_le(bin, off), read_f32_le(bin, off + 4u64), read_f32_le(bin, off + 8u64))
+}
+
+priv fn read_vec2_accessor(
+    acc: AccessorDesc,
+    bvs: [BufferViewDesc],
+    bin: [u8],
+    elem_idx: u64,
+) -> (f32, f32) fails { AssetError } {
+    if acc.component_type != COMP_FLOAT || acc.type_code != TYPE_VEC2 || elem_idx >= acc.count {
+        fail AssetError.UnsupportedAccessor
+    }
+    if acc.buffer_view >= bvs.len() {
+        fail AssetError.TruncatedBuffer
+    }
+    let bv = bvs[acc.buffer_view]
+    let stride: u64 = if bv.byte_stride > 0u64 { bv.byte_stride } else { 8u64 }
+    let off: u64 = bv.byte_offset + acc.byte_offset + elem_idx * stride
+    if off + 8u64 > bin.len() {
+        fail AssetError.TruncatedBuffer
+    }
+    (read_f32_le(bin, off), read_f32_le(bin, off + 4u64))
+}
+
+priv fn read_indices(
+    acc: AccessorDesc,
+    bvs: [BufferViewDesc],
+    bin: [u8],
+) -> Vec<u32> fails { AssetError } {
+    if acc.type_code != TYPE_SCALAR || acc.buffer_view >= bvs.len() {
+        fail AssetError.UnsupportedAccessor
+    }
+    let bv = bvs[acc.buffer_view]
+    let out: Vec<u32> = Vec.with_capacity<u32>(acc.count)
+    let base: u64 = bv.byte_offset + acc.byte_offset
+    if acc.component_type == COMP_USHORT {
+        let stride: u64 = if bv.byte_stride > 0u64 { bv.byte_stride } else { 2u64 }
+        for i in 0u64..acc.count {
+            let off: u64 = base + i * stride
+            if off + 2u64 > bin.len() { fail AssetError.TruncatedBuffer }
+            out.push(read_u16_le(bin, off).to_u32())
+        }
+    } else if acc.component_type == COMP_UINT {
+        let stride: u64 = if bv.byte_stride > 0u64 { bv.byte_stride } else { 4u64 }
+        for i in 0u64..acc.count {
+            let off: u64 = base + i * stride
+            if off + 4u64 > bin.len() { fail AssetError.TruncatedBuffer }
+            out.push(read_u32_le(bin, off))
+        }
+    } else if acc.component_type == COMP_UBYTE {
+        let stride: u64 = if bv.byte_stride > 0u64 { bv.byte_stride } else { 1u64 }
+        for i in 0u64..acc.count {
+            let off: u64 = base + i * stride
+            if off + 1u64 > bin.len() { fail AssetError.TruncatedBuffer }
+            out.push(bin[off].to_u32())
+        }
+    } else {
+        fail AssetError.UnsupportedAccessor
+    }
+    out
+}
+
+priv fn compute_flat_normals_if_missing(mut vert_words: Vec<u32>, indices: [u32]) {
+    let n_tri: u64 = indices.len() / 3u64
+    let v_count: u64 = vert_words.len() / 8u64
+    for t in 0u64..n_tri {
+        let i0 = indices[t * 3u64].to_u64()
+        let i1 = indices[t * 3u64 + 1u64].to_u64()
+        let i2 = indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= v_count || i1 >= v_count || i2 >= v_count { continue }
+        let b0 = i0 * 8u64; let b1 = i1 * 8u64; let b2 = i2 * 8u64
+        let ax = std.f32.from_bits(vert_words[b0]); let ay = std.f32.from_bits(vert_words[b0 + 1u64]); let az = std.f32.from_bits(vert_words[b0 + 2u64])
+        let bx = std.f32.from_bits(vert_words[b1]); let by = std.f32.from_bits(vert_words[b1 + 1u64]); let bz = std.f32.from_bits(vert_words[b1 + 2u64])
+        let cx = std.f32.from_bits(vert_words[b2]); let cy = std.f32.from_bits(vert_words[b2 + 1u64]); let cz = std.f32.from_bits(vert_words[b2 + 2u64])
+        let abx = bx - ax; let aby = by - ay; let abz = bz - az
+        let acx = cx - ax; let acy = cy - ay; let acz = cz - az
+        let nx = aby * acz - abz * acy
+        let ny = abz * acx - abx * acz
+        let nz = abx * acy - aby * acx
+        let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+        let inv = if len > 0.000001f32 { 1.0f32 / len } else { 0.0f32 }
+        let ux = std.f32.to_bits(nx * inv); let uy = std.f32.to_bits(ny * inv); let uz = std.f32.to_bits(nz * inv)
+        vert_words[b0 + 3u64] = ux; vert_words[b0 + 4u64] = uy; vert_words[b0 + 5u64] = uz
+        vert_words[b1 + 3u64] = ux; vert_words[b1 + 4u64] = uy; vert_words[b1 + 5u64] = uz
+        vert_words[b2 + 3u64] = ux; vert_words[b2 + 4u64] = uy; vert_words[b2 + 5u64] = uz
+    }
+}
+
+priv fn parse_primitives(
+    root: std.json.Cursor,
+    bvs: [BufferViewDesc],
+    accs: [AccessorDesc],
+    bin: [u8],
+) -> Vec<PrimitiveData> fails { AssetError } {
+    let out: Vec<PrimitiveData> = Vec.new<PrimitiveData>()
+    let opt = try { root.opt_field("meshes")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+    let Some(marr) = opt else { return out }
+    let mcur = marr
+    let mesh_idx: u32 = 0u32
+    loop {
+        let mnext = try { mcur.next_elem()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        let Some(mesh) = mnext else { break }
+        let p_opt = try { mesh.opt_field("primitives")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        if p_opt is .Some(parr) {
+            let pcur = parr
+            loop {
+                let pnext = try { pcur.next_elem()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                let Some(prim) = pnext else { break }
+                let attrs = try { prim.field("attributes")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                let pos_i = try { attrs.u64_or("POSITION", 0xFFFFFFFFu64)? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                if pos_i >= accs.len() { fail AssetError.UnsupportedAccessor }
+                let norm_opt = try { attrs.opt_u64("NORMAL")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                let uv_opt = try { attrs.opt_u64("TEXCOORD_0")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                let idx_opt = try { prim.opt_u64("indices")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+                let mat_opt = try { prim.opt_u64("material")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+
+                let pos_acc = accs[pos_i]
+                let v_count = pos_acc.count
+                let vert_words: Vec<u32> = Vec.with_capacity<u32>(v_count * 8u64)
+                let has_norm = norm_opt is .Some(ni) && ni < accs.len()
+                let norm_i: u64 = if norm_opt is .Some(ni) { ni } else { 0u64 }
+                let has_uv = uv_opt is .Some(ui) && ui < accs.len()
+                let uv_i: u64 = if uv_opt is .Some(ui) { ui } else { 0u64 }
+
+                for vi in 0u64..v_count {
+                    let (px, py, pz) = read_vec3_accessor(pos_acc, bvs, bin, vi)?
+                    let (nx, ny, nz) = if has_norm {
+                        read_vec3_accessor(accs[norm_i], bvs, bin, vi)?
+                    } else {
+                        (0.0f32, 1.0f32, 0.0f32)
+                    }
+                    let (u, v) = if has_uv {
+                        read_vec2_accessor(accs[uv_i], bvs, bin, vi)?
+                    } else {
+                        (0.0f32, 0.0f32)
+                    }
+                    vert_words.push(std.f32.to_bits(px))
+                    vert_words.push(std.f32.to_bits(py))
+                    vert_words.push(std.f32.to_bits(pz))
+                    vert_words.push(std.f32.to_bits(nx))
+                    vert_words.push(std.f32.to_bits(ny))
+                    vert_words.push(std.f32.to_bits(nz))
+                    vert_words.push(std.f32.to_bits(u))
+                    vert_words.push(std.f32.to_bits(v))
+                }
+
+                let indices: Vec<u32> = match idx_opt {
+                    .Some(ii) => {
+                        if ii >= accs.len() { fail AssetError.UnsupportedAccessor }
+                        read_indices(accs[ii], bvs, bin)?
+                    }
+                    .None => {
+                        let seq: Vec<u32> = Vec.with_capacity<u32>(v_count)
+                        for vi in 0u64..v_count { seq.push(vi.to_u32()) }
+                        seq
+                    }
+                }
+                if !has_norm {
+                    compute_flat_normals_if_missing(mut vert_words, indices.view_of())
+                }
+                let mat_u32: Option<u32> = match mat_opt {
+                    .Some(mi) => .Some(mi.to_u32()),
+                    .None => .None,
+                }
+                out.push(PrimitiveData { mesh_idx, vert_words, indices, material_idx: mat_u32 })
+            }
+        }
+        mesh_idx = mesh_idx.wrapping_add(1u32)
+    }
+    out
+}
+
+priv fn parse_nodes(root: std.json.Cursor) -> Vec<GlbNode> fails { AssetError } {
+    let out: Vec<GlbNode> = Vec.new<GlbNode>()
+    let opt = try { root.opt_field("nodes")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+    let Some(arr) = opt else { return out }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        let Some(item) = next else { break }
+        let tx = 0.0f32; let ty = 0.0f32; let tz = 0.0f32
+        let rx = 0.0f32; let ry = 0.0f32; let rz = 0.0f32; let rw = 1.0f32
+        let sx = 1.0f32; let sy = 1.0f32; let sz = 1.0f32
+        let t_opt = try { item.opt_field("translation")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        if t_opt is .Some(tc) {
+            tx = (try { tc.index(0u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }).to_f32()
+            ty = (try { tc.index(1u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }).to_f32()
+            tz = (try { tc.index(2u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }).to_f32()
+        }
+        let r_opt = try { item.opt_field("rotation")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        if r_opt is .Some(rc) {
+            rx = (try { rc.index(0u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }).to_f32()
+            ry = (try { rc.index(1u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }).to_f32()
+            rz = (try { rc.index(2u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }).to_f32()
+            rw = (try { rc.index(3u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }).to_f32()
+        }
+        let s_opt = try { item.opt_field("scale")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        if s_opt is .Some(sc) {
+            sx = (try { sc.index(0u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }).to_f32()
+            sy = (try { sc.index(1u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }).to_f32()
+            sz = (try { sc.index(2u64).as_f64()? } catch { std.json.Bad { .. } => fail AssetError.JsonError }).to_f32()
+        }
+        let mesh_opt = try { item.opt_u64("mesh")? } catch { std.json.Bad { .. } => fail AssetError.JsonError }
+        let mesh_u32: Option<u32> = match mesh_opt {
+            .Some(mi) => .Some(mi.to_u32()),
+            .None => .None,
+        }
+        out.push(GlbNode { tx, ty, tz, rx, ry, rz, rw, sx, sy, sz, mesh_idx: mesh_u32 })
+    }
+    out
+}
+
+/// Parses a binary glTF 2.0 (`.glb`) buffer completely in memory (`caps: []`).
+pub fn load_glb(bytes: [u8]) -> GlbAsset fails { AssetError } {
+    if bytes.len() < 20u64 {
+        fail AssetError.InvalidHeader
+    }
+    let magic = read_u32_le(bytes, 0u64)
+    let version = read_u32_le(bytes, 4u64)
+    let total_len = read_u32_le(bytes, 8u64).to_u64()
+    if magic != GLB_MAGIC || version != GLB_VERSION || total_len > bytes.len() || total_len < 20u64 {
+        fail AssetError.InvalidHeader
+    }
+
+    let json_len = read_u32_le(bytes, 12u64).to_u64()
+    let json_type = read_u32_le(bytes, 16u64)
+    if json_type != CHUNK_JSON || 20u64 + json_len > total_len {
+        fail AssetError.InvalidChunk
+    }
+    let json_slice = bytes[20u64..(20u64 + json_len)]
+
+    let bin_off: u64 = 20u64 + json_len
+    let empty_bin: [u8; 0] = []
+    let bin_slice: [u8] = if bin_off + 8u64 <= total_len {
+        let blen = read_u32_le(bytes, bin_off).to_u64()
+        let btype = read_u32_le(bytes, bin_off + 4u64)
+        if btype != CHUNK_BIN || bin_off + 8u64 + blen > total_len {
+            fail AssetError.InvalidChunk
+        }
+        bytes[(bin_off + 8u64)..(bin_off + 8u64 + blen)]
+    } else {
+        empty_bin
+    }
+
+    let root = std.json.Cursor.new(json_slice)
+    let bvs = parse_buffer_views(root)?
+    let accs = parse_accessors(root)?
+    let textures = parse_textures(root, bvs.view_of(), bin_slice)?
+    let materials = parse_materials(root)?
+    let primitives = parse_primitives(root, bvs.view_of(), accs.view_of(), bin_slice)?
+    let nodes = parse_nodes(root)?
+
+    GlbAsset { primitives, materials, textures, nodes }
+}

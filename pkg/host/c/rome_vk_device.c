@@ -319,6 +319,12 @@ int rome_vk_create_logical_device_and_sync(RomeGfxContext *ctx) {
     if (avail_feats.shaderInt64) {
         enable_feats.shaderInt64 = VK_TRUE;
     }
+    if (avail_feats.samplerAnisotropy) {
+        enable_feats.samplerAnisotropy = VK_TRUE;
+        ctx->supports_anisotropy = 1;
+        float lim = ctx->phys_props.limits.maxSamplerAnisotropy;
+        ctx->max_anisotropy = (lim > 8.0f) ? 8.0f : lim;
+    }
 
     VkPhysicalDeviceVulkan13Features v13;
     memset(&v13, 0, sizeof(v13));

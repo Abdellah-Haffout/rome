@@ -96,6 +96,7 @@ pub fn Scene3DWorld.world_hash(w: Scene3DWorld) -> u64 {
 pub const MESH_PLANE: u32 = 0u32
 pub const MESH_CUBE: u32 = 1u32
 pub const MESH_OCTA: u32 = 2u32
+pub const MESH_CRATE: u32 = 3u32
 
 @inline
 pub fn pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
@@ -126,6 +127,11 @@ pub fn for_each_scene_item(
     emit(MESH_CUBE, tx + 1.0f64, ay + 0.18f64, tz, 0.0f32, 2.0f32, 0.24f32, 0.24f32, pack_rgba(240u8, 55u8, 55u8, 255u8), false)
     emit(MESH_CUBE, tx, ay + 1.18f64, tz, 0.0f32, 0.24f32, 2.0f32, 0.24f32, pack_rgba(55u8, 220u8, 85u8, 255u8), false)
     emit(MESH_CUBE, tx, ay + 0.18f64, tz + 1.0f64, 0.0f32, 0.24f32, 0.24f32, 2.0f32, pack_rgba(65u8, 135u8, 255u8, 255u8), false)
+
+    // 3b) Embedded binary glTF 2.0 (`.glb`) tech crates (stacked on right + side prop; RGB axis triad unobstructed!).
+    emit(MESH_CRATE, ax + 2.8f64, ay + 0.85f64, az + 5.2f64, 0.48f32, 1.7f32, 1.7f32, 1.7f32, pack_rgba(255u8, 255u8, 255u8, 255u8), true)
+    emit(MESH_CRATE, ax + 2.8f64, ay + 2.20f64, az + 5.2f64, -0.35f32, 1.0f32, 1.0f32, 1.0f32, pack_rgba(255u8, 255u8, 255u8, 255u8), true)
+    emit(MESH_CRATE, ax + 4.4f64, ay + 0.60f64, az + 3.8f64, 0.18f32, 1.2f32, 1.2f32, 1.2f32, pack_rgba(255u8, 255u8, 255u8, 255u8), true)
 
     // 4) Distant tower 450 m away (proves infinite Reverse-Z far plane never clips at 100 m!).
     emit(MESH_CUBE, ax + 18.0f64, ay + 40.0f64, az - 450.0f64, 0.2f32, 24.0f32, 80.0f32, 24.0f32, pack_rgba(64u8, 200u8, 225u8, 255u8), false)

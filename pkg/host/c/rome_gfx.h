@@ -51,6 +51,7 @@ extern "C" {
 #define ROME_TEX_TRANSFER_DST     (1u << 3)
 #define ROME_TEX_TRANSFER_SRC     (1u << 4)
 #define ROME_TEX_PER_FRAME        (1u << 5)
+#define ROME_TEX_GEN_MIPS         (1u << 6) // Auto-generate linear mip chain on pixel upload
 
 // Sampler filters & address modes.
 #define ROME_FILTER_NEAREST 0u

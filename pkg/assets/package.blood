@@ -1,0 +1,8 @@
+Package {
+    name: "rome.assets"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "image", source: .Blood }
+    ]
+}

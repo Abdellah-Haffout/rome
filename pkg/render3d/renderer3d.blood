@@ -2,41 +2,55 @@ namespace rome.render3d
 
 // ============================================================================
 // Pure-Blood 3D Instanced Mesh Renderer (`pkg/render3d`, `caps: []`)
-// Uses permanent `pkg/host` Vulkan 1.3 contract:
+// Permanent `pkg/host` Vulkan 1.3 contract:
 //   - Infinite Reverse-Z (`D32_SFLOAT`, Clear = 0.0, GREATER_OR_EQUAL)
 //   - Right-Handed +Y Up, single Y-flip in P, CCW, CULL_BACK
-//   - Mega-Buffer (`draw_indexed`) + BDA per-instance transforms (`80 B`, std430-safe)
-//   - Global Bindless Set 0 optional texture sampling (`0xFFFFFFFF` = solid color)
+//   - Mega-Buffer (`draw_indexed`) + BDA `Instance3D` (`80 B`) + BDA `FrameUniforms3D` (`160 B`)
+//   - Compact permanent `16 B` push constants (`frame_bda`, `instances_bda`)
+//   - Optional `2048x2048` directional Shadow Map (`3x3 PCF`) via `Global Bindless Set 0`
 // ============================================================================
 
 /// Packed per-instance stride in `u32` words (`20 * 4 = 80 B = 5 * 16 B`, zero `vec3`).
 pub const INSTANCE3D_WORDS: u64 = 20u64
+/// Packed frame uniforms size (`40 * 4 = 160 B = 10 * 16 B`, zero `vec3`).
+pub const FRAME_UNIFORMS_WORDS: u64 = 40u64
 pub const NO_TEXTURE_IDX: u32 = 0xFFFFFFFFu32
+pub const SHADOW_MAP_SIZE: u32 = 2048u32
 
 @inline
 pub fn pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
     r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
 }
 
-/// Reusable 3D renderer backed by a double-buffered ReBAR BDA instance pool.
+/// Reusable 3D renderer backed by double-buffered ReBAR BDA pools + optional directional shadow pass.
 pub struct MeshRenderer3D {
     pub pipeline: rome.host.PipelineHandle,
+    pub shadow_pipeline: rome.host.PipelineHandle,
     pub inst_buf: rome.host.BufferHandle,
+    pub frame_buf: rome.host.BufferHandle,
+    pub shadow_tex: rome.host.TextureHandle,
+    pub shadow_samp: rome.host.SamplerHandle,
     pub default_samp: rome.host.SamplerHandle,
     pub max_instances: u64,
     pub queued: u64,
     pub staging_words: Vec<u32>,
+    pub frame_words: [u32; 40],
 }
 
 pub fn MeshRenderer3D.detached(max_instances: u64) -> MeshRenderer3D {
     let cap: u64 = if max_instances == 0u64 { 1024u64 } else { max_instances }
     MeshRenderer3D {
         pipeline: rome.host.PipelineHandle { id: 0u32 },
+        shadow_pipeline: rome.host.PipelineHandle { id: 0u32 },
         inst_buf: rome.host.BufferHandle { id: 0u32 },
+        frame_buf: rome.host.BufferHandle { id: 0u32 },
+        shadow_tex: rome.host.TextureHandle { id: 0u32 },
+        shadow_samp: rome.host.SamplerHandle { id: 0u32 },
         default_samp: rome.host.SamplerHandle { id: 0u32 },
         max_instances: cap,
         queued: 0u64,
         staging_words: Vec.filled<u32>(cap * INSTANCE3D_WORDS, 0u32),
+        frame_words: [0u32; 40],
     }
 }
 
@@ -65,40 +79,92 @@ pub fn MeshRenderer3D.attach_gpu(
         depth_compare: rome.host.DEPTH_CMP_GREATER_OR_EQUAL,
         front_face: rome.host.FRONT_FACE_CCW,
         polygon_mode: rome.host.POLY_FILL,
-        push_constant_size: 96u32,
+        push_constant_size: 16u32,
         color_count: 0u32,
         color_formats: [0u32; 4],
         depth_format: rome.host.PASS_FMT_SURFACE,
     }
     let pipeline = rome.host.Gfx.create_pipeline(
-        surf,
-        MESH3D_VERT_SPV,
-        MESH3D_FRAG_SPV,
-        bindings,
-        attrs,
-        config,
+        surf, MESH3D_VERT_SPV, MESH3D_FRAG_SPV, bindings, attrs, config,
     )?
     let inst_buf = rome.host.Gfx.create_buffer(
-        surf,
-        r.max_instances * INSTANCE3D_WORDS * 4u64,
-        rome.host.BUF_DEVICE_ADDRESS | rome.host.BUF_PER_FRAME,
+        surf, r.max_instances * INSTANCE3D_WORDS * 4u64, rome.host.BUF_DEVICE_ADDRESS | rome.host.BUF_PER_FRAME,
+    )?
+    let frame_buf = rome.host.Gfx.create_buffer(
+        surf, FRAME_UNIFORMS_WORDS * 4u64, rome.host.BUF_DEVICE_ADDRESS | rome.host.BUF_PER_FRAME,
     )?
     let samp = rome.host.Gfx.create_sampler(
-        surf,
-        rome.host.FILTER_LINEAR,
-        rome.host.ADDR_REPEAT,
+        surf, rome.host.FILTER_LINEAR, rome.host.ADDR_REPEAT,
     )?
     r.pipeline = pipeline
     r.inst_buf = inst_buf
+    r.frame_buf = frame_buf
     r.default_samp = samp
+}
+
+/// Enables the `2048x2048 D32_SFLOAT` directional shadow map pass (`depth-only`, `3x3 PCF`).
+pub fn MeshRenderer3D.attach_shadows(
+    mut r: MeshRenderer3D,
+    surf: rome.host.SurfaceHandle,
+) needs { rome.host.Gfx } fails { rome.host.Error } {
+    let bindings: [rome.host.VertexBinding; 1] = [
+        rome.host.VertexBinding {
+            binding: 0u32,
+            stride: VERTEX_STRIDE_BYTES,
+            input_rate: rome.host.RATE_VERTEX,
+        },
+    ]
+    let attrs: [rome.host.VertexAttr; 1] = [
+        rome.host.VertexAttr { location: 0u32, binding: 0u32, format: rome.host.FMT_VEC3, offset: 0u32 },
+    ]
+    let cfg = rome.host.PipelineConfig {
+        topology: rome.host.TOPO_TRIANGLES,
+        blend_mode: rome.host.BLEND_NONE,
+        cull_mode: rome.host.CULL_BACK,
+        depth_test: 1u32,
+        depth_write: 1u32,
+        depth_compare: rome.host.DEPTH_CMP_LESS_OR_EQUAL,
+        front_face: rome.host.FRONT_FACE_CCW,
+        polygon_mode: rome.host.POLY_FILL,
+        push_constant_size: 16u32,
+        color_count: 0xFFu32, // depth-only pass
+        color_formats: [0u32; 4],
+        depth_format: rome.host.TEX_FMT_D32_SFLOAT + 1u32,
+    }
+    let spipe = rome.host.Gfx.create_pipeline(
+        surf, SHADOW3D_VERT_SPV, SHADOW3D_FRAG_SPV, bindings, attrs, cfg,
+    )?
+    let empty_px: [u8; 0] = []
+    let stex = rome.host.Gfx.create_texture(
+        surf,
+        SHADOW_MAP_SIZE,
+        SHADOW_MAP_SIZE,
+        rome.host.TEX_FMT_D32_SFLOAT,
+        rome.host.TEX_DEPTH_ATTACHMENT | rome.host.TEX_SAMPLED | rome.host.TEX_PER_FRAME,
+        empty_px,
+    )?
+    let ssamp = rome.host.Gfx.create_sampler(
+        surf, rome.host.FILTER_NEAREST, rome.host.ADDR_CLAMP_EDGE,
+    )?
+    r.shadow_pipeline = spipe
+    r.shadow_tex = stex
+    r.shadow_samp = ssamp
 }
 
 pub fn MeshRenderer3D.destroy(mut r: MeshRenderer3D, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
     rome.host.Gfx.destroy_pipeline(surf, r.pipeline)
+    rome.host.Gfx.destroy_pipeline(surf, r.shadow_pipeline)
     rome.host.Gfx.destroy_buffer(surf, r.inst_buf)
+    rome.host.Gfx.destroy_buffer(surf, r.frame_buf)
+    rome.host.Gfx.destroy_texture(surf, r.shadow_tex)
+    rome.host.Gfx.destroy_sampler(surf, r.shadow_samp)
     rome.host.Gfx.destroy_sampler(surf, r.default_samp)
     r.pipeline = rome.host.PipelineHandle { id: 0u32 }
+    r.shadow_pipeline = rome.host.PipelineHandle { id: 0u32 }
     r.inst_buf = rome.host.BufferHandle { id: 0u32 }
+    r.frame_buf = rome.host.BufferHandle { id: 0u32 }
+    r.shadow_tex = rome.host.TextureHandle { id: 0u32 }
+    r.shadow_samp = rome.host.SamplerHandle { id: 0u32 }
     r.default_samp = rome.host.SamplerHandle { id: 0u32 }
     r.queued = 0u64
 }
@@ -109,7 +175,6 @@ pub fn MeshRenderer3D.clear(mut r: MeshRenderer3D) {
 }
 
 /// Appends one camera-relative `80 B` instance (`std430` column-major `Mat4` + color + bindless tex idx).
-/// Returns the instance index inside the BDA buffer (or `u32::MAX` if capacity reached).
 @inline
 pub fn MeshRenderer3D.push_instance(
     mut r: MeshRenderer3D,
@@ -167,11 +232,72 @@ pub fn MeshRenderer3D.queued_count(r: MeshRenderer3D) -> u64 {
     r.queued
 }
 
-/// Uploads queued instances directly to the active per-frame ReBAR BDA buffer (call before `begin_pass`).
-pub fn MeshRenderer3D.upload_queued(
-    r: MeshRenderer3D,
+/// Computes an orthographic directional shadow matrix in camera-relative coordinates.
+pub fn compute_light_vp_relative(
+    cam: Camera3D,
+    anchor_world: math.DVec3,
+    sun_dir: math.Vec3,
+    half_extent: f32,
+    z_near: f32,
+    z_far: f32,
+) -> math.Mat4 {
+    let rel_c = cam.relative_pos(anchor_world)
+    let sd = sun_dir.normalize_or_zero()
+    let dist: f32 = (z_near + z_far) * 0.5f32
+    let eye = math.Vec3.new(rel_c.x + sd.x * dist, rel_c.y + sd.y * dist, rel_c.z + sd.z * dist)
+    let light_view = math.Mat4.look_at_rh(eye, rel_c, math.Vec3.Y)
+    let light_proj = math.Mat4.orthographic_rh_zo(-half_extent, half_extent, -half_extent, half_extent, z_near, z_far)
+    // Match the single Vulkan Y-flip rule so `light_pos.xy * 0.5 + 0.5` maps directly to shadow UVs.
+    light_proj.y_axis.y = -light_proj.y_axis.y
+    light_proj.mul(light_view)
+}
+
+priv fn write_mat4_words(mut out: [u32; 40], base: u64, m: math.Mat4) {
+    out[base + 0u64] = std.f32.to_bits(m.x_axis.x)
+    out[base + 1u64] = std.f32.to_bits(m.x_axis.y)
+    out[base + 2u64] = std.f32.to_bits(m.x_axis.z)
+    out[base + 3u64] = std.f32.to_bits(m.x_axis.w)
+    out[base + 4u64] = std.f32.to_bits(m.y_axis.x)
+    out[base + 5u64] = std.f32.to_bits(m.y_axis.y)
+    out[base + 6u64] = std.f32.to_bits(m.y_axis.z)
+    out[base + 7u64] = std.f32.to_bits(m.y_axis.w)
+    out[base + 8u64] = std.f32.to_bits(m.z_axis.x)
+    out[base + 9u64] = std.f32.to_bits(m.z_axis.y)
+    out[base + 10u64] = std.f32.to_bits(m.z_axis.z)
+    out[base + 11u64] = std.f32.to_bits(m.z_axis.w)
+    out[base + 12u64] = std.f32.to_bits(m.w_axis.x)
+    out[base + 13u64] = std.f32.to_bits(m.w_axis.y)
+    out[base + 14u64] = std.f32.to_bits(m.w_axis.z)
+    out[base + 15u64] = std.f32.to_bits(m.w_axis.w)
+}
+
+/// Uploads queued instances AND `160 B` `FrameUniforms3D` into per-frame ReBAR BDA buffers.
+pub fn MeshRenderer3D.upload_frame(
+    mut r: MeshRenderer3D,
     surf: rome.host.SurfaceHandle,
+    vp: math.Mat4,
+    light_vp: math.Mat4,
+    sun_dir: math.Vec3,
+    ambient: f32,
 ) needs { rome.host.Gfx } fails { rome.host.Error } {
+    write_mat4_words(mut r.frame_words, 0u64, vp)
+    write_mat4_words(mut r.frame_words, 16u64, light_vp)
+    let sd = sun_dir.normalize_or_zero()
+    r.frame_words[32] = std.f32.to_bits(sd.x)
+    r.frame_words[33] = std.f32.to_bits(sd.y)
+    r.frame_words[34] = std.f32.to_bits(sd.z)
+    r.frame_words[35] = std.f32.to_bits(ambient)
+    let sh_tex: u32 = if r.shadow_tex.id != 0u32 && r.shadow_samp.id != 0u32 {
+        r.shadow_tex.bindless_idx()
+    } else {
+        NO_TEXTURE_IDX
+    }
+    r.frame_words[36] = sh_tex
+    r.frame_words[37] = r.shadow_samp.bindless_idx()
+    r.frame_words[38] = r.default_samp.bindless_idx()
+    r.frame_words[39] = 0u32
+    let _ = rome.host.Gfx.upload_buffer_u32(surf, r.frame_buf, 0u64, r.frame_words)?
+
     let count: u64 = r.queued
     if count > 0u64 {
         let words_view = r.staging_words.view_of()[0u64..(count * INSTANCE3D_WORDS)]
@@ -179,67 +305,75 @@ pub fn MeshRenderer3D.upload_queued(
     }
 }
 
-priv fn write_u32_le(mut out: [u8; 96], word_idx: u64, v: u32) {
-    let o: u64 = word_idx * 4u64
-    out[o] = (v & 0xFFu32).to_u8()
-    out[o + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
-    out[o + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
-    out[o + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+priv fn pack_bda_pair(frame_bda: u64, inst_bda: u64, mut out: [u8; 16]) {
+    out[0] = (frame_bda & 0xFFu64).to_u8()
+    out[1] = ((frame_bda >> 8u64) & 0xFFu64).to_u8()
+    out[2] = ((frame_bda >> 16u64) & 0xFFu64).to_u8()
+    out[3] = ((frame_bda >> 24u64) & 0xFFu64).to_u8()
+    out[4] = ((frame_bda >> 32u64) & 0xFFu64).to_u8()
+    out[5] = ((frame_bda >> 40u64) & 0xFFu64).to_u8()
+    out[6] = ((frame_bda >> 48u64) & 0xFFu64).to_u8()
+    out[7] = ((frame_bda >> 56u64) & 0xFFu64).to_u8()
+    out[8] = (inst_bda & 0xFFu64).to_u8()
+    out[9] = ((inst_bda >> 8u64) & 0xFFu64).to_u8()
+    out[10] = ((inst_bda >> 16u64) & 0xFFu64).to_u8()
+    out[11] = ((inst_bda >> 24u64) & 0xFFu64).to_u8()
+    out[12] = ((inst_bda >> 32u64) & 0xFFu64).to_u8()
+    out[13] = ((inst_bda >> 40u64) & 0xFFu64).to_u8()
+    out[14] = ((inst_bda >> 48u64) & 0xFFu64).to_u8()
+    out[15] = ((inst_bda >> 56u64) & 0xFFu64).to_u8()
 }
 
-priv fn pack_scene_push_bytes(
-    vp: math.Mat4,
-    sun_dir: math.Vec3,
-    ambient: f32,
-    bda: u64,
-    samp_idx: u32,
-    mut out: [u8; 96],
-) {
-    write_u32_le(mut out, 0u64, std.f32.to_bits(vp.x_axis.x))
-    write_u32_le(mut out, 1u64, std.f32.to_bits(vp.x_axis.y))
-    write_u32_le(mut out, 2u64, std.f32.to_bits(vp.x_axis.z))
-    write_u32_le(mut out, 3u64, std.f32.to_bits(vp.x_axis.w))
-    write_u32_le(mut out, 4u64, std.f32.to_bits(vp.y_axis.x))
-    write_u32_le(mut out, 5u64, std.f32.to_bits(vp.y_axis.y))
-    write_u32_le(mut out, 6u64, std.f32.to_bits(vp.y_axis.z))
-    write_u32_le(mut out, 7u64, std.f32.to_bits(vp.y_axis.w))
-    write_u32_le(mut out, 8u64, std.f32.to_bits(vp.z_axis.x))
-    write_u32_le(mut out, 9u64, std.f32.to_bits(vp.z_axis.y))
-    write_u32_le(mut out, 10u64, std.f32.to_bits(vp.z_axis.z))
-    write_u32_le(mut out, 11u64, std.f32.to_bits(vp.z_axis.w))
-    write_u32_le(mut out, 12u64, std.f32.to_bits(vp.w_axis.x))
-    write_u32_le(mut out, 13u64, std.f32.to_bits(vp.w_axis.y))
-    write_u32_le(mut out, 14u64, std.f32.to_bits(vp.w_axis.z))
-    write_u32_le(mut out, 15u64, std.f32.to_bits(vp.w_axis.w))
-    let sd = sun_dir.normalize_or_zero()
-    write_u32_le(mut out, 16u64, std.f32.to_bits(sd.x))
-    write_u32_le(mut out, 17u64, std.f32.to_bits(sd.y))
-    write_u32_le(mut out, 18u64, std.f32.to_bits(sd.z))
-    write_u32_le(mut out, 19u64, std.f32.to_bits(ambient))
-    write_u32_le(mut out, 20u64, (bda & 0xFFFFFFFFu64).to_u32())
-    write_u32_le(mut out, 21u64, (bda >> 32u64).to_u32())
-    write_u32_le(mut out, 22u64, samp_idx)
-    write_u32_le(mut out, 23u64, 0u32)
+/// Begins the `2048x2048` depth-only shadow pass (auto-transitions to `SHADER_READ` on `end_pass`).
+pub fn MeshRenderer3D.begin_shadow_pass(
+    r: MeshRenderer3D,
+    surf: rome.host.SurfaceHandle,
+    mega: MegaBuffer3D,
+) -> bool needs { rome.host.Gfx } fails { rome.host.Error } {
+    if r.shadow_tex.id == 0u32 || r.shadow_pipeline.id == 0u32 {
+        return false
+    }
+    let f_bda = rome.host.Gfx.get_buffer_address(surf, r.frame_buf)
+    let i_bda = rome.host.Gfx.get_buffer_address(surf, r.inst_buf)
+    if f_bda == 0u64 || i_bda == 0u64 {
+        return false
+    }
+    let desc = rome.host.PassDesc {
+        color_count: 0u32,
+        color_targets: [0u32; 4],
+        depth_target: r.shadow_tex.id,
+        use_surface_depth: 0u32,
+        clear_r: 0.0f32,
+        clear_g: 0.0f32,
+        clear_b: 0.0f32,
+        clear_a: 1.0f32,
+        clear_depth: 1.0f32,
+        load_flags: rome.host.CLEAR_DEPTH,
+    }
+    let _ = rome.host.Gfx.begin_pass_desc(surf, desc)?
+    rome.host.Gfx.bind_pipeline(surf, r.shadow_pipeline)
+    let pc: [u8; 16] = [0u8; 16]
+    pack_bda_pair(f_bda, i_bda, mut pc)
+    rome.host.Gfx.push_constants_bytes(surf, 0u32, pc)
+    mega.bind(surf)
+    true
 }
 
-/// Binds pipeline, pushes raw `96 B` scene constants (VP + sun + BDA), and binds the Mega-Buffer.
-/// Packs raw LE bytes directly so 64-bit GPU pointers never pass through `f32` registers.
+/// Binds main Reverse-Z pipeline, pushes `16 B` BDA pair (`frame_bda`, `instances_bda`), binds Mega-Buffer.
 pub fn MeshRenderer3D.begin_draw(
     r: MeshRenderer3D,
     surf: rome.host.SurfaceHandle,
     mega: MegaBuffer3D,
-    vp: math.Mat4,
-    sun_dir: math.Vec3,
-    ambient: f32,
 ) needs { rome.host.Gfx } {
-    let bda = rome.host.Gfx.get_buffer_address(surf, r.inst_buf)
-    if bda == 0u64 {
+    let f_bda = rome.host.Gfx.get_buffer_address(surf, r.frame_buf)
+    let i_bda = rome.host.Gfx.get_buffer_address(surf, r.inst_buf)
+    if f_bda == 0u64 || i_bda == 0u64 {
         return
     }
     rome.host.Gfx.bind_pipeline(surf, r.pipeline)
-    let bytes: [u8; 96] = [0u8; 96]
-    pack_scene_push_bytes(vp, sun_dir, ambient, bda, r.default_samp.bindless_idx(), mut bytes)
-    rome.host.Gfx.push_constants_bytes(surf, 0u32, bytes)
+    let pc: [u8; 16] = [0u8; 16]
+    pack_bda_pair(f_bda, i_bda, mut pc)
+    rome.host.Gfx.push_constants_bytes(surf, 0u32, pc)
     mega.bind(surf)
 }
 

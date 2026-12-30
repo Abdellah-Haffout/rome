@@ -313,6 +313,45 @@ static void write_bindless_sampler(RomeGfxContext *ctx, uint32_t slot_idx, VkSam
     vkUpdateDescriptorSets(ctx->device, ROME_MAX_FRAMES_IN_FLIGHT, writes, 0u, NULL);
 }
 
+static uint32_t calc_mip_levels(uint32_t w, uint32_t h) {
+    uint32_t m = (w > h) ? w : h;
+    uint32_t levels = 1u;
+    while (m > 1u) {
+        m >>= 1u;
+        levels++;
+    }
+    return levels;
+}
+
+static void transition_mip(
+    VkCommandBuffer cb,
+    VkImage image,
+    VkImageAspectFlags aspect,
+    uint32_t mip_level,
+    VkImageLayout old_layout,
+    VkImageLayout new_layout,
+    VkPipelineStageFlags src_stage,
+    VkAccessFlags src_access,
+    VkPipelineStageFlags dst_stage,
+    VkAccessFlags dst_access
+) {
+    VkImageMemoryBarrier imb;
+    memset(&imb, 0, sizeof(imb));
+    imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    imb.oldLayout = old_layout;
+    imb.newLayout = new_layout;
+    imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    imb.image = image;
+    imb.subresourceRange.aspectMask = aspect;
+    imb.subresourceRange.baseMipLevel = mip_level;
+    imb.subresourceRange.levelCount = 1u;
+    imb.subresourceRange.layerCount = 1u;
+    imb.srcAccessMask = src_access;
+    imb.dstAccessMask = dst_access;
+    vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0u, 0u, NULL, 0u, NULL, 1u, &imb);
+}
+
 static int upload_texture_pixels(
     RomeGfxContext *ctx,
     RomeTextureSlot *slot,
@@ -368,15 +407,15 @@ static int upload_texture_pixels(
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
     int ok = 0;
+    uint32_t mips = slot->mip_levels > 0u ? slot->mip_levels : 1u;
     if (vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS) {
         for (uint32_t c = 0; c < copies; ++c) {
-            rome_vk_transition_tex_slot(
-                cb,
-                slot,
-                c,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_ACCESS_TRANSFER_WRITE_BIT
+            VkImage img = slot->images[c];
+            transition_mip(
+                cb, img, slot->aspect, 0u,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT
             );
             VkBufferImageCopy region;
             memset(&region, 0, sizeof(region));
@@ -386,22 +425,80 @@ static int upload_texture_pixels(
             region.imageExtent.height = slot->height;
             region.imageExtent.depth = 1u;
             vkCmdCopyBufferToImage(
-                cb,
-                staging_buf,
-                slot->images[c],
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                1u,
-                &region
+                cb, staging_buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region
             );
-            if (slot->usage_flags & ROME_TEX_SAMPLED) {
-                rome_vk_transition_tex_slot(
-                    cb,
-                    slot,
-                    c,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
-                    VK_ACCESS_SHADER_READ_BIT
-                );
+
+            if (mips > 1u) {
+                int32_t mw = (int32_t)slot->width;
+                int32_t mh = (int32_t)slot->height;
+                for (uint32_t m = 1u; m < mips; ++m) {
+                    int32_t nw = (mw > 1) ? (mw >> 1) : 1;
+                    int32_t nh = (mh > 1) ? (mh >> 1) : 1;
+                    transition_mip(
+                        cb, img, slot->aspect, m - 1u,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT
+                    );
+                    transition_mip(
+                        cb, img, slot->aspect, m,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT
+                    );
+                    VkImageBlit blit;
+                    memset(&blit, 0, sizeof(blit));
+                    blit.srcSubresource.aspectMask = slot->aspect;
+                    blit.srcSubresource.mipLevel = m - 1u;
+                    blit.srcSubresource.layerCount = 1u;
+                    blit.srcOffsets[1].x = mw;
+                    blit.srcOffsets[1].y = mh;
+                    blit.srcOffsets[1].z = 1;
+                    blit.dstSubresource.aspectMask = slot->aspect;
+                    blit.dstSubresource.mipLevel = m;
+                    blit.dstSubresource.layerCount = 1u;
+                    blit.dstOffsets[1].x = nw;
+                    blit.dstOffsets[1].y = nh;
+                    blit.dstOffsets[1].z = 1;
+                    vkCmdBlitImage(
+                        cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        1u, &blit, VK_FILTER_LINEAR
+                    );
+                    if (slot->usage_flags & ROME_TEX_SAMPLED) {
+                        transition_mip(
+                            cb, img, slot->aspect, m - 1u,
+                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                            VK_ACCESS_SHADER_READ_BIT
+                        );
+                    }
+                    mw = nw;
+                    mh = nh;
+                }
+                if (slot->usage_flags & ROME_TEX_SAMPLED) {
+                    transition_mip(
+                        cb, img, slot->aspect, mips - 1u,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                        VK_ACCESS_SHADER_READ_BIT
+                    );
+                    slot->layouts[c] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                } else {
+                    slot->layouts[c] = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                }
+            } else {
+                slot->layouts[c] = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                if (slot->usage_flags & ROME_TEX_SAMPLED) {
+                    rome_vk_transition_tex_slot(
+                        cb, slot, c,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                        VK_ACCESS_SHADER_READ_BIT
+                    );
+                }
             }
         }
         if (vkEndCommandBuffer(cb) == VK_SUCCESS) {
@@ -463,12 +560,27 @@ uint32_t rome_gfx_create_texture(
     uint32_t copies = (effective_flags & ROME_TEX_PER_FRAME) ? ROME_MAX_FRAMES_IN_FLIGHT : 1u;
     VkFormat vk_fmt = rome_vk_map_tex_format(format);
     VkImageAspectFlags aspect = tex_format_aspect(format);
+    uint32_t mip_levels = 1u;
+    if ((usage_flags & ROME_TEX_GEN_MIPS) && has_pixels && format != ROME_TEX_FMT_D32_SFLOAT) {
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(ctx->phys_device, vk_fmt, &fp);
+        VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                                    VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if ((fp.optimalTilingFeatures & need) == need) {
+            mip_levels = calc_mip_levels(width, height);
+            if (mip_levels > 1u) {
+                vk_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            }
+        }
+    }
 
     RomeTextureSlot *slot = &ctx->textures[idx];
     memset(slot, 0, sizeof(*slot));
     slot->alive = 1;
     slot->width = width;
     slot->height = height;
+    slot->mip_levels = mip_levels;
     slot->format_id = format;
     slot->usage_flags = effective_flags;
     slot->vk_format = vk_fmt;
@@ -483,7 +595,7 @@ uint32_t rome_gfx_create_texture(
         ici.extent.width = width;
         ici.extent.height = height;
         ici.extent.depth = 1u;
-        ici.mipLevels = 1u;
+        ici.mipLevels = mip_levels;
         ici.arrayLayers = 1u;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -521,7 +633,7 @@ uint32_t rome_gfx_create_texture(
         ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
         ivci.format = vk_fmt;
         ivci.subresourceRange.aspectMask = aspect;
-        ivci.subresourceRange.levelCount = 1u;
+        ivci.subresourceRange.levelCount = mip_levels;
         ivci.subresourceRange.layerCount = 1u;
         if (vkCreateImageView(ctx->device, &ivci, NULL, &slot->views[c]) != VK_SUCCESS) {
             free_texture_slot_immediate(ctx, slot);
@@ -610,7 +722,12 @@ uint32_t rome_gfx_create_sampler(
     sci.addressModeU = am;
     sci.addressModeV = am;
     sci.addressModeW = am;
-    sci.maxLod = 0.0f;
+    sci.minLod = 0.0f;
+    sci.maxLod = (filter == ROME_FILTER_NEAREST) ? 0.0f : VK_LOD_CLAMP_NONE;
+    if (filter == ROME_FILTER_LINEAR && ctx->supports_anisotropy) {
+        sci.anisotropyEnable = VK_TRUE;
+        sci.maxAnisotropy = ctx->max_anisotropy;
+    }
     sci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
 
     VkSampler samp = VK_NULL_HANDLE;

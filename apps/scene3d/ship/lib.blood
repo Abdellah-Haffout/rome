@@ -15,7 +15,10 @@ pub struct Scene3DRig {
     pub plane_span: rome.render3d.MeshSpan,
     pub cube_span: rome.render3d.MeshSpan,
     pub octa_span: rome.render3d.MeshSpan,
+    pub crate_span: rome.render3d.MeshSpan,
     pub checker_tex: rome.host.TextureHandle,
+    pub crate_tex: rome.host.TextureHandle,
+    pub glb_load_us: u64,
 }
 
 priv fn build_checker_pixels() -> Vec<u8> {
@@ -34,14 +37,28 @@ priv fn build_checker_pixels() -> Vec<u8> {
 }
 
 pub fn Scene3DRig.attach_gpu(surf: rome.host.SurfaceHandle) -> Scene3DRig needs { rome.host.Gfx } fails { rome.host.Error } {
+    let t_glb = std.perf.now_ns()
+    let glb = try {
+        rome.assets.load_glb(rome.scene3d.core.SAMPLE_CRATE_GLB)?
+    } catch {
+        _ => fail rome.host.Error.ResourceFailed {},
+    }
+    let glb_load_us: u64 = (std.perf.now_ns() - t_glb) / 1000u64
+    if glb.primitives.len() == 0u64 || glb.textures.len() == 0u64 {
+        fail rome.host.Error.ResourceFailed {}
+    }
+
     let mega = rome.render3d.MegaBuffer3D.new()
     let plane_span = mega.append_unit_plane(32.0f32)
     let cube_span = mega.append_unit_cube()
     let octa_span = mega.append_octahedron()
+    let p0 = glb.primitives[0u64]
+    let crate_span = mega.append_raw(p0.vert_words.view_of(), p0.indices.view_of())
     mega.upload_gpu(surf)?
 
     let r3d = rome.render3d.MeshRenderer3D.detached(512u64)
     r3d.attach_gpu(surf)?
+    r3d.attach_shadows(surf)?
 
     let checker = build_checker_pixels()
     let checker_tex = rome.host.Gfx.create_texture(
@@ -49,16 +66,27 @@ pub fn Scene3DRig.attach_gpu(surf: rome.host.SurfaceHandle) -> Scene3DRig needs 
         16u32,
         16u32,
         rome.host.TEX_FMT_RGBA8_SRGB,
-        rome.host.TEX_SAMPLED,
+        rome.host.TEX_SAMPLED | rome.host.TEX_GEN_MIPS,
         checker.view_of(),
     )?
-    Scene3DRig { mega, r3d, plane_span, cube_span, octa_span, checker_tex }
+    let gtex = glb.textures[0u64]
+    let crate_tex = rome.host.Gfx.create_texture(
+        surf,
+        gtex.width,
+        gtex.height,
+        rome.host.TEX_FMT_RGBA8_SRGB,
+        rome.host.TEX_SAMPLED | rome.host.TEX_GEN_MIPS,
+        gtex.pixels.view_of(),
+    )?
+    Scene3DRig { mega, r3d, plane_span, cube_span, octa_span, crate_span, checker_tex, crate_tex, glb_load_us }
 }
 
 pub fn Scene3DRig.destroy(mut rig: Scene3DRig, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
+    rome.host.Gfx.destroy_texture(surf, rig.crate_tex)
     rome.host.Gfx.destroy_texture(surf, rig.checker_tex)
     rig.r3d.destroy(surf)
     rig.mega.destroy(surf)
+    rig.crate_tex = rome.host.TextureHandle { id: 0u32 }
     rig.checker_tex = rome.host.TextureHandle { id: 0u32 }
 }
 
@@ -123,30 +151,50 @@ pub fn render_frame(
     )
     let vp = cam.vp_matrix(aspect)
     let frust = rome.sim.frustum3d.Frustum3D.from_vp_reverse_z(mat4_to_cols(vp))
-    let tex_idx = rig.checker_tex.bindless_idx()
+    let checker_idx = rig.checker_tex.bindless_idx()
+    let crate_idx = rig.crate_tex.bindless_idx()
+    let sun_dir = math.Vec3.new(0.55f32, 0.72f32, 0.42f32)
+    let light_vp = rome.render3d.compute_light_vp_relative(
+        cam,
+        math.DVec3.new(rome.scene3d.core.WORLD_ANCHOR_X, 0.0f64, rome.scene3d.core.WORLD_ANCHOR_Z - 14.0f64),
+        sun_dir,
+        32.0f32,
+        1.0f32,
+        140.0f32,
+    )
 
     rig.r3d.clear()
     let plane_first: u32 = rig.r3d.queued_count().to_u32()
-    let (plane_cnt, _pc) = gather_culled_kind(world, cam, frust, tex_idx, rome.scene3d.core.MESH_PLANE, mut rig.r3d)
+    let (plane_cnt, _pc) = gather_culled_kind(world, cam, frust, checker_idx, rome.scene3d.core.MESH_PLANE, mut rig.r3d)
     let cube_first: u32 = rig.r3d.queued_count().to_u32()
-    let (cube_cnt, _cc) = gather_culled_kind(world, cam, frust, tex_idx, rome.scene3d.core.MESH_CUBE, mut rig.r3d)
+    let (cube_cnt, _cc) = gather_culled_kind(world, cam, frust, checker_idx, rome.scene3d.core.MESH_CUBE, mut rig.r3d)
     let octa_first: u32 = rig.r3d.queued_count().to_u32()
-    let (octa_cnt, _oc) = gather_culled_kind(world, cam, frust, tex_idx, rome.scene3d.core.MESH_OCTA, mut rig.r3d)
+    let (octa_cnt, _oc) = gather_culled_kind(world, cam, frust, checker_idx, rome.scene3d.core.MESH_OCTA, mut rig.r3d)
+    let crate_first: u32 = rig.r3d.queued_count().to_u32()
+    let (crate_cnt, _kc) = gather_culled_kind(world, cam, frust, crate_idx, rome.scene3d.core.MESH_CRATE, mut rig.r3d)
 
     let st = rome.host.Gfx.begin_frame(surf)?
     if st == 0i32 {
-        rig.r3d.upload_queued(surf)?
-        // Clear depth = 0.0 (Reverse-Z infinite far plane!).
+        rig.r3d.upload_frame(surf, vp, light_vp, sun_dir, 0.28f32)?
+        // Pass 1: directional 2048x2048 shadow map (skip ground plane to avoid self-shadowing).
+        if rig.r3d.begin_shadow_pass(surf, rig.mega)? {
+            rig.r3d.draw_span(surf, rig.cube_span, cube_first, cube_cnt)
+            rig.r3d.draw_span(surf, rig.octa_span, octa_first, octa_cnt)
+            rig.r3d.draw_span(surf, rig.crate_span, crate_first, crate_cnt)
+            rome.host.Gfx.end_pass(surf)
+        }
+        // Pass 2: main Reverse-Z pass (clear depth = 0.0, 3x3 PCF shadow lookup).
         let _ = rome.host.Gfx.begin_pass(
             surf,
             rome.host.ClearColor.rgba(0.06f32, 0.09f32, 0.14f32, 1.0f32),
             0.0f32,
             rome.host.CLEAR_COLOR | rome.host.CLEAR_DEPTH,
         )?
-        rig.r3d.begin_draw(surf, rig.mega, vp, math.Vec3.new(0.45f32, 0.85f32, 0.35f32), 0.30f32)
+        rig.r3d.begin_draw(surf, rig.mega)
         rig.r3d.draw_span(surf, rig.plane_span, plane_first, plane_cnt)
         rig.r3d.draw_span(surf, rig.cube_span, cube_first, cube_cnt)
         rig.r3d.draw_span(surf, rig.octa_span, octa_first, octa_cnt)
+        rig.r3d.draw_span(surf, rig.crate_span, crate_first, crate_cnt)
         rome.host.Gfx.end_pass(surf)
         if out_rgba.len() > 0u64 {
             let _ = rome.host.Gfx.end_frame_readback(surf, mut out_rgba)?

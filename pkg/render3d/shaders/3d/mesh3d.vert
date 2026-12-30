@@ -2,7 +2,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
-// Per-vertex attributes (binding = 0, VK_VERTEX_INPUT_RATE_VERTEX, 32 B stride).
+// Per-vertex attributes (binding = 0, 32 B stride).
 layout(location = 0) in vec3 in_pos;
 layout(location = 1) in vec3 in_normal;
 layout(location = 2) in vec2 in_uv;
@@ -16,32 +16,41 @@ struct Instance3D {
     uint _pad;        // 16 B alignment (4 B)
 };
 
+// std430-safe 160 B frame uniforms (10 x 16 B, zero vec3).
+layout(buffer_reference, std430) readonly buffer FrameBuffer {
+    mat4 vp;
+    mat4 light_vp;
+    vec4 sun_dir_ambient; // xyz = normalized direction TO sun, w = ambient factor
+    uint shadow_tex_idx;  // 0xFFFFFFFF = shadows disabled
+    uint shadow_samp_idx;
+    uint color_samp_idx;
+    uint flags;
+};
+
 layout(buffer_reference, std430) readonly buffer InstanceBuffer {
     Instance3D items[];
 };
 
-// Total = 96 B (<= 128 B global push constant range, multiple of 16 B).
+// Compact permanent 16 B push constants (scalable forever via BDA!).
 layout(push_constant) uniform ScenePush {
-    mat4 vp;
-    vec4 sun_dir_ambient; // xyz = normalized direction TO sun, w = ambient factor
+    uint64_t frame_bda;
     uint64_t instances_bda;
-    uint samp_idx;
-    uint base_instance_offset;
 } pc;
 
 layout(location = 0) out vec3 v_world_normal;
 layout(location = 1) out vec2 v_uv;
 layout(location = 2) out vec4 v_color;
-layout(location = 3) flat out uint v_tex_idx;
-layout(location = 4) flat out uint v_samp_idx;
+layout(location = 3) out vec4 v_light_pos;
+layout(location = 4) flat out uint v_tex_idx;
 
 void main() {
+    FrameBuffer frame = FrameBuffer(pc.frame_bda);
     InstanceBuffer buf = InstanceBuffer(pc.instances_bda);
-    Instance3D inst = buf.items[pc.base_instance_offset + gl_InstanceIndex];
+    Instance3D inst = buf.items[gl_InstanceIndex];
     vec4 rel_pos = inst.model * vec4(in_pos, 1.0);
-    gl_Position = pc.vp * rel_pos;
+    gl_Position = frame.vp * rel_pos;
+    v_light_pos = frame.light_vp * rel_pos;
 
-    // Assumes uniform/rigid upper-3x3 or computes orthogonal cofactor for non-uniform scale.
     mat3 m3 = mat3(inst.model);
     vec3 c0 = cross(m3[1], m3[2]);
     vec3 c1 = cross(m3[2], m3[0]);
@@ -54,5 +63,4 @@ void main() {
     v_uv = in_uv;
     v_color = unpackUnorm4x8(inst.rgba);
     v_tex_idx = inst.tex_idx;
-    v_samp_idx = pc.samp_idx;
 }
