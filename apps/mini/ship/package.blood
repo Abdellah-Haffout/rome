@@ -9,5 +9,6 @@ Package {
         Dep { name: "rome.host", caps: [], allow_ffi: true }
         Dep { name: "rome.render2d", caps: [] }
         Dep { name: "rome.mini.core", caps: [] }
+        Dep { name: "image", source: .Blood }
     ]
 }

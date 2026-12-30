@@ -82,7 +82,12 @@ flowchart TB
 - **نظام الإحداثيات وعكس `Y`:** `Right-Handed, +Y Up, -Z Forward` (مطابق لـ `glTF`). يُعكَس `Y` مرة واحدة داخل مصفوفة الإسقاط (`P[1][1] = -P[1][1]`) مع `Viewport` موجب الارتفاع وترتيب وجوه أمامية **`CCW`**.
 - **العمق للـ `3D` (`Reverse-Z`):** `D32_SFLOAT`، قيمة مسح العمق **`0.0`**، واختبار **`GreaterOrEqual`**.
 - **حدود `Blood ↔ GLSL`:** مضاعفات **`16 B`** وتجنّب `vec3` في `std430`.
-- **عقد `pkg/host`:** لا رسّامي `2D/3D`، لا شيدرز، لا `FrameStats`، لا مفاتيح لعبة في C. تزامن `RenderTarget` بسيط وآلي داخل C (`ATTACHMENT ↔ SHADER_READ`) — بلا `Render Graph` عام مبكراً. يُؤجَّل `Command Stream` / `DrawIndirect` حتى وجود مئات الـ `draw calls` فعلياً.
+- **عقد `pkg/host` الدائم (خالٍ من أي شيدر أو منطق لعبة):**
+  - `Global Bindless Set 0` (`binding 0` = `texture2D[1024]`، `binding 1` = `sampler[32]`، `UPDATE_AFTER_BIND | PARTIALLY_BOUND`، `bindless_sets[2]`) + `VkPipelineLayout` واحد مشترك (`128 B` push constants).
+  - `Buffer Device Address` (`BDA` مع `shaderInt64 = VK_TRUE`، `rome_gfx_get_buffer_address`).
+  - `PassDesc` موحّد (`0..4` مرفقات لون `MRT` أو `depth-only` — سطح أو خامة — مع انتقال آلي `ATTACHMENT ↔ SHADER_READ_ONLY_OPTIMAL` داخل C بلا `Render Graph` عام مبكراً).
+  - **بقاء القوالب داخل `pkg/`:** تبقى `pkg/render2d` (و`pkg/render3d` لاحقاً) داخل `pkg/` كقوالب محرك جاهزة، بينما يملك كاتب اللعبة في `apps/` حرية تمرير شيدراته `SPIR-V` الخاصة مباشرة إلى `pkg/host` دون لمس سطر C واحد.
+  - يُؤجَّل `Command Stream` / `DrawIndirect` حتى وجود مئات الـ `draw calls` فعلياً.
 - **الحتمية والتوازي:** `SimClock` (`u64` نانوثانية) + `InputLog` + `f32x8.fma`/`std.f32.fma` + `parallel.blood` بعتبة عمل `65536`.
 - **استثمار حزم `Blood 0.0.27` النقية (`[pure]`):** نستخدم الحزم الرسمية الجاهزة (`mcp*`, `image`, `math`, `text.font`, `lz4`, `verify`, `noise`, `color`, `audio.sfx`) **فقط** في الطبقة المناسبة لها حيث تُستهلك فعلياً بأقل مجهود — بلا تلويث `pkg/core` أو `pkg/sim` أو `pkg/host`، وبلا `crypto`/`tls` غير المدقَّقة.
 
@@ -109,12 +114,17 @@ flowchart TB
   - [x] اختبارات **`mcp.testing.Pair`** و**`mcp.process.connect`** (يتخطى بأمان عند غياب `release/` بعد `git clone` نظيف، ويفحص عند وجودها: `tools/list`, `step_input`/`step`, `capture_frame`, `resources/read`, `unknown tool`, وخلوّ `stderr` من `VUID-`/`SYNC-HAZARD`).
   - [x] `0` تبعية من `pkg/*` أو `apps/*/ship` نحو `tools/*` عبر `blood map --deps` (`skipped=0`)، `blood lint`: `0` ملاحظات، وبقاء ثنائيات الشحن كما هي (`241K`/`478K`).
 
-### المرحلة B (`v0.3`) — خامة واحدة و`RenderTarget` واحد (`Textures + RenderTarget`)
-**الهدف:** كسر حاجز الدوائر اللونية نحو خامات وسبرايتات بأصغر تصميم `Vulkan 1.3` نظيف (بلا `Bindless` معقد بمصفوفات ضخمة مبكراً).
-- [ ] إضافة `pkg/host/c/rome_vk_texture.c` (خامة `RGBA8`/`SRGB` + `Sampler` + `RenderTarget` واحد مع حاجز `ATTACHMENT ↔ SHADER_READ` آلي داخل C، **بلا `Render Graph`**).
-- [ ] توسيع `pkg/render2d` لدعم `Textured Quads / Sprites` مع فك صور عبر **`image.decode`** (لا `stb_image.h`).
-- [ ] التحقق العملي داخل `apps/mini` (سبرايتات أو HUD بسيط) وتوثيق قياس الزمن والذاكرة.
-- **بوابة العبور:** `0` أخطاء و`0` `SYNC-HAZARD` تحت `ROME_VK_SYNC_VALIDATION=1`، وتحقق بصري ذاتي عبر `MCP` + `image.diff` (`pixel_hash` كمرجع محلي لنفس `RADV` فقط).
+### المرحلة B (`v0.3`) — العقد الدائم في `pkg/host` (`Bindless + BDA + PassDesc`) وقالب `SpriteRenderer2D` ✅ مكتملة
+**الهدف:** استقرار دائم ومحايد للشيدرات في `pkg/host` يسمح بكتابة آلاف الشيدرات المخصصة في `apps/` وتمريرها دون تعديل C، مع **بقاء `pkg/render2d` داخل `pkg/` كقالب جاهز بلا تبعيات خارجية**.
+- [x] `pkg/host/c/rome_vk_texture.c` + تحديث `rome_vk_device.c`/`rome_vk_rhi.c`/`pkg/host/rhi/*`:
+  - `Global Bindless Set 0` (`texture2D[1024]`, `sampler[32]`, `UPDATE_AFTER_BIND | PARTIALLY_BOUND`, `bindless_sets[2]`) + `VkPipelineLayout` مشترك (`128 B` push constants).
+  - `Buffer Device Address` (`BDA`) مع `shaderInt64 = VK_TRUE` ودالة `get_buffer_address`، وتفعيل `shaderDemoteToHelperInvocation = VK_TRUE` لشيدرات `glslc --target-env=vulkan1.3`.
+  - حوض عام لـ `Textures` و`Samplers` (`RGBA8_UNORM`, `RGBA8_SRGB`, `R8_UNORM`, `RG16_FLOAT`, `RGBA16_FLOAT`, `D32_SFLOAT`، `PER_FRAME`، وتحرير مؤجل للـ descriptors).
+  - `begin_pass_desc` الموحّد (`0..4` مرفقات لون `MRT` + عمق اختياري أو `depth-only` + `CLEAR`/`LOAD`/`DONT_CARE` وانتقال آلي `ATTACHMENT → SHADER_READ_ONLY_OPTIMAL` عند `end_pass`).
+- [x] اختبار GPU حقيقي (`glslc --target-env=vulkan1.3 -O`): `Bindless Set 0` + `BDA` + `MRT (2 RT)` + `D32_SFLOAT depth-only` + `Deferred Free` + قراءة خلفية `RGBA8`.
+- [x] قالب `SpriteRenderer2D` (`pkg/render2d/sprite2d.blood`, `48 B` للمثيل، نداء رسم واحد لكل الخامات عبر `Bindless Set 0`، و`record_in_pass` لدمج الدوائر والسبرايتات في ممر واحد) — يبقى `pkg/render2d` بتبعية `rome.host` فقط (صفر `image` في `demo`/`stress`).
+- [x] فك أيقونة `SHIP_ICON_PNG` (`169 B`) عبر **`image.decode`** الرسمية داخل `apps/mini/ship` و`apps/mini/dev` مع تحقق GPU لاتجاه الـ PNG ودورانها وتلاشي الألفا وتطابق `sRGB`.
+- **بوابة العبور:** `0` أخطاء `VUID-` و`0` `SYNC-HAZARD` تحت `ROME_VK_VALIDATION=1 ROME_VK_SYNC_VALIDATION=1`، `blood lint`: `0`، `0` تبعيات ممنوعة. *(متحقَّق بالكامل.)*
 
 ### المرحلة C (`v0.4`) — مشهد `3D` مقيس فوق `math` الرسمية (`pkg/sim/3d` + `pkg/render3d`)
 **الهدف:** إثبات مسار `3D` كامل ومقيس على `RX 9060 XT` بعزل تام عن `2d/` — **بلا إعادة اختراع رياضيات الكاميرا أو توسيع `pkg/sim/3d/` بلا مستهلك**.

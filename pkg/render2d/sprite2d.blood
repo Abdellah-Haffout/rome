@@ -1,0 +1,223 @@
+namespace rome.render2d
+
+// ============================================================================
+// Pure-Blood 2D Bindless Textured Sprite Renderer (`pkg/render2d`, `caps: []`)
+// Zero external dependencies (`deps: [rome.host]` only — decode PNG/QOI via
+// official `image.decode` in `apps/*` or `pkg/assets`, then pass raw `RGBA8`
+// or a `rome.host.TextureHandle`).
+// Single-staging-buffer design: writes `48 B` (`12 u32`) directly into
+// `staging_words: Vec<u32>` — all sprites across different bindless textures
+// render in ONE instanced draw call!
+// ============================================================================
+
+/// Packed per-instance stride in `u32` words (`12 * 4 = 48 B`, multiple of `16 B`).
+pub const SPRITE_WORDS_PER_INSTANCE: u64 = 12u64
+
+/// Reusable 2D instanced textured quad renderer over `Global Bindless Set 0`.
+pub struct SpriteRenderer2D {
+    pub pipeline: rome.host.PipelineHandle,
+    pub inst_buf: rome.host.BufferHandle,
+    pub max_instances: u64,
+    pub queued: u64,
+    pub staging_words: Vec<u32>,
+}
+
+/// Allocates CPU staging only (for headless setup before attaching a GPU surface).
+pub fn SpriteRenderer2D.detached(max_instances: u64) -> SpriteRenderer2D {
+    let cap: u64 = if max_instances == 0u64 { 1024u64 } else { max_instances }
+    SpriteRenderer2D {
+        pipeline: rome.host.PipelineHandle { id: 0u32 },
+        inst_buf: rome.host.BufferHandle { id: 0u32 },
+        max_instances: cap,
+        queued: 0u64,
+        staging_words: Vec.filled<u32>(cap * SPRITE_WORDS_PER_INSTANCE, 0u32),
+    }
+}
+
+/// Attaches the bindless sprite pipeline and double-buffered ReBAR instance buffer.
+pub fn SpriteRenderer2D.attach_gpu(
+    mut r: SpriteRenderer2D,
+    surf: rome.host.SurfaceHandle,
+) needs { rome.host.Gfx } fails { rome.host.Error } {
+    let bindings: [rome.host.VertexBinding; 1] = [
+        rome.host.VertexBinding {
+            binding: 0u32,
+            stride: 48u32,
+            input_rate: rome.host.RATE_INSTANCE,
+        },
+    ]
+    let attrs: [rome.host.VertexAttr; 7] = [
+        rome.host.VertexAttr { location: 0u32, binding: 0u32, format: rome.host.FMT_VEC2, offset: 0u32 },
+        rome.host.VertexAttr { location: 1u32, binding: 0u32, format: rome.host.FMT_VEC2, offset: 8u32 },
+        rome.host.VertexAttr { location: 2u32, binding: 0u32, format: rome.host.FMT_VEC4, offset: 16u32 },
+        rome.host.VertexAttr { location: 3u32, binding: 0u32, format: rome.host.FMT_U32, offset: 32u32 },
+        rome.host.VertexAttr { location: 4u32, binding: 0u32, format: rome.host.FMT_U32, offset: 36u32 },
+        rome.host.VertexAttr { location: 5u32, binding: 0u32, format: rome.host.FMT_U32, offset: 40u32 },
+        rome.host.VertexAttr { location: 6u32, binding: 0u32, format: rome.host.FMT_F32, offset: 44u32 },
+    ]
+    let config = rome.host.PipelineConfig {
+        topology: rome.host.TOPO_TRIANGLES,
+        blend_mode: rome.host.BLEND_ALPHA,
+        cull_mode: rome.host.CULL_NONE,
+        depth_test: 0u32,
+        depth_write: 0u32,
+        depth_compare: rome.host.DEPTH_CMP_GREATER_OR_EQUAL,
+        front_face: rome.host.FRONT_FACE_CCW,
+        polygon_mode: rome.host.POLY_FILL,
+        push_constant_size: 16u32,
+        color_count: 0u32,
+        color_formats: [0u32; 4],
+        depth_format: rome.host.PASS_FMT_SURFACE,
+    }
+    let pipeline = rome.host.Gfx.create_pipeline(
+        surf,
+        SPRITE2D_VERT_SPV,
+        SPRITE2D_FRAG_SPV,
+        bindings,
+        attrs,
+        config,
+    )?
+    let inst_buf = rome.host.Gfx.create_buffer(
+        surf,
+        r.max_instances * 48u64,
+        rome.host.BUF_VERTEX | rome.host.BUF_PER_FRAME,
+    )?
+    r.pipeline = pipeline
+    r.inst_buf = inst_buf
+}
+
+/// Convenience constructor: allocates staging and creates GPU resources immediately.
+pub fn SpriteRenderer2D.create(
+    surf: rome.host.SurfaceHandle,
+    max_instances: u64,
+) -> SpriteRenderer2D needs { rome.host.Gfx } fails { rome.host.Error } {
+    let r = SpriteRenderer2D.detached(max_instances)
+    r.attach_gpu(surf)?
+    r
+}
+
+/// Schedules deferred destruction of GPU resources (zero `vkDeviceWaitIdle` stall).
+pub fn SpriteRenderer2D.destroy(mut r: SpriteRenderer2D, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
+    rome.host.Gfx.destroy_pipeline(surf, r.pipeline)
+    rome.host.Gfx.destroy_buffer(surf, r.inst_buf)
+    r.pipeline = rome.host.PipelineHandle { id: 0u32 }
+    r.inst_buf = rome.host.BufferHandle { id: 0u32 }
+    r.queued = 0u64
+}
+
+/// Resets queued sprite count without releasing pre-allocated staging memory (`0 allocs / 0 copies`).
+@inline
+pub fn SpriteRenderer2D.clear(mut r: SpriteRenderer2D) {
+    r.queued = 0u64
+}
+
+/// Appends one textured sprite directly into contiguous GPU staging words (`0 allocs / 0 copies`).
+@inline
+pub fn SpriteRenderer2D.push(
+    mut r: SpriteRenderer2D,
+    x: f32,
+    y: f32,
+    half_w: f32,
+    half_h: f32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    tex: rome.host.TextureHandle,
+    samp: rome.host.SamplerHandle,
+    rgba: u32,
+    rotation: f32,
+) {
+    let q: u64 = r.queued
+    let base: u64 = q * SPRITE_WORDS_PER_INSTANCE
+    if q < r.max_instances && base + SPRITE_WORDS_PER_INSTANCE <= r.staging_words.len() {
+        r.staging_words[base] = std.f32.to_bits(x)
+        r.staging_words[base + 1u64] = std.f32.to_bits(y)
+        r.staging_words[base + 2u64] = std.f32.to_bits(half_w)
+        r.staging_words[base + 3u64] = std.f32.to_bits(half_h)
+        r.staging_words[base + 4u64] = std.f32.to_bits(u0)
+        r.staging_words[base + 5u64] = std.f32.to_bits(v0)
+        r.staging_words[base + 6u64] = std.f32.to_bits(u1)
+        r.staging_words[base + 7u64] = std.f32.to_bits(v1)
+        r.staging_words[base + 8u64] = tex.bindless_idx()
+        r.staging_words[base + 9u64] = samp.bindless_idx()
+        r.staging_words[base + 10u64] = rgba
+        r.staging_words[base + 11u64] = std.f32.to_bits(rotation)
+        r.queued = q + 1u64
+    }
+}
+
+/// Convenience helper for a full-texture (`0..1`) sprite quad.
+@inline
+pub fn SpriteRenderer2D.push_full(
+    mut r: SpriteRenderer2D,
+    x: f32,
+    y: f32,
+    half_w: f32,
+    half_h: f32,
+    tex: rome.host.TextureHandle,
+    samp: rome.host.SamplerHandle,
+    rgba: u32,
+    rotation: f32,
+) {
+    r.push(x, y, half_w, half_h, 0.0f32, 0.0f32, 1.0f32, 1.0f32, tex, samp, rgba, rotation)
+}
+
+/// Number of queued sprites in the staging buffer.
+@inline
+pub fn SpriteRenderer2D.queued_count(r: SpriteRenderer2D) -> u64 {
+    r.queued
+}
+
+/// Uploads queued sprite staging words directly to the per-frame ReBAR buffer (call before `begin_pass`).
+pub fn SpriteRenderer2D.upload_queued(
+    r: SpriteRenderer2D,
+    surf: rome.host.SurfaceHandle,
+) needs { rome.host.Gfx } fails { rome.host.Error } {
+    let count: u64 = r.queued
+    if count > 0u64 {
+        let words_view = r.staging_words.view_of()[0u64..(count * SPRITE_WORDS_PER_INSTANCE)]
+        let _ = rome.host.Gfx.upload_buffer_u32(surf, r.inst_buf, 0u64, words_view)?
+    }
+}
+
+/// Draws all queued sprites inside the currently active render pass in ONE instanced draw call.
+pub fn SpriteRenderer2D.record_in_pass(
+    r: SpriteRenderer2D,
+    surf: rome.host.SurfaceHandle,
+    inv_half_w: f32,
+    inv_half_h: f32,
+) needs { rome.host.Gfx } {
+    let count: u64 = r.queued
+    if count > 0u64 {
+        rome.host.Gfx.bind_pipeline(surf, r.pipeline)
+        let push_cam: [f32; 4] = [inv_half_w, inv_half_h, 0.0f32, 0.0f32]
+        rome.host.Gfx.push_constants_f32(surf, 0u32, push_cam)
+        rome.host.Gfx.bind_vertex_buffer(surf, 0u32, r.inst_buf, 0u64)
+        rome.host.Gfx.draw(surf, 6u32, count.to_u32(), 0u32, 0u32)
+    }
+}
+
+/// Standalone convenience: begins a frame, uploads, draws sprites in one pass, and presents/reads back.
+pub fn SpriteRenderer2D.submit_queued(
+    r: SpriteRenderer2D,
+    surf: rome.host.SurfaceHandle,
+    clear: rome.host.ClearColor,
+    inv_half_w: f32,
+    inv_half_h: f32,
+    mut out_rgba: [u8],
+) -> i32 needs { rome.host.Gfx } fails { rome.host.Error } {
+    let st = rome.host.Gfx.begin_frame(surf)?
+    if st != 0i32 {
+        return st
+    }
+    r.upload_queued(surf)?
+    let _ = rome.host.Gfx.begin_pass(surf, clear, 0.0f32, rome.host.CLEAR_COLOR)?
+    r.record_in_pass(surf, inv_half_w, inv_half_h)
+    rome.host.Gfx.end_pass(surf)
+    if out_rgba.len() > 0u64 {
+        rome.host.Gfx.end_frame_readback(surf, mut out_rgba)?
+    } else {
+        rome.host.Gfx.end_frame(surf)?
+    }
+}

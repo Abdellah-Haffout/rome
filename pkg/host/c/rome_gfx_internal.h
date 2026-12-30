@@ -14,24 +14,47 @@
 #define ROME_MAX_PIPELINES        64u
 #define ROME_MAX_VERTEX_BINDINGS  8u
 #define ROME_MAX_VERTEX_ATTRS     16u
-#define ROME_DEFERRED_FREE_CAP    1024u
+#define ROME_DEFERRED_FREE_CAP    2048u
+
+#define ROME_GLOBAL_PUSH_STAGES \
+    (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT)
 
 typedef struct RomeBufferSlot {
     int alive;
     uint32_t usage_flags;
     uint64_t byte_size;
     int is_rebar;
+    int has_bda;
     VkBuffer bufs[ROME_MAX_FRAMES_IN_FLIGHT];
     VkDeviceMemory mems[ROME_MAX_FRAMES_IN_FLIGHT];
     void *mapped[ROME_MAX_FRAMES_IN_FLIGHT];
+    VkDeviceAddress addrs[ROME_MAX_FRAMES_IN_FLIGHT];
 } RomeBufferSlot;
+
+typedef struct RomeTextureSlot {
+    int alive;
+    int retiring;
+    uint32_t width;
+    uint32_t height;
+    uint32_t format_id;
+    uint32_t usage_flags;
+    VkFormat vk_format;
+    VkImageAspectFlags aspect;
+    VkImage images[ROME_MAX_FRAMES_IN_FLIGHT];
+    VkDeviceMemory mems[ROME_MAX_FRAMES_IN_FLIGHT];
+    VkImageView views[ROME_MAX_FRAMES_IN_FLIGHT];
+    VkImageLayout layouts[ROME_MAX_FRAMES_IN_FLIGHT];
+} RomeTextureSlot;
+
+typedef struct RomeSamplerSlot {
+    int alive;
+    int retiring;
+    VkSampler sampler;
+} RomeSamplerSlot;
 
 typedef struct RomePipelineSlot {
     int alive;
-    VkPipelineLayout layout;
     VkPipeline pipeline;
-    uint32_t push_size;
-    VkShaderStageFlags push_stages;
 } RomePipelineSlot;
 
 typedef enum RomeDeferredKind {
@@ -40,6 +63,11 @@ typedef enum RomeDeferredKind {
     ROME_DEF_MEMORY = 2,
     ROME_DEF_PIPELINE = 3,
     ROME_DEF_PIPE_LAYOUT = 4,
+    ROME_DEF_IMAGE = 5,
+    ROME_DEF_IMAGE_VIEW = 6,
+    ROME_DEF_SAMPLER = 7,
+    ROME_DEF_TEX_SLOT_RELEASE = 8,
+    ROME_DEF_SAMP_SLOT_RELEASE = 9,
 } RomeDeferredKind;
 
 typedef struct RomeDeferredItem {
@@ -97,14 +125,27 @@ typedef struct RomeGfxContext {
     void *readback_mapped;
     VkDeviceSize readback_size;
 
+    // Permanent Global Bindless Set 0 (`binding 0 = texture2D[]`, `binding 1 = sampler[]`)
+    // + ONE shared VkPipelineLayout (128 B push constants) for all shaders!
+    VkDescriptorSetLayout bindless_set_layout;
+    VkDescriptorPool bindless_pool;
+    VkDescriptorSet bindless_sets[ROME_MAX_FRAMES_IN_FLIGHT];
+    VkPipelineLayout global_pipeline_layout;
+
     // Generic RHI resource pools + Deferred Free queue (no vkDeviceWaitIdle during gameplay!).
     RomeBufferSlot buffers[ROME_MAX_BUFFERS];
+    RomeTextureSlot textures[ROME_MAX_TEXTURES];
+    RomeSamplerSlot samplers[ROME_MAX_SAMPLERS];
     RomePipelineSlot pipelines[ROME_MAX_PIPELINES];
     RomeDeferredItem deferred[ROME_DEFERRED_FREE_CAP];
     uint32_t deferred_count;
     uint64_t frame_epoch;
     uint64_t slot_epoch[ROME_MAX_FRAMES_IN_FLIGHT];
     int slot_busy[ROME_MAX_FRAMES_IN_FLIGHT];
+
+    // Dedicated upload command buffer & fence for staging texture uploads (avoids device idle).
+    VkCommandBuffer upload_cmd;
+    VkFence upload_fence;
 
     // Frame synchronization & active recording state.
     VkCommandPool command_pool;
@@ -117,7 +158,13 @@ typedef struct RomeGfxContext {
     int pass_in_progress;
     int color_transitioned;
     int depth_transitioned;
+    int bindless_bound;
     uint32_t bound_pipe_id;
+
+    // Active pass texture attachments (automatically transitioned back to SHADER_READ on end_pass!).
+    uint32_t pass_color_count;
+    uint32_t pass_color_tex_ids[ROME_MAX_COLOR_ATTACHMENTS];
+    uint32_t pass_depth_tex_id;
 
     // Window event & raw mouse delta state.
     int framebuffer_resized;
@@ -156,7 +203,33 @@ void rome_glfw_release_ref(void);
 int rome_vk_create_offscreen_resources(RomeGfxContext *ctx, uint32_t width, uint32_t height);
 void rome_vk_destroy_offscreen_resources(RomeGfxContext *ctx);
 
+// rome_vk_texture.c
+VkFormat rome_vk_map_tex_format(uint32_t fmt_id);
+int rome_vk_create_bindless_resources(RomeGfxContext *ctx);
+void rome_vk_destroy_bindless_resources(RomeGfxContext *ctx);
+void rome_vk_destroy_all_textures_and_samplers(RomeGfxContext *ctx);
+void rome_vk_transition_image(
+    VkCommandBuffer cb,
+    VkImage image,
+    VkImageAspectFlags aspect,
+    VkImageLayout old_layout,
+    VkImageLayout new_layout,
+    VkPipelineStageFlags src_stage,
+    VkAccessFlags src_access,
+    VkPipelineStageFlags dst_stage,
+    VkAccessFlags dst_access
+);
+void rome_vk_transition_tex_slot(
+    VkCommandBuffer cb,
+    RomeTextureSlot *slot,
+    uint32_t copy_idx,
+    VkImageLayout new_layout,
+    VkPipelineStageFlags dst_stage,
+    VkAccessFlags dst_access
+);
+
 // rome_vk_rhi.c
+void rome_rhi_enqueue_deferred(RomeGfxContext *ctx, uint32_t kind, uint64_t vk_handle, void *mapped);
 void rome_rhi_flush_deferred(RomeGfxContext *ctx, int force_all);
 void rome_rhi_destroy_all_resources(RomeGfxContext *ctx);
 

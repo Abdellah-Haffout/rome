@@ -19,7 +19,21 @@ pub service Gfx {
     fn upload_buffer_f32(handle: SurfaceHandle, buf: BufferHandle, offset: u64, data: [f32]) -> i32 fails { Error }
     fn upload_buffer_u32(handle: SurfaceHandle, buf: BufferHandle, offset: u64, data: [u32]) -> i32 fails { Error }
     fn upload_buffer_u16(handle: SurfaceHandle, buf: BufferHandle, offset: u64, data: [u16]) -> i32 fails { Error }
+    fn get_buffer_address(handle: SurfaceHandle, buf: BufferHandle) -> u64
     fn destroy_buffer(handle: SurfaceHandle, buf: BufferHandle)
+
+    // Generic RHI: Global Bindless Textures & Samplers
+    fn create_texture(
+        handle: SurfaceHandle,
+        width: u32,
+        height: u32,
+        format: u32,
+        usage_flags: u32,
+        pixels: [u8],
+    ) -> TextureHandle fails { Error }
+    fn destroy_texture(handle: SurfaceHandle, tex: TextureHandle)
+    fn create_sampler(handle: SurfaceHandle, filter: u32, address_mode: u32) -> SamplerHandle fails { Error }
+    fn destroy_sampler(handle: SurfaceHandle, samp: SamplerHandle)
 
     // Generic RHI: Pipelines
     fn create_pipeline(
@@ -40,6 +54,7 @@ pub service Gfx {
         clear_depth: f32,
         clear_flags: u32,
     ) -> i32 fails { Error }
+    fn begin_pass_desc(handle: SurfaceHandle, desc: PassDesc) -> i32 fails { Error }
     fn set_viewport(
         handle: SurfaceHandle,
         x: f32,
@@ -255,9 +270,52 @@ pub layer NativeGfx: Gfx needs { GfxSys } {
         rc
     }
 
+    fn get_buffer_address(handle: SurfaceHandle, buf: BufferHandle) -> u64 {
+        if handle.raw == 0u64 || buf.id == 0u32 {
+            0u64
+        } else {
+            GfxSys.get_buffer_address(handle.raw, buf.id)
+        }
+    }
+
     fn destroy_buffer(handle: SurfaceHandle, buf: BufferHandle) {
         if handle.raw != 0u64 && buf.id != 0u32 {
             GfxSys.destroy_buffer(handle.raw, buf.id)
+        }
+    }
+
+    fn create_texture(
+        handle: SurfaceHandle,
+        width: u32,
+        height: u32,
+        format: u32,
+        usage_flags: u32,
+        pixels: [u8],
+    ) -> TextureHandle fails { Error } {
+        let id = GfxSys.create_texture(handle.raw, width, height, format, usage_flags, pixels)
+        if id == 0u32 {
+            fail Error.ResourceFailed {}
+        }
+        TextureHandle { id }
+    }
+
+    fn destroy_texture(handle: SurfaceHandle, tex: TextureHandle) {
+        if handle.raw != 0u64 && tex.id != 0u32 {
+            GfxSys.destroy_texture(handle.raw, tex.id)
+        }
+    }
+
+    fn create_sampler(handle: SurfaceHandle, filter: u32, address_mode: u32) -> SamplerHandle fails { Error } {
+        let id = GfxSys.create_sampler(handle.raw, filter, address_mode)
+        if id == 0u32 {
+            fail Error.ResourceFailed {}
+        }
+        SamplerHandle { id }
+    }
+
+    fn destroy_sampler(handle: SurfaceHandle, samp: SamplerHandle) {
+        if handle.raw != 0u64 && samp.id != 0u32 {
+            GfxSys.destroy_sampler(handle.raw, samp.id)
         }
     }
 
@@ -305,6 +363,14 @@ pub layer NativeGfx: Gfx needs { GfxSys } {
             clear_depth,
             clear_flags,
         )
+        if rc < 0i32 {
+            fail Error.PresentFailed { code: rc }
+        }
+        rc
+    }
+
+    fn begin_pass_desc(handle: SurfaceHandle, desc: PassDesc) -> i32 fails { Error } {
+        let rc = GfxSys.begin_pass_desc(handle.raw, desc)
         if rc < 0i32 {
             fail Error.PresentFailed { code: rc }
         }
@@ -440,7 +506,30 @@ pub layer HeadlessGfx: Gfx {
         0i32
     }
 
+    fn get_buffer_address(_handle: SurfaceHandle, _buf: BufferHandle) -> u64 {
+        0u64
+    }
+
     fn destroy_buffer(_handle: SurfaceHandle, _buf: BufferHandle) {}
+
+    fn create_texture(
+        _handle: SurfaceHandle,
+        _width: u32,
+        _height: u32,
+        _format: u32,
+        _usage_flags: u32,
+        _pixels: [u8],
+    ) -> TextureHandle fails { Error } {
+        TextureHandle { id: 1u32 }
+    }
+
+    fn destroy_texture(_handle: SurfaceHandle, _tex: TextureHandle) {}
+
+    fn create_sampler(_handle: SurfaceHandle, _filter: u32, _address_mode: u32) -> SamplerHandle fails { Error } {
+        SamplerHandle { id: 1u32 }
+    }
+
+    fn destroy_sampler(_handle: SurfaceHandle, _samp: SamplerHandle) {}
 
     fn create_pipeline(
         _handle: SurfaceHandle,
@@ -457,6 +546,7 @@ pub layer HeadlessGfx: Gfx {
 
     fn begin_frame(_handle: SurfaceHandle) -> i32 fails { Error } { 0i32 }
     fn begin_pass(_handle: SurfaceHandle, _clear: ClearColor, _clear_depth: f32, _clear_flags: u32) -> i32 fails { Error } { 0i32 }
+    fn begin_pass_desc(_handle: SurfaceHandle, _desc: PassDesc) -> i32 fails { Error } { 0i32 }
     fn set_viewport(_handle: SurfaceHandle, _x: f32, _y: f32, _width: f32, _height: f32, _min_depth: f32, _max_depth: f32) {}
     fn set_scissor(_handle: SurfaceHandle, _x: i32, _y: i32, _width: u32, _height: u32) {}
     fn bind_pipeline(_handle: SurfaceHandle, _pipe: PipelineHandle) {}

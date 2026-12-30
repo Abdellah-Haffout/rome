@@ -10,6 +10,7 @@ Package {
                 "c/rome_vk_device.c",
                 "c/rome_vk_swapchain.c",
                 "c/rome_vk_offscreen.c",
+                "c/rome_vk_texture.c",
                 "c/rome_vk_rhi.c",
             ]
             include_dirs: ["c"]

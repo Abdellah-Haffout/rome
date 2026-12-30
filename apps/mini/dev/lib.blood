@@ -12,6 +12,50 @@ pub const DEFAULT_WIDTH: u32 = 640u32
 pub const DEFAULT_HEIGHT: u32 = 360u32
 priv const MINI_CAM_MIN_H: f32 = 18.0f32
 priv const MINI_CAM_MAX_H: f32 = 76.0f32
+priv const HALF_PI: f32 = 1.57079632679f32
+
+priv fn atan2_approx(dy: f32, dx: f32) -> f32 {
+    let ay: f32 = std.f32.abs(dy)
+    let ax: f32 = std.f32.abs(dx)
+    if ax < 0.000001f32 && ay < 0.000001f32 {
+        return 0.0f32
+    }
+    let mn: f32 = std.f32.min(ax, ay)
+    let mx: f32 = std.f32.max(ax, ay)
+    let a: f32 = mn / mx
+    let s: f32 = a * a
+    let r: f32 = ((-0.0464964749f32 * s + 0.15931422f32) * s - 0.327622764f32) * s * a + a
+    if ay > ax { r = HALF_PI - r }
+    if dx < 0.0f32 { r = 3.14159265359f32 - r }
+    if dy < 0.0f32 { r = -r }
+    r
+}
+
+priv fn load_ship_sprite_gpu(
+    surf: rome.host.SurfaceHandle,
+) -> (rome.host.TextureHandle, rome.host.SamplerHandle) needs { rome.host.Gfx } fails { rome.host.Error } {
+    let img = try {
+        image.decode(rome.mini.core.SHIP_ICON_PNG, image.Caps.default())?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            fail rome.host.Error.ResourceFailed {}
+        }
+    }
+    let tex = rome.host.Gfx.create_texture(
+        surf,
+        img.w,
+        img.h,
+        rome.host.TEX_FMT_RGBA8_SRGB,
+        rome.host.TEX_SAMPLED,
+        img.pixels.view_of(),
+    )?
+    let samp = rome.host.Gfx.create_sampler(
+        surf,
+        rome.host.FILTER_NEAREST,
+        rome.host.ADDR_CLAMP_EDGE,
+    )?
+    (tex, samp)
+}
 
 // Zero-dep cross-package `@deriver ComponentSchema` proxies (`mini_core` never imports `tools/agent`!)
 @derive(Copy, rome.agent.ComponentSchema)
@@ -137,6 +181,9 @@ pub struct Session {
     pub world: rome.mini.core.MiniWorld,
     pub input_log: rome.core.InputLog,
     pub r2d: rome.render2d.CircleRenderer2D,
+    pub s2d: rome.render2d.SpriteRenderer2D,
+    pub ship_tex: rome.host.TextureHandle,
+    pub ship_samp: rome.host.SamplerHandle,
     pub overlay: rome.agent.DebugOverlay,
     pub rgba_buf: Vec<u8>,
     pub prev_rgba_buf: Vec<u8>,
@@ -160,6 +207,9 @@ pub fn Session.new(seed: u64, width: u32, height: u32) -> Session fails { rome.c
         world: rome.mini.core.MiniWorld.new(seed)?,
         input_log: rome.core.InputLog.with_capacity(36000u64, 1048576u64),
         r2d: rome.render2d.CircleRenderer2D.detached(8192u64),
+        s2d: rome.render2d.SpriteRenderer2D.detached(64u64),
+        ship_tex: rome.host.TextureHandle { id: 0u32 },
+        ship_samp: rome.host.SamplerHandle { id: 0u32 },
         overlay: rome.agent.DebugOverlay.with_capacity(2048u64),
         rgba_buf: Vec.filled<u8>(byte_len, 0u8),
         prev_rgba_buf: Vec.filled<u8>(byte_len, 0u8),
@@ -173,6 +223,26 @@ pub fn Session.new(seed: u64, width: u32, height: u32) -> Session fails { rome.c
         last_pick_x: 0.0f32,
         last_pick_y: 0.0f32,
     }
+}
+
+pub fn Session.attach_gpu(
+    mut s: Session,
+    surf: rome.host.SurfaceHandle,
+) needs { rome.host.Gfx } fails { rome.host.Error } {
+    s.r2d.attach_gpu(surf)?
+    s.s2d.attach_gpu(surf)?
+    let (tex, samp) = load_ship_sprite_gpu(surf)?
+    s.ship_tex = tex
+    s.ship_samp = samp
+}
+
+pub fn Session.destroy_gpu(mut s: Session, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
+    s.s2d.destroy(surf)
+    s.r2d.destroy(surf)
+    rome.host.Gfx.destroy_texture(surf, s.ship_tex)
+    rome.host.Gfx.destroy_sampler(surf, s.ship_samp)
+    s.ship_tex = rome.host.TextureHandle { id: 0u32 }
+    s.ship_samp = rome.host.SamplerHandle { id: 0u32 }
 }
 
 /// Converts a headless `VirtualInput` through the exact same math as the GLFW host loop.
@@ -338,18 +408,32 @@ pub fn Session.capture_frame(
         s.r2d.push(c.x, c.y, c.radius, c.rgba)
     }
 
-    // 3) Offscreen Vulkan GPU draw + RGBA8 readback (`ZERO` GLFW, `ZERO` OS window!).
+    // 3) Offscreen Vulkan GPU draw (circles + bindless ship sprite in ONE pass) + RGBA8 readback.
     let min_world_r: f32 = (half_h * 2.0f32 / s.height.to_f32()) * 1.2f32
+    let inv_half_w: f32 = 1.0f32 / half_w
+    let inv_half_h: f32 = 1.0f32 / half_h
+    s.s2d.clear()
+    if s.ship_tex.id != 0u32 && s.ship_samp.id != 0u32 {
+        let angle: f32 = atan2_approx(s.reticle_y, s.reticle_x) - HALF_PI
+        s.s2d.push_full(0.0f32, 0.0f32, 2.2f32, 2.2f32, s.ship_tex, s.ship_samp, 0xFFFFFFFFu32, angle)
+    }
     let byte_len: u64 = s.width.to_u64() * s.height.to_u64() * 4u64
     let t_r0 = std.perf.now_ns()
-    let _rc = s.r2d.submit_queued(
-        surf,
-        rome.host.ClearColor.rgba(0.032f32, 0.045f32, 0.068f32, 1.0f32),
-        1.0f32 / half_w,
-        1.0f32 / half_h,
-        min_world_r,
-        mut s.rgba_buf.slice_mut(0u64, byte_len),
-    )?
+    let st = rome.host.Gfx.begin_frame(surf)?
+    if st == 0i32 {
+        s.r2d.upload_queued(surf)?
+        s.s2d.upload_queued(surf)?
+        let _ = rome.host.Gfx.begin_pass(
+            surf,
+            rome.host.ClearColor.rgba(0.032f32, 0.045f32, 0.068f32, 1.0f32),
+            0.0f32,
+            rome.host.CLEAR_COLOR,
+        )?
+        s.r2d.record_in_pass(surf, inv_half_w, inv_half_h, min_world_r)
+        s.s2d.record_in_pass(surf, inv_half_w, inv_half_h)
+        rome.host.Gfx.end_pass(surf)
+        let _ = rome.host.Gfx.end_frame_readback(surf, mut s.rgba_buf.slice_mut(0u64, byte_len))?
+    }
     let render_us: u64 = (std.perf.now_ns() - t_r0) / 1000u64
 
     // 4) Fast deterministic PixelStats + frame-to-frame pixel diff.
@@ -607,7 +691,7 @@ pub fn main() -> u8 {
             try {
                 let session = Session.new(0x524F4D45u64, DEFAULT_WIDTH, DEFAULT_HEIGHT)?
                 let surf = rome.host.Gfx.open_offscreen(session.width, session.height)?
-                session.r2d.attach_gpu(surf)?
+                session.attach_gpu(surf)?
                 let tools = mini_tool_specs()
                 let resources = mini_resource_specs()
                 let _handled = rome.mcp.serve_stdio(
@@ -619,7 +703,7 @@ pub fn main() -> u8 {
                 ) { req =>
                     session.handle_mcp(surf, req)
                 }?
-                session.r2d.destroy(surf)
+                session.destroy_gpu(surf)
                 rome.host.Gfx.close(surf)
                 true
             } catch {

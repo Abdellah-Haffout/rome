@@ -22,9 +22,260 @@ test "host HeadlessGfx, 512-key PollState, mouse_dx/dy, and set_cursor_locked wo
 
         let rc = clear_present(surf, ClearColor.rgba(0.08f32, 0.10f32, 0.14f32, 1.0f32))?
         assert rc == 0i32
+        let tb = Gfx.create_buffer(surf, 64u64, BUF_DEVICE_ADDRESS)?
+        assert Gfx.get_buffer_address(surf, tb) == 0u64
+        let ep: [u8; 0] = []
+        let tx = Gfx.create_texture(surf, 4u32, 4u32, TEX_FMT_RGBA8_UNORM, TEX_SAMPLED, ep)?
+        let sm = Gfx.create_sampler(surf, FILTER_LINEAR, ADDR_CLAMP_EDGE)?
+        assert tx.bindless_idx() == 0u32 && sm.bindless_idx() == 0u32
+        Gfx.destroy_texture(surf, tx)
+        Gfx.destroy_sampler(surf, sm)
+        Gfx.destroy_buffer(surf, tb)
         let info = Gfx.gpu_info(surf)
         assert info.device_name == "HeadlessGfx"
         Gfx.close(surf)
+    }
+}
+
+fn pack_contract_push(addr: u64, tex_idx: u32, samp_idx: u32) -> [u8; 16] {
+    [
+        (addr & 0xFFu64).to_u8(),
+        ((addr >> 8u64) & 0xFFu64).to_u8(),
+        ((addr >> 16u64) & 0xFFu64).to_u8(),
+        ((addr >> 24u64) & 0xFFu64).to_u8(),
+        ((addr >> 32u64) & 0xFFu64).to_u8(),
+        ((addr >> 40u64) & 0xFFu64).to_u8(),
+        ((addr >> 48u64) & 0xFFu64).to_u8(),
+        ((addr >> 56u64) & 0xFFu64).to_u8(),
+        (tex_idx & 0xFFu32).to_u8(),
+        ((tex_idx >> 8u32) & 0xFFu32).to_u8(),
+        ((tex_idx >> 16u32) & 0xFFu32).to_u8(),
+        ((tex_idx >> 24u32) & 0xFFu32).to_u8(),
+        (samp_idx & 0xFFu32).to_u8(),
+        ((samp_idx >> 8u32) & 0xFFu32).to_u8(),
+        ((samp_idx >> 16u32) & 0xFFu32).to_u8(),
+        ((samp_idx >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+test "host permanent contract: Bindless Set 0 + BDA + MRT RenderTarget + Depth target + Deferred Free" {
+    provide { GfxSys } {
+        provide { NativeGfx } {
+            let w: u32 = 64u32
+            let h: u32 = 32u32
+            let rt_w: u32 = 32u32
+            let rt_h: u32 = 32u32
+            let surf = Gfx.open_offscreen_depth(w, h, false)?
+            assert surf.raw != 0u64
+
+            // 1) Source 2x2 RGBA8_UNORM texture (200, 120, 80, 255) + nearest sampler.
+            let src_pixels: [u8; 16] = [
+                200u8, 120u8, 80u8, 255u8,
+                200u8, 120u8, 80u8, 255u8,
+                200u8, 120u8, 80u8, 255u8,
+                200u8, 120u8, 80u8, 255u8,
+            ]
+            let src_tex = Gfx.create_texture(
+                surf,
+                2u32,
+                2u32,
+                TEX_FMT_RGBA8_UNORM,
+                TEX_SAMPLED,
+                src_pixels,
+            )?
+            let samp = Gfx.create_sampler(surf, FILTER_NEAREST, ADDR_CLAMP_EDGE)?
+            let empty_px: [u8; 0] = []
+
+            // 2) Two per-frame MRT RenderTargets + one sampled D32_SFLOAT depth texture.
+            let rt0 = Gfx.create_texture(
+                surf,
+                rt_w,
+                rt_h,
+                TEX_FMT_RGBA8_UNORM,
+                TEX_SAMPLED | TEX_COLOR_ATTACHMENT | TEX_PER_FRAME,
+                empty_px,
+            )?
+            let rt1 = Gfx.create_texture(
+                surf,
+                rt_w,
+                rt_h,
+                TEX_FMT_RGBA8_UNORM,
+                TEX_SAMPLED | TEX_COLOR_ATTACHMENT | TEX_PER_FRAME,
+                empty_px,
+            )?
+            let dtex = Gfx.create_texture(
+                surf,
+                rt_w,
+                rt_h,
+                TEX_FMT_D32_SFLOAT,
+                TEX_SAMPLED | TEX_DEPTH_ATTACHMENT | TEX_PER_FRAME,
+                empty_px,
+            )?
+
+            // Throwaway texture/sampler to stress deferred slot release across in-flight frames.
+            let tmp_tex = Gfx.create_texture(surf, 2u32, 2u32, TEX_FMT_RGBA8_UNORM, TEX_SAMPLED, src_pixels)?
+            let tmp_samp = Gfx.create_sampler(surf, FILTER_LINEAR, ADDR_REPEAT)?
+
+            // 3) BDA TintBuffer (16 B, std430): multiplies (200,120,80) -> (100,120,20).
+            let tint_buf = Gfx.create_buffer(surf, 16u64, BUF_DEVICE_ADDRESS | BUF_PER_FRAME)?
+            let tint_vals: [f32; 4] = [0.5f32, 1.0f32, 0.25f32, 1.0f32]
+
+            let no_binds: [VertexBinding; 0] = []
+            let no_attrs: [VertexAttr; 0] = []
+            let mrt_cfg = PipelineConfig {
+                topology: TOPO_TRIANGLES,
+                blend_mode: BLEND_NONE,
+                cull_mode: CULL_NONE,
+                depth_test: 0u32,
+                depth_write: 0u32,
+                depth_compare: DEPTH_CMP_GREATER_OR_EQUAL,
+                front_face: FRONT_FACE_CCW,
+                polygon_mode: POLY_FILL,
+                push_constant_size: 16u32,
+                color_count: 2u32,
+                color_formats: [TEX_FMT_RGBA8_UNORM + 1u32, TEX_FMT_RGBA8_UNORM + 1u32, 0u32, 0u32],
+                depth_format: PASS_FMT_NONE,
+            }
+            let surf_cfg = PipelineConfig {
+                topology: TOPO_TRIANGLES,
+                blend_mode: BLEND_NONE,
+                cull_mode: CULL_NONE,
+                depth_test: 0u32,
+                depth_write: 0u32,
+                depth_compare: DEPTH_CMP_GREATER_OR_EQUAL,
+                front_face: FRONT_FACE_CCW,
+                polygon_mode: POLY_FILL,
+                push_constant_size: 16u32,
+                color_count: 0u32,
+                color_formats: [0u32; 4],
+                depth_format: PASS_FMT_NONE,
+            }
+            let mrt_pipe = Gfx.create_pipeline(
+                surf,
+                CONTRACT_QUAD_VERT_SPV,
+                CONTRACT_MRT_FRAG_SPV,
+                no_binds,
+                no_attrs,
+                mrt_cfg,
+            )?
+            let blit_pipe = Gfx.create_pipeline(
+                surf,
+                CONTRACT_QUAD_VERT_SPV,
+                CONTRACT_BINDLESS_BDA_FRAG_SPV,
+                no_binds,
+                no_attrs,
+                surf_cfg,
+            )?
+
+            let byte_len: u64 = w.to_u64() * h.to_u64() * 4u64
+            let rgba: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+            let empty_rb: [u8; 0] = []
+
+            for f in 0u64..3u64 {
+                let st = Gfx.begin_frame(surf)?
+                assert st == 0i32
+                let _ = Gfx.upload_buffer_f32(surf, tint_buf, 0u64, tint_vals)?
+                let bda = Gfx.get_buffer_address(surf, tint_buf)
+                assert bda != 0u64
+
+                // Pass 1: Depth-only clear pass onto sampled D32_SFLOAT texture (tests color_count == 0).
+                let depth_pass = PassDesc {
+                    color_count: 0u32,
+                    color_targets: [0u32; 4],
+                    depth_target: dtex.id,
+                    use_surface_depth: 0u32,
+                    clear_r: 0.0f32,
+                    clear_g: 0.0f32,
+                    clear_b: 0.0f32,
+                    clear_a: 1.0f32,
+                    clear_depth: 0.0f32,
+                    load_flags: CLEAR_DEPTH,
+                }
+                let _ = Gfx.begin_pass_desc(surf, depth_pass)?
+                Gfx.end_pass(surf)
+
+                // Pass 2: MRT render into rt0 & rt1 using Bindless src_tex + BDA tint_buf.
+                let mrt_pass = PassDesc {
+                    color_count: 2u32,
+                    color_targets: [rt0.id, rt1.id, 0u32, 0u32],
+                    depth_target: 0u32,
+                    use_surface_depth: 0u32,
+                    clear_r: 0.0f32,
+                    clear_g: 0.0f32,
+                    clear_b: 0.0f32,
+                    clear_a: 1.0f32,
+                    clear_depth: 0.0f32,
+                    load_flags: CLEAR_COLOR,
+                }
+                let _ = Gfx.begin_pass_desc(surf, mrt_pass)?
+                Gfx.bind_pipeline(surf, mrt_pipe)
+                let pc_mrt = pack_contract_push(bda, src_tex.bindless_idx(), samp.bindless_idx())
+                Gfx.push_constants_bytes(surf, 0u32, pc_mrt)
+                Gfx.draw(surf, 3u32, 1u32, 0u32, 0u32)
+                Gfx.end_pass(surf)
+
+                // Pass 3: Sample rt0 on left half and rt1 on right half via Bindless set 0.
+                let blit_pass = PassDesc {
+                    color_count: 1u32,
+                    color_targets: [0u32; 4],
+                    depth_target: 0u32,
+                    use_surface_depth: 0u32,
+                    clear_r: 0.0f32,
+                    clear_g: 0.0f32,
+                    clear_b: 0.0f32,
+                    clear_a: 1.0f32,
+                    clear_depth: 0.0f32,
+                    load_flags: CLEAR_COLOR,
+                }
+                let _ = Gfx.begin_pass_desc(surf, blit_pass)?
+                Gfx.bind_pipeline(surf, blit_pipe)
+
+                Gfx.set_viewport(surf, 0.0f32, 0.0f32, 32.0f32, h.to_f32(), 0.0f32, 1.0f32)
+                Gfx.set_scissor(surf, 0i32, 0i32, 32u32, h)
+                let pc_left = pack_contract_push(0u64, rt0.bindless_idx(), samp.bindless_idx())
+                Gfx.push_constants_bytes(surf, 0u32, pc_left)
+                Gfx.draw(surf, 3u32, 1u32, 0u32, 0u32)
+
+                Gfx.set_viewport(surf, 32.0f32, 0.0f32, 32.0f32, h.to_f32(), 0.0f32, 1.0f32)
+                Gfx.set_scissor(surf, 32i32, 0i32, 32u32, h)
+                let pc_right = pack_contract_push(0u64, rt1.bindless_idx(), samp.bindless_idx())
+                Gfx.push_constants_bytes(surf, 0u32, pc_right)
+                Gfx.draw(surf, 3u32, 1u32, 0u32, 0u32)
+                Gfx.end_pass(surf)
+
+                if f == 1u64 {
+                    Gfx.destroy_texture(surf, tmp_tex)
+                    Gfx.destroy_sampler(surf, tmp_samp)
+                }
+
+                if f == 2u64 {
+                    let rc = Gfx.end_frame_readback(surf, mut rgba.slice_mut(0u64, byte_len))?
+                    assert rc == 0i32
+                } else {
+                    let rc = Gfx.end_frame_readback(surf, mut empty_rb)?
+                    assert rc == 0i32
+                }
+            }
+
+            let raw = rgba.view_of()
+            let row_off: u64 = 16u64 * w.to_u64() * 4u64
+            let lp: u64 = row_off + 16u64 * 4u64
+            let rp: u64 = row_off + 48u64 * 4u64
+            // Left pixel = rt0 = (100, 120, 20) linear -> G > R > B
+            assert raw[lp + 1u64] > raw[lp] && raw[lp] > raw[lp + 2u64] && raw[lp + 3u64] == 255u8
+            // Right pixel = rt1 = (20, 100, 120) linear -> B > G > R
+            assert raw[rp + 2u64] > raw[rp + 1u64] && raw[rp + 1u64] > raw[rp] && raw[rp + 3u64] == 255u8
+
+            Gfx.destroy_pipeline(surf, mrt_pipe)
+            Gfx.destroy_pipeline(surf, blit_pipe)
+            Gfx.destroy_buffer(surf, tint_buf)
+            Gfx.destroy_texture(surf, rt0)
+            Gfx.destroy_texture(surf, rt1)
+            Gfx.destroy_texture(surf, dtex)
+            Gfx.destroy_texture(surf, src_tex)
+            Gfx.destroy_sampler(surf, samp)
+            Gfx.close(surf)
+        }
     }
 }
 

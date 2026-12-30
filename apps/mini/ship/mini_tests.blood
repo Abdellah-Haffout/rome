@@ -158,7 +158,7 @@ test "mini live Vulkan smoke: runs playable mini-game frames on GPU (skips headl
                 enable_depth: false,
             }
             let surf = rome.host.Gfx.open(config)?
-            app.r2d.attach_gpu(surf)?
+            app.attach_gpu(surf)?
             let best_sim_us: u32 = 999999u32
             let best_gather_us: u32 = 999999u32
             let best_present_us: u32 = 999999u32
@@ -178,7 +178,7 @@ test "mini live Vulkan smoke: runs playable mini-game frames on GPU (skips headl
                 )
             }
             assert last_vis > 10u32
-            app.r2d.destroy(surf)
+            app.destroy_gpu(surf)
             rome.host.Gfx.close(surf)
         }
     }
@@ -249,4 +249,57 @@ test "mini obstacle push crossing sector border triggers sector_crossings and sy
         false
     }
     assert loaded
+}
+
+test "mini SpriteRenderer2D + official image.decode: PNG orientation, sRGB round-trip, alpha discard, and rotation" {
+    provide { rome.host.GfxSys } {
+        provide { rome.host.NativeGfx } {
+            let w: u32 = 128u32
+            let h: u32 = 128u32
+            let surf = rome.host.Gfx.open_offscreen(w, h)?
+            let s2d = rome.render2d.SpriteRenderer2D.create(surf, 16u64)?
+            let (tex, samp) = load_ship_sprite_gpu(surf)?
+            let byte_len: u64 = w.to_u64() * h.to_u64() * 4u64
+            let rgba: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+
+            // 1) Upright (rotation = 0): gold nose at TOP (+Y -> screen top row y=12), thruster at BOTTOM (y=116).
+            s2d.clear()
+            s2d.push_full(0.0f32, 0.0f32, 2.0f32, 2.0f32, tex, samp, 0xFFFFFFFFu32, 0.0f32)
+            let _ = s2d.submit_queued(
+                surf,
+                rome.host.ClearColor.rgba(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+                0.5f32,
+                0.5f32,
+                mut rgba.slice_mut(0u64, byte_len),
+            )?
+            let raw0 = rgba.view_of()
+            let nose0: u64 = (12u64 * w.to_u64() + 64u64) * 4u64
+            let thr0: u64 = (116u64 * w.to_u64() + 64u64) * 4u64
+            let corner0: u64 = (16u64 * w.to_u64() + 16u64) * 4u64
+            assert raw0[nose0] > 200u8 && raw0[nose0 + 1u64] > 160u8 && raw0[nose0 + 2u64] < 130u8
+            assert raw0[thr0] > 180u8 && raw0[thr0 + 2u64] < 110u8
+            assert raw0[corner0] < 10u8 && raw0[corner0 + 1u64] < 10u8 && raw0[corner0 + 2u64] < 10u8
+
+            // 2) Rotated -PI/2 (aiming +X RIGHT): gold nose moves to RIGHT center (x=116, y=64), top becomes empty.
+            s2d.clear()
+            s2d.push_full(0.0f32, 0.0f32, 2.0f32, 2.0f32, tex, samp, 0xFFFFFFFFu32, -HALF_PI)
+            let _ = s2d.submit_queued(
+                surf,
+                rome.host.ClearColor.rgba(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+                0.5f32,
+                0.5f32,
+                mut rgba.slice_mut(0u64, byte_len),
+            )?
+            let raw1 = rgba.view_of()
+            let nose1: u64 = (64u64 * w.to_u64() + 116u64) * 4u64
+            let top1: u64 = (12u64 * w.to_u64() + 64u64) * 4u64
+            assert raw1[nose1] > 200u8 && raw1[nose1 + 1u64] > 160u8 && raw1[nose1 + 2u64] < 130u8
+            assert raw1[top1] < 10u8 && raw1[top1 + 1u64] < 10u8 && raw1[top1 + 2u64] < 10u8
+
+            s2d.destroy(surf)
+            rome.host.Gfx.destroy_texture(surf, tex)
+            rome.host.Gfx.destroy_sampler(surf, samp)
+            rome.host.Gfx.close(surf)
+        }
+    }
 }

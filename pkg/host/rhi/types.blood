@@ -9,6 +9,35 @@ pub const BUF_VERTEX: u32 = 1u32 << 0u32
 pub const BUF_INDEX: u32 = 1u32 << 1u32
 pub const BUF_STORAGE: u32 = 1u32 << 2u32
 pub const BUF_PER_FRAME: u32 = 1u32 << 3u32
+pub const BUF_DEVICE_ADDRESS: u32 = 1u32 << 4u32
+
+// Texture formats (matches `ROME_TEX_FMT_*`).
+pub const TEX_FMT_RGBA8_UNORM: u32 = 0u32
+pub const TEX_FMT_RGBA8_SRGB: u32 = 1u32
+pub const TEX_FMT_R8_UNORM: u32 = 2u32
+pub const TEX_FMT_RG16_FLOAT: u32 = 3u32
+pub const TEX_FMT_RGBA16_FLOAT: u32 = 4u32
+pub const TEX_FMT_D32_SFLOAT: u32 = 5u32
+
+// Texture usage flags (matches `ROME_TEX_*`).
+pub const TEX_SAMPLED: u32 = 1u32 << 0u32
+pub const TEX_COLOR_ATTACHMENT: u32 = 1u32 << 1u32
+pub const TEX_DEPTH_ATTACHMENT: u32 = 1u32 << 2u32
+pub const TEX_TRANSFER_DST: u32 = 1u32 << 3u32
+pub const TEX_TRANSFER_SRC: u32 = 1u32 << 4u32
+pub const TEX_PER_FRAME: u32 = 1u32 << 5u32
+
+// Sampler filters & address modes.
+pub const FILTER_NEAREST: u32 = 0u32
+pub const FILTER_LINEAR: u32 = 1u32
+
+pub const ADDR_REPEAT: u32 = 0u32
+pub const ADDR_CLAMP_EDGE: u32 = 1u32
+pub const ADDR_CLAMP_BORDER: u32 = 2u32
+
+// Pipeline target format overrides (0 = active surface format, 0xFFFFFFFF = none, 1..6 = TEX_FMT_* + 1).
+pub const PASS_FMT_SURFACE: u32 = 0u32
+pub const PASS_FMT_NONE: u32 = 0xFFFFFFFFu32
 
 pub const FMT_F32: u32 = 0u32
 pub const FMT_VEC2: u32 = 1u32
@@ -53,6 +82,8 @@ pub const POLY_POINT: u32 = 2u32
 
 pub const CLEAR_COLOR: u32 = 1u32 << 0u32
 pub const CLEAR_DEPTH: u32 = 1u32 << 1u32
+pub const DONT_CARE_COLOR: u32 = 1u32 << 2u32
+pub const DONT_CARE_DEPTH: u32 = 1u32 << 3u32
 
 pub const INDEX_U16: u32 = 0u32
 pub const INDEX_U32: u32 = 1u32
@@ -61,6 +92,30 @@ pub const INDEX_U32: u32 = 1u32
 @derive(Copy, Eq, Show)
 pub struct BufferHandle {
     pub id: u32,
+}
+
+/// Opaque GPU bindless texture handle (`0` = invalid; `id - 1` = index in `set = 0, binding = 0`).
+@derive(Copy, Eq, Show)
+pub struct TextureHandle {
+    pub id: u32,
+}
+
+/// Returns the descriptor index inside global bindless `texture2D[]` (`set = 0, binding = 0`).
+@inline
+pub fn TextureHandle.bindless_idx(h: TextureHandle) -> u32 {
+    if h.id > 0u32 { h.id - 1u32 } else { 0u32 }
+}
+
+/// Opaque GPU bindless sampler handle (`0` = invalid; `id - 1` = index in `set = 0, binding = 1`).
+@derive(Copy, Eq, Show)
+pub struct SamplerHandle {
+    pub id: u32,
+}
+
+/// Returns the descriptor index inside global bindless `sampler[]` (`set = 0, binding = 1`).
+@inline
+pub fn SamplerHandle.bindless_idx(h: SamplerHandle) -> u32 {
+    if h.id > 0u32 { h.id - 1u32 } else { 0u32 }
 }
 
 /// Opaque GPU graphics pipeline handle (`0` = invalid).
@@ -101,4 +156,23 @@ pub struct PipelineConfig {
     pub front_face: u32,
     pub polygon_mode: u32,
     pub push_constant_size: u32,
+    pub color_count: u32,
+    pub color_formats: [u32; 4],
+    pub depth_format: u32,
+}
+
+/// Exact C ABI match for `RomePassDesc`.
+@repr(C)
+@derive(Copy, Show)
+pub struct PassDesc {
+    pub color_count: u32,
+    pub color_targets: [u32; 4],
+    pub depth_target: u32,
+    pub use_surface_depth: u32,
+    pub clear_r: f32,
+    pub clear_g: f32,
+    pub clear_b: f32,
+    pub clear_a: f32,
+    pub clear_depth: f32,
+    pub load_flags: u32,
 }

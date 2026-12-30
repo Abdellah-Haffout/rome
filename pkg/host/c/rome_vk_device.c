@@ -141,7 +141,7 @@ static int device_has_swapchain_ext(VkPhysicalDevice dev) {
     return found;
 }
 
-static int device_supports_dynamic_rendering(VkPhysicalDevice dev) {
+static int device_supports_rome_vk13(VkPhysicalDevice dev) {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(dev, &props);
     if (props.apiVersion < VK_API_VERSION_1_3) {
@@ -151,13 +151,26 @@ static int device_supports_dynamic_rendering(VkPhysicalDevice dev) {
     memset(&v13, 0, sizeof(v13));
     v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
 
+    VkPhysicalDeviceVulkan12Features v12;
+    memset(&v12, 0, sizeof(v12));
+    v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    v12.pNext = &v13;
+
     VkPhysicalDeviceFeatures2 feats2;
     memset(&feats2, 0, sizeof(feats2));
     feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    feats2.pNext = &v13;
+    feats2.pNext = &v12;
 
     vkGetPhysicalDeviceFeatures2(dev, &feats2);
-    return v13.dynamicRendering == VK_TRUE;
+    return feats2.features.shaderInt64 == VK_TRUE &&
+           v13.dynamicRendering == VK_TRUE &&
+           v13.shaderDemoteToHelperInvocation == VK_TRUE &&
+           v12.bufferDeviceAddress == VK_TRUE &&
+           v12.descriptorIndexing == VK_TRUE &&
+           v12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE &&
+           v12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
+           v12.descriptorBindingPartiallyBound == VK_TRUE &&
+           v12.runtimeDescriptorArray == VK_TRUE;
 }
 
 static int find_queue_families_surface(
@@ -233,7 +246,7 @@ int rome_vk_pick_physical_device(RomeGfxContext *ctx) {
     memset(&best_props, 0, sizeof(best_props));
 
     for (uint32_t i = 0; i < count; ++i) {
-        if (!device_supports_dynamic_rendering(devs[i])) continue;
+        if (!device_supports_rome_vk13(devs[i])) continue;
 
         uint32_t gfx = 0, present = 0;
         if (ctx->is_offscreen) {
@@ -303,18 +316,33 @@ int rome_vk_create_logical_device_and_sync(RomeGfxContext *ctx) {
         enable_feats.fillModeNonSolid = VK_TRUE;
         ctx->supports_non_solid_fill = 1;
     }
+    if (avail_feats.shaderInt64) {
+        enable_feats.shaderInt64 = VK_TRUE;
+    }
 
     VkPhysicalDeviceVulkan13Features v13;
     memset(&v13, 0, sizeof(v13));
     v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     v13.dynamicRendering = VK_TRUE;
+    v13.shaderDemoteToHelperInvocation = VK_TRUE;
+
+    VkPhysicalDeviceVulkan12Features v12;
+    memset(&v12, 0, sizeof(v12));
+    v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    v12.pNext = &v13;
+    v12.bufferDeviceAddress = VK_TRUE;
+    v12.descriptorIndexing = VK_TRUE;
+    v12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+    v12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+    v12.descriptorBindingPartiallyBound = VK_TRUE;
+    v12.runtimeDescriptorArray = VK_TRUE;
 
     const char *dev_exts[1] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
 
     VkDeviceCreateInfo dci;
     memset(&dci, 0, sizeof(dci));
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.pNext = &v13;
+    dci.pNext = &v12;
     dci.queueCreateInfoCount = q_count;
     dci.pQueueCreateInfos = qcis;
     dci.pEnabledFeatures = &enable_feats;
@@ -371,6 +399,20 @@ int rome_vk_create_logical_device_and_sync(RomeGfxContext *ctx) {
         if (vkCreateFence(ctx->device, &fci, NULL, &ctx->in_flight[i]) != VK_SUCCESS) {
             return 0;
         }
+    }
+
+    // Dedicated upload command buffer & fence (unsignaled until used).
+    cbai.commandBufferCount = 1u;
+    if (vkAllocateCommandBuffers(ctx->device, &cbai, &ctx->upload_cmd) != VK_SUCCESS) {
+        return 0;
+    }
+    fci.flags = 0u;
+    if (vkCreateFence(ctx->device, &fci, NULL, &ctx->upload_fence) != VK_SUCCESS) {
+        return 0;
+    }
+
+    if (!rome_vk_create_bindless_resources(ctx)) {
+        return 0;
     }
     return 1;
 }

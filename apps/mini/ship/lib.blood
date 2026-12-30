@@ -9,6 +9,52 @@ namespace rome.mini
 priv const MINI_CAM_MIN_H: f32 = 18.0f32
 priv const MINI_CAM_MAX_H: f32 = 76.0f32
 priv const MAX_SUBSTEPS: u32 = 4u32
+priv const HALF_PI: f32 = 1.57079632679f32
+
+/// Branchless approximate `atan2(dy, dx)` accurate to `< 0.004 rad` (zero extra deps).
+priv fn atan2_approx(dy: f32, dx: f32) -> f32 {
+    let ay: f32 = std.f32.abs(dy)
+    let ax: f32 = std.f32.abs(dx)
+    if ax < 0.000001f32 && ay < 0.000001f32 {
+        return 0.0f32
+    }
+    let mn: f32 = std.f32.min(ax, ay)
+    let mx: f32 = std.f32.max(ax, ay)
+    let a: f32 = mn / mx
+    let s: f32 = a * a
+    let r: f32 = ((-0.0464964749f32 * s + 0.15931422f32) * s - 0.327622764f32) * s * a + a
+    if ay > ax { r = HALF_PI - r }
+    if dx < 0.0f32 { r = 3.14159265359f32 - r }
+    if dy < 0.0f32 { r = -r }
+    r
+}
+
+/// Decodes `rome.mini.core.SHIP_ICON_PNG` via official `image.decode` and uploads to Bindless Set 0.
+priv fn load_ship_sprite_gpu(
+    surf: rome.host.SurfaceHandle,
+) -> (rome.host.TextureHandle, rome.host.SamplerHandle) needs { rome.host.Gfx } fails { rome.host.Error } {
+    let img = try {
+        image.decode(rome.mini.core.SHIP_ICON_PNG, image.Caps.default())?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            fail rome.host.Error.ResourceFailed {}
+        }
+    }
+    let tex = rome.host.Gfx.create_texture(
+        surf,
+        img.w,
+        img.h,
+        rome.host.TEX_FMT_RGBA8_SRGB,
+        rome.host.TEX_SAMPLED,
+        img.pixels.view_of(),
+    )?
+    let samp = rome.host.Gfx.create_sampler(
+        surf,
+        rome.host.FILTER_NEAREST,
+        rome.host.ADDR_CLAMP_EDGE,
+    )?
+    (tex, samp)
+}
 
 /// App-owned telemetry (kept strictly outside pure-bridge `pkg/host`!).
 @derive(Copy, Eq, Show)
@@ -26,6 +72,9 @@ pub struct MiniApp {
     pub world: rome.mini.core.MiniWorld,
     pub input_log: rome.core.InputLog,
     pub r2d: rome.render2d.CircleRenderer2D,
+    pub s2d: rome.render2d.SpriteRenderer2D,
+    pub ship_tex: rome.host.TextureHandle,
+    pub ship_samp: rome.host.SamplerHandle,
     pub cam_half_h: f32,
     pub accum_ns: u64,
     pub frame_index: u64,
@@ -38,12 +87,37 @@ pub fn MiniApp.new(seed: u64) -> MiniApp fails { rome.core.TableError } {
         world: rome.mini.core.MiniWorld.new(seed)?,
         input_log: rome.core.InputLog.with_capacity(36000u64, 1048576u64),
         r2d: rome.render2d.CircleRenderer2D.detached(4096u64),
+        s2d: rome.render2d.SpriteRenderer2D.detached(64u64),
+        ship_tex: rome.host.TextureHandle { id: 0u32 },
+        ship_samp: rome.host.SamplerHandle { id: 0u32 },
         cam_half_h: 32.0f32,
         accum_ns: 0u64,
         frame_index: 0u64,
         reticle_rel_x: 8.0f32,
         reticle_rel_y: 0.0f32,
     }
+}
+
+/// Attaches circle + bindless sprite pipelines and uploads the PNG-decoded ship emblem.
+pub fn MiniApp.attach_gpu(
+    mut app: MiniApp,
+    surf: rome.host.SurfaceHandle,
+) needs { rome.host.Gfx } fails { rome.host.Error } {
+    app.r2d.attach_gpu(surf)?
+    app.s2d.attach_gpu(surf)?
+    let (tex, samp) = load_ship_sprite_gpu(surf)?
+    app.ship_tex = tex
+    app.ship_samp = samp
+}
+
+/// Releases all GPU resources via deferred free.
+pub fn MiniApp.destroy_gpu(mut app: MiniApp, surf: rome.host.SurfaceHandle) needs { rome.host.Gfx } {
+    app.s2d.destroy(surf)
+    app.r2d.destroy(surf)
+    rome.host.Gfx.destroy_texture(surf, app.ship_tex)
+    rome.host.Gfx.destroy_sampler(surf, app.ship_samp)
+    app.ship_tex = rome.host.TextureHandle { id: 0u32 }
+    app.ship_samp = rome.host.SamplerHandle { id: 0u32 }
 }
 
 /// Converts raw `PollState` (512-key bitset + HiDPI-safe `mouse_ndc_x/y`) into a `PlayerInput`.
@@ -159,16 +233,29 @@ pub fn MiniApp.step_and_render(
     let gather_us: u32 = ((std.perf.now_ns() - t_g0) / 1000u64).to_u32()
 
     let min_world_r: f32 = (app.cam_half_h * 2.0f32 / fb_h) * 1.2f32
+    let inv_half_w: f32 = 1.0f32 / half_w
+    let inv_half_h: f32 = 1.0f32 / app.cam_half_h
+    app.s2d.clear()
+    if app.ship_tex.id != 0u32 && app.ship_samp.id != 0u32 {
+        let angle: f32 = atan2_approx(app.reticle_rel_y, app.reticle_rel_x) - HALF_PI
+        app.s2d.push_full(0.0f32, 0.0f32, 2.2f32, 2.2f32, app.ship_tex, app.ship_samp, 0xFFFFFFFFu32, angle)
+    }
     let t_p0: u64 = std.perf.now_ns()
-    let empty_rb: [u8; 0] = []
-    let _rc = app.r2d.submit_queued(
-        surf,
-        rome.host.ClearColor.rgba(0.032f32, 0.045f32, 0.068f32, 1.0f32),
-        1.0f32 / half_w,
-        1.0f32 / app.cam_half_h,
-        min_world_r,
-        mut empty_rb,
-    )?
+    let st = rome.host.Gfx.begin_frame(surf)?
+    if st == 0i32 {
+        app.r2d.upload_queued(surf)?
+        app.s2d.upload_queued(surf)?
+        let _ = rome.host.Gfx.begin_pass(
+            surf,
+            rome.host.ClearColor.rgba(0.032f32, 0.045f32, 0.068f32, 1.0f32),
+            0.0f32,
+            rome.host.CLEAR_COLOR,
+        )?
+        app.r2d.record_in_pass(surf, inv_half_w, inv_half_h, min_world_r)
+        app.s2d.record_in_pass(surf, inv_half_w, inv_half_h)
+        rome.host.Gfx.end_pass(surf)
+        let _ = rome.host.Gfx.end_frame(surf)?
+    }
     let present_us: u32 = ((std.perf.now_ns() - t_p0) / 1000u64).to_u32()
     let frame_us: u32 = ((std.perf.now_ns() - t0) / 1000u64).to_u32()
 
@@ -200,7 +287,7 @@ pub fn main() -> u8 {
                     enable_depth: false,
                 }
                 let surf = rome.host.Gfx.open(config)?
-                app.r2d.attach_gpu(surf)?
+                app.attach_gpu(surf)?
                 let prev_ns: u64 = std.perf.now_ns()
                 let report_ns: u64 = prev_ns
                 let frames_in_sec: u64 = 0u64
@@ -225,7 +312,7 @@ pub fn main() -> u8 {
                         report_ns = now_ns
                     }
                 }
-                app.r2d.destroy(surf)
+                app.destroy_gpu(surf)
                 rome.host.Gfx.close(surf)
                 std.sys.Stdio.eprintln(
                     "MINI_EXIT ticks=${app.world.clock.tick} kills=${app.world.kills} crossings=${app.world.sector_crossings} input_ticks=${app.input_log.len()} world_hash=${app.world.world_hash()}",

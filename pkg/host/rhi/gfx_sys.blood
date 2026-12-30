@@ -71,7 +71,21 @@ pub extern service GfxSys {
         @ptr data: [u16],
         byte_len: u64,
     ) -> i32 = "rome_gfx_upload_buffer_raw"
+    fn get_buffer_address(handle: u64, buf_id: u32) -> u64 = "rome_gfx_get_buffer_address"
     fn destroy_buffer(handle: u64, buf_id: u32) = "rome_gfx_destroy_buffer"
+
+    // Generic RHI: Global Bindless Textures & Samplers
+    fn create_texture(
+        handle: u64,
+        width: u32,
+        height: u32,
+        format: u32,
+        usage_flags: u32,
+        pixels: [u8],
+    ) -> u32 = "rome_gfx_create_texture"
+    fn destroy_texture(handle: u64, tex_id: u32) = "rome_gfx_destroy_texture"
+    fn create_sampler(handle: u64, filter: u32, address_mode: u32) -> u32 = "rome_gfx_create_sampler"
+    fn destroy_sampler(handle: u64, samp_id: u32) = "rome_gfx_destroy_sampler"
 
     // Generic RHI: Pipelines (any SPIR-V from Blood)
     fn create_pipeline(
@@ -95,6 +109,7 @@ pub extern service GfxSys {
         clear_depth: f32,
         clear_flags: u32,
     ) -> i32 = "rome_gfx_begin_pass"
+    fn begin_pass_desc(handle: u64, desc: PassDesc) -> i32 = "rome_gfx_begin_pass_desc"
     fn set_viewport(
         handle: u64,
         x: f32,

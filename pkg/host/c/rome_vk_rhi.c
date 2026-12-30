@@ -26,6 +26,29 @@ static void destroy_deferred_item(RomeGfxContext *ctx, const RomeDeferredItem *i
         case ROME_DEF_PIPE_LAYOUT:
             vkDestroyPipelineLayout(ctx->device, (VkPipelineLayout)(uintptr_t)item->vk_handle, NULL);
             break;
+        case ROME_DEF_IMAGE:
+            vkDestroyImage(ctx->device, (VkImage)(uintptr_t)item->vk_handle, NULL);
+            break;
+        case ROME_DEF_IMAGE_VIEW:
+            vkDestroyImageView(ctx->device, (VkImageView)(uintptr_t)item->vk_handle, NULL);
+            break;
+        case ROME_DEF_SAMPLER:
+            vkDestroySampler(ctx->device, (VkSampler)(uintptr_t)item->vk_handle, NULL);
+            break;
+        case ROME_DEF_TEX_SLOT_RELEASE: {
+            uint32_t idx = (uint32_t)item->vk_handle;
+            if (idx < ROME_MAX_TEXTURES) {
+                ctx->textures[idx].retiring = 0;
+            }
+            break;
+        }
+        case ROME_DEF_SAMP_SLOT_RELEASE: {
+            uint32_t idx = (uint32_t)item->vk_handle;
+            if (idx < ROME_MAX_SAMPLERS) {
+                ctx->samplers[idx].retiring = 0;
+            }
+            break;
+        }
         default:
             break;
     }
@@ -56,8 +79,8 @@ void rome_rhi_flush_deferred(RomeGfxContext *ctx, int force_all) {
     ctx->deferred_count = write_i;
 }
 
-static void enqueue_deferred(RomeGfxContext *ctx, uint32_t kind, uint64_t vk_handle, void *mapped) {
-    if (vk_handle == 0u) return;
+void rome_rhi_enqueue_deferred(RomeGfxContext *ctx, uint32_t kind, uint64_t vk_handle, void *mapped) {
+    if (kind != ROME_DEF_TEX_SLOT_RELEASE && kind != ROME_DEF_SAMP_SLOT_RELEASE && vk_handle == 0u) return;
     if (ctx->deferred_count >= ROME_DEFERRED_FREE_CAP) {
         rome_rhi_flush_deferred(ctx, 0);
         if (ctx->deferred_count >= ROME_DEFERRED_FREE_CAP) {
@@ -117,10 +140,10 @@ static void defer_buffer_slot(RomeGfxContext *ctx, RomeBufferSlot *slot) {
     uint32_t copies = (slot->usage_flags & ROME_BUF_PER_FRAME) ? ROME_MAX_FRAMES_IN_FLIGHT : 1u;
     for (uint32_t i = 0; i < copies; ++i) {
         if (slot->bufs[i] != VK_NULL_HANDLE) {
-            enqueue_deferred(ctx, ROME_DEF_BUFFER, (uint64_t)(uintptr_t)slot->bufs[i], NULL);
+            rome_rhi_enqueue_deferred(ctx, ROME_DEF_BUFFER, (uint64_t)(uintptr_t)slot->bufs[i], NULL);
         }
         if (slot->mems[i] != VK_NULL_HANDLE) {
-            enqueue_deferred(ctx, ROME_DEF_MEMORY, (uint64_t)(uintptr_t)slot->mems[i], slot->mapped[i]);
+            rome_rhi_enqueue_deferred(ctx, ROME_DEF_MEMORY, (uint64_t)(uintptr_t)slot->mems[i], slot->mapped[i]);
         }
     }
     memset(slot, 0, sizeof(*slot));
@@ -146,7 +169,11 @@ uint32_t rome_gfx_create_buffer(uint64_t handle, uint64_t byte_size, uint32_t us
     slot->byte_size = byte_size;
 
     uint32_t copies = (usage_flags & ROME_BUF_PER_FRAME) ? ROME_MAX_FRAMES_IN_FLIGHT : 1u;
+    int want_bda = (usage_flags & (ROME_BUF_STORAGE | ROME_BUF_DEVICE_ADDRESS)) != 0u;
     VkBufferUsageFlags vk_usage = map_buffer_usage(usage_flags);
+    if (want_bda) {
+        vk_usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
 
     for (uint32_t i = 0; i < copies; ++i) {
         VkBufferCreateInfo bci;
@@ -184,9 +211,15 @@ uint32_t rome_gfx_create_buffer(uint64_t handle, uint64_t byte_size, uint32_t us
             return 0u;
         }
 
+        VkMemoryAllocateFlagsInfo afi;
+        memset(&afi, 0, sizeof(afi));
+        afi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+        afi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
         VkMemoryAllocateInfo mai;
         memset(&mai, 0, sizeof(mai));
         mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.pNext = want_bda ? &afi : NULL;
         mai.allocationSize = mr.size;
         mai.memoryTypeIndex = (uint32_t)mt;
         if (vkAllocateMemory(ctx->device, &mai, NULL, &slot->mems[i]) != VK_SUCCESS ||
@@ -195,9 +228,26 @@ uint32_t rome_gfx_create_buffer(uint64_t handle, uint64_t byte_size, uint32_t us
             free_buffer_slot_immediate(ctx, slot);
             return 0u;
         }
+        if (want_bda) {
+            VkBufferDeviceAddressInfo bdai;
+            memset(&bdai, 0, sizeof(bdai));
+            bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+            bdai.buffer = slot->bufs[i];
+            slot->addrs[i] = vkGetBufferDeviceAddress(ctx->device, &bdai);
+            slot->has_bda = 1;
+        }
     }
 
     return idx + 1u;
+}
+
+uint64_t rome_gfx_get_buffer_address(uint64_t handle, uint32_t buf_id) {
+    if (handle == 0 || buf_id == 0u || buf_id > ROME_MAX_BUFFERS) return 0u;
+    RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
+    RomeBufferSlot *slot = &ctx->buffers[buf_id - 1u];
+    if (!slot->alive || !slot->has_bda) return 0u;
+    uint32_t copy_idx = (slot->usage_flags & ROME_BUF_PER_FRAME) ? ctx->current_frame : 0u;
+    return (uint64_t)slot->addrs[copy_idx];
 }
 
 int32_t rome_gfx_upload_buffer_raw(
@@ -300,19 +350,13 @@ static void free_pipeline_slot_immediate(RomeGfxContext *ctx, RomePipelineSlot *
     if (slot->pipeline != VK_NULL_HANDLE) {
         vkDestroyPipeline(ctx->device, slot->pipeline, NULL);
     }
-    if (slot->layout != VK_NULL_HANDLE) {
-        vkDestroyPipelineLayout(ctx->device, slot->layout, NULL);
-    }
     memset(slot, 0, sizeof(*slot));
 }
 
 static void defer_pipeline_slot(RomeGfxContext *ctx, RomePipelineSlot *slot) {
     if (!slot->alive) return;
     if (slot->pipeline != VK_NULL_HANDLE) {
-        enqueue_deferred(ctx, ROME_DEF_PIPELINE, (uint64_t)(uintptr_t)slot->pipeline, NULL);
-    }
-    if (slot->layout != VK_NULL_HANDLE) {
-        enqueue_deferred(ctx, ROME_DEF_PIPE_LAYOUT, (uint64_t)(uintptr_t)slot->layout, NULL);
+        rome_rhi_enqueue_deferred(ctx, ROME_DEF_PIPELINE, (uint64_t)(uintptr_t)slot->pipeline, NULL);
     }
     memset(slot, 0, sizeof(*slot));
 }
@@ -339,6 +383,43 @@ uint32_t rome_gfx_create_pipeline(
     }
 
     RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
+    if (ctx->global_pipeline_layout == VK_NULL_HANDLE) return 0u;
+
+    uint32_t rci_color_count = 0u;
+    VkFormat rci_color_formats[ROME_MAX_COLOR_ATTACHMENTS];
+    memset(rci_color_formats, 0, sizeof(rci_color_formats));
+    if (config->color_count == 0xFFu) {
+        rci_color_count = 0u;
+    } else if (config->color_count == 0u) {
+        rci_color_count = 1u;
+        rci_color_formats[0] = ctx->active_color_format;
+    } else if (config->color_count <= ROME_MAX_COLOR_ATTACHMENTS) {
+        rci_color_count = config->color_count;
+        for (uint32_t i = 0; i < rci_color_count; ++i) {
+            uint32_t f = config->color_formats[i];
+            if (f == ROME_PASS_FMT_SURFACE) {
+                rci_color_formats[i] = ctx->active_color_format;
+            } else if (f >= 1u && (f - 1u) < ROME_TEX_FMT_D32_SFLOAT) {
+                rci_color_formats[i] = rome_vk_map_tex_format(f - 1u);
+            } else {
+                return 0u;
+            }
+        }
+    } else {
+        return 0u;
+    }
+
+    VkFormat rci_depth_format = VK_FORMAT_UNDEFINED;
+    if (config->depth_format == ROME_PASS_FMT_SURFACE) {
+        rci_depth_format = ctx->depth_format;
+    } else if (config->depth_format == ROME_PASS_FMT_NONE) {
+        rci_depth_format = VK_FORMAT_UNDEFINED;
+    } else if ((config->depth_format - 1u) <= ROME_TEX_FMT_D32_SFLOAT) {
+        rci_depth_format = rome_vk_map_tex_format(config->depth_format - 1u);
+    } else {
+        return 0u;
+    }
+
     uint32_t idx = ROME_MAX_PIPELINES;
     for (uint32_t i = 0; i < ROME_MAX_PIPELINES; ++i) {
         if (!ctx->pipelines[i].alive) {
@@ -380,31 +461,8 @@ uint32_t rome_gfx_create_pipeline(
         return 0u;
     }
 
-    uint32_t push_size = config->push_constant_size;
-    if (push_size > ROME_MAX_PUSH_BYTES) push_size = ROME_MAX_PUSH_BYTES;
-    VkShaderStageFlags push_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-
-    VkPushConstantRange pcr;
-    pcr.stageFlags = push_stages;
-    pcr.offset = 0u;
-    pcr.size = push_size;
-
-    VkPipelineLayoutCreateInfo plci;
-    memset(&plci, 0, sizeof(plci));
-    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    if (push_size > 0u) {
-        plci.pushConstantRangeCount = 1u;
-        plci.pPushConstantRanges = &pcr;
-    }
-
     RomePipelineSlot *slot = &ctx->pipelines[idx];
     memset(slot, 0, sizeof(*slot));
-
-    if (vkCreatePipelineLayout(ctx->device, &plci, NULL, &slot->layout) != VK_SUCCESS) {
-        vkDestroyShaderModule(ctx->device, vert_mod, NULL);
-        vkDestroyShaderModule(ctx->device, frag_mod, NULL);
-        return 0u;
-    }
 
     VkPipelineShaderStageCreateInfo stages[2];
     memset(stages, 0, sizeof(stages));
@@ -471,39 +529,41 @@ uint32_t rome_gfx_create_pipeline(
     VkPipelineDepthStencilStateCreateInfo ds;
     memset(&ds, 0, sizeof(ds));
     ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    int use_depth = (ctx->depth_format != VK_FORMAT_UNDEFINED) &&
+    int use_depth = (rci_depth_format != VK_FORMAT_UNDEFINED) &&
                     (config->depth_test != 0u || config->depth_write != 0u);
     ds.depthTestEnable = (use_depth && config->depth_test != 0u) ? VK_TRUE : VK_FALSE;
     ds.depthWriteEnable = (use_depth && config->depth_write != 0u) ? VK_TRUE : VK_FALSE;
     ds.depthCompareOp = map_depth_compare(config->depth_compare);
 
-    VkPipelineColorBlendAttachmentState cba;
-    memset(&cba, 0, sizeof(cba));
-    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    if (config->blend_mode == ROME_BLEND_ALPHA) {
-        cba.blendEnable = VK_TRUE;
-        cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-        cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        cba.colorBlendOp = VK_BLEND_OP_ADD;
-        cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        cba.alphaBlendOp = VK_BLEND_OP_ADD;
-    } else if (config->blend_mode == ROME_BLEND_ADD) {
-        cba.blendEnable = VK_TRUE;
-        cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-        cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-        cba.colorBlendOp = VK_BLEND_OP_ADD;
-        cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        cba.alphaBlendOp = VK_BLEND_OP_ADD;
+    VkPipelineColorBlendAttachmentState cbas[ROME_MAX_COLOR_ATTACHMENTS];
+    memset(cbas, 0, sizeof(cbas));
+    for (uint32_t i = 0; i < rci_color_count; ++i) {
+        cbas[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                 VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        if (config->blend_mode == ROME_BLEND_ALPHA) {
+            cbas[i].blendEnable = VK_TRUE;
+            cbas[i].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            cbas[i].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            cbas[i].colorBlendOp = VK_BLEND_OP_ADD;
+            cbas[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            cbas[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            cbas[i].alphaBlendOp = VK_BLEND_OP_ADD;
+        } else if (config->blend_mode == ROME_BLEND_ADD) {
+            cbas[i].blendEnable = VK_TRUE;
+            cbas[i].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            cbas[i].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            cbas[i].colorBlendOp = VK_BLEND_OP_ADD;
+            cbas[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            cbas[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            cbas[i].alphaBlendOp = VK_BLEND_OP_ADD;
+        }
     }
 
     VkPipelineColorBlendStateCreateInfo cb;
     memset(&cb, 0, sizeof(cb));
     cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    cb.attachmentCount = 1u;
-    cb.pAttachments = &cba;
+    cb.attachmentCount = rci_color_count;
+    cb.pAttachments = rci_color_count > 0u ? cbas : NULL;
 
     VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
     VkPipelineDynamicStateCreateInfo dyn;
@@ -515,9 +575,9 @@ uint32_t rome_gfx_create_pipeline(
     VkPipelineRenderingCreateInfo rci;
     memset(&rci, 0, sizeof(rci));
     rci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-    rci.colorAttachmentCount = 1u;
-    rci.pColorAttachmentFormats = &ctx->active_color_format;
-    rci.depthAttachmentFormat = ctx->depth_format;
+    rci.colorAttachmentCount = rci_color_count;
+    rci.pColorAttachmentFormats = rci_color_count > 0u ? rci_color_formats : NULL;
+    rci.depthAttachmentFormat = rci_depth_format;
 
     VkGraphicsPipelineCreateInfo gpci;
     memset(&gpci, 0, sizeof(gpci));
@@ -533,7 +593,7 @@ uint32_t rome_gfx_create_pipeline(
     gpci.pDepthStencilState = &ds;
     gpci.pColorBlendState = &cb;
     gpci.pDynamicState = &dyn;
-    gpci.layout = slot->layout;
+    gpci.layout = ctx->global_pipeline_layout;
     gpci.renderPass = VK_NULL_HANDLE;
 
     VkResult pr = vkCreateGraphicsPipelines(ctx->device, VK_NULL_HANDLE, 1u, &gpci, NULL, &slot->pipeline);
@@ -541,14 +601,11 @@ uint32_t rome_gfx_create_pipeline(
     vkDestroyShaderModule(ctx->device, frag_mod, NULL);
 
     if (pr != VK_SUCCESS) {
-        vkDestroyPipelineLayout(ctx->device, slot->layout, NULL);
         memset(slot, 0, sizeof(*slot));
         return 0u;
     }
 
     slot->alive = 1;
-    slot->push_size = push_size;
-    slot->push_stages = push_stages;
     return idx + 1u;
 }
 
@@ -569,38 +626,12 @@ void rome_rhi_destroy_all_resources(RomeGfxContext *ctx) {
     for (uint32_t i = 0; i < ROME_MAX_BUFFERS; ++i) {
         free_buffer_slot_immediate(ctx, &ctx->buffers[i]);
     }
+    rome_vk_destroy_all_textures_and_samplers(ctx);
 }
 
 // ============================================================================
-// Unified Frame / Dynamic Rendering Multi-Pass / Viewport / Scissor / Draw
+// Unified Frame / Dynamic Rendering Multi-Pass / MRT / Viewport / Scissor
 // ============================================================================
-
-static void transition_image(
-    VkCommandBuffer cb,
-    VkImage image,
-    VkImageAspectFlags aspect,
-    VkImageLayout old_layout,
-    VkImageLayout new_layout,
-    VkPipelineStageFlags src_stage,
-    VkAccessFlags src_access,
-    VkPipelineStageFlags dst_stage,
-    VkAccessFlags dst_access
-) {
-    VkImageMemoryBarrier imb;
-    memset(&imb, 0, sizeof(imb));
-    imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    imb.oldLayout = old_layout;
-    imb.newLayout = new_layout;
-    imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    imb.image = image;
-    imb.subresourceRange.aspectMask = aspect;
-    imb.subresourceRange.levelCount = 1u;
-    imb.subresourceRange.layerCount = 1u;
-    imb.srcAccessMask = src_access;
-    imb.dstAccessMask = dst_access;
-    vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0u, 0u, NULL, 0u, NULL, 1u, &imb);
-}
 
 int32_t rome_gfx_begin_frame(uint64_t handle) {
     if (handle == 0) return -1;
@@ -663,117 +694,206 @@ int32_t rome_gfx_begin_frame(uint64_t handle) {
     ctx->pass_in_progress = 0;
     ctx->color_transitioned = 0;
     ctx->depth_transitioned = 0;
+    ctx->bindless_bound = 0;
+    ctx->pass_color_count = 0u;
+    ctx->pass_depth_tex_id = 0u;
     ctx->bound_pipe_id = 0u;
     return 0;
 }
 
-int32_t rome_gfx_begin_pass(
+static VkAttachmentLoadOp map_color_load_op(uint32_t flags) {
+    if (flags & ROME_CLEAR_COLOR) return VK_ATTACHMENT_LOAD_OP_CLEAR;
+    if (flags & ROME_DONT_CARE_COLOR) return VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    return VK_ATTACHMENT_LOAD_OP_LOAD;
+}
+
+static VkAttachmentLoadOp map_depth_load_op(uint32_t flags) {
+    if (flags & ROME_CLEAR_DEPTH) return VK_ATTACHMENT_LOAD_OP_CLEAR;
+    if (flags & ROME_DONT_CARE_DEPTH) return VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    return VK_ATTACHMENT_LOAD_OP_LOAD;
+}
+
+int32_t rome_gfx_begin_pass_desc(
     uint64_t handle,
-    float clear_r,
-    float clear_g,
-    float clear_b,
-    float clear_a,
-    float clear_depth,
-    uint32_t clear_flags
+    const RomePassDesc *desc
 ) {
-    if (handle == 0) return -1;
+    if (handle == 0 || desc == NULL) return -1;
     RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
     if (!ctx->frame_in_progress || ctx->pass_in_progress) return -1;
+    if (desc->color_count > ROME_MAX_COLOR_ATTACHMENTS) return -1;
 
     uint32_t fi = ctx->current_frame;
-    VkCommandBuffer cb = ctx->command_buffers[fi];
-    VkImage color_img = ctx->is_offscreen ? ctx->off_images[fi] : ctx->images[ctx->acquired_image_index];
-    VkImageView color_view = ctx->is_offscreen ? ctx->off_image_views[fi] : ctx->image_views[ctx->acquired_image_index];
-    VkImage depth_img = ctx->depth_images[fi];
-    VkImageView depth_view = ctx->depth_views[fi];
-    uint32_t w = ctx->is_offscreen ? ctx->off_width : ctx->swapchain_extent.width;
-    uint32_t h = ctx->is_offscreen ? ctx->off_height : ctx->swapchain_extent.height;
+    uint32_t surf_w = ctx->is_offscreen ? ctx->off_width : ctx->swapchain_extent.width;
+    uint32_t surf_h = ctx->is_offscreen ? ctx->off_height : ctx->swapchain_extent.height;
+    int has_surface_depth = (desc->depth_target == 0u && desc->use_surface_depth != 0u && ctx->depth_images[fi] != VK_NULL_HANDLE);
+    int has_depth = (desc->depth_target > 0u) || has_surface_depth;
+    if (desc->color_count == 0u && !has_depth) return -1;
 
-    VkAccessFlags color_dst_access = (clear_flags & ROME_CLEAR_COLOR)
-        ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-        : (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-
-    if (!ctx->color_transitioned) {
-        transition_image(
-            cb,
-            color_img,
-            VK_IMAGE_ASPECT_COLOR_BIT,
-            VK_IMAGE_LAYOUT_UNDEFINED,
-            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            0u,
-            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            color_dst_access
-        );
-        ctx->color_transitioned = 1;
-    } else {
-        // Explicit barrier between consecutive passes inside the same frame (no WAW/RAW hazard!).
-        transition_image(
-            cb,
-            color_img,
-            VK_IMAGE_ASPECT_COLOR_BIT,
-            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            color_dst_access
-        );
+    // Validate all referenced textures before emitting barriers.
+    for (uint32_t i = 0; i < desc->color_count; ++i) {
+        uint32_t tid = desc->color_targets[i];
+        if (tid > 0u) {
+            if (tid > ROME_MAX_TEXTURES) return -1;
+            const RomeTextureSlot *slot = &ctx->textures[tid - 1u];
+            if (!slot->alive || !(slot->usage_flags & ROME_TEX_COLOR_ATTACHMENT) ||
+                slot->aspect != VK_IMAGE_ASPECT_COLOR_BIT) {
+                return -1;
+            }
+        }
     }
-
-    if (depth_img != VK_NULL_HANDLE) {
-        VkPipelineStageFlags d_stages =
-            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-        if (!ctx->depth_transitioned) {
-            transition_image(
-                cb,
-                depth_img,
-                VK_IMAGE_ASPECT_DEPTH_BIT,
-                VK_IMAGE_LAYOUT_UNDEFINED,
-                VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                d_stages,
-                0u,
-                d_stages,
-                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
-            );
-            ctx->depth_transitioned = 1;
-        } else {
-            transition_image(
-                cb,
-                depth_img,
-                VK_IMAGE_ASPECT_DEPTH_BIT,
-                VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                d_stages,
-                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                d_stages,
-                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
-            );
+    if (desc->depth_target > 0u) {
+        if (desc->depth_target > ROME_MAX_TEXTURES) return -1;
+        const RomeTextureSlot *slot = &ctx->textures[desc->depth_target - 1u];
+        if (!slot->alive || !(slot->usage_flags & ROME_TEX_DEPTH_ATTACHMENT) ||
+            slot->aspect != VK_IMAGE_ASPECT_DEPTH_BIT) {
+            return -1;
         }
     }
 
-    VkRenderingAttachmentInfo color_att;
-    memset(&color_att, 0, sizeof(color_att));
-    color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    color_att.imageView = color_view;
-    color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    color_att.loadOp = (clear_flags & ROME_CLEAR_COLOR) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-    color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    color_att.clearValue.color.float32[0] = clear_r;
-    color_att.clearValue.color.float32[1] = clear_g;
-    color_att.clearValue.color.float32[2] = clear_b;
-    color_att.clearValue.color.float32[3] = clear_a;
+    VkCommandBuffer cb = ctx->command_buffers[fi];
+    VkAttachmentLoadOp color_load = map_color_load_op(desc->load_flags);
+    VkAttachmentLoadOp depth_load = map_depth_load_op(desc->load_flags);
+    VkAccessFlags color_dst_access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+    ctx->pass_color_count = 0u;
+    ctx->pass_depth_tex_id = 0u;
+
+    VkRenderingAttachmentInfo color_atts[ROME_MAX_COLOR_ATTACHMENTS];
+    memset(color_atts, 0, sizeof(color_atts));
+    uint32_t w = 0u;
+    uint32_t h = 0u;
+
+    for (uint32_t i = 0; i < desc->color_count; ++i) {
+        uint32_t tid = desc->color_targets[i];
+        VkImageView view = VK_NULL_HANDLE;
+        if (tid == 0u) {
+            VkImage surf_img = ctx->is_offscreen ? ctx->off_images[fi] : ctx->images[ctx->acquired_image_index];
+            view = ctx->is_offscreen ? ctx->off_image_views[fi] : ctx->image_views[ctx->acquired_image_index];
+            if (!ctx->color_transitioned) {
+                rome_vk_transition_image(
+                    cb,
+                    surf_img,
+                    VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    0u,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    color_dst_access
+                );
+                ctx->color_transitioned = 1;
+            } else {
+                rome_vk_transition_image(
+                    cb,
+                    surf_img,
+                    VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    color_dst_access
+                );
+            }
+            if (i == 0u) {
+                w = surf_w;
+                h = surf_h;
+            }
+        } else {
+            RomeTextureSlot *slot = &ctx->textures[tid - 1u];
+            uint32_t c = (slot->usage_flags & ROME_TEX_PER_FRAME) ? fi : 0u;
+            rome_vk_transition_tex_slot(
+                cb,
+                slot,
+                c,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                color_dst_access
+            );
+            view = slot->views[c];
+            ctx->pass_color_tex_ids[ctx->pass_color_count++] = tid;
+            if (i == 0u) {
+                w = slot->width;
+                h = slot->height;
+            }
+        }
+
+        color_atts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        color_atts[i].imageView = view;
+        color_atts[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color_atts[i].loadOp = color_load;
+        color_atts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        color_atts[i].clearValue.color.float32[0] = desc->clear_r;
+        color_atts[i].clearValue.color.float32[1] = desc->clear_g;
+        color_atts[i].clearValue.color.float32[2] = desc->clear_b;
+        color_atts[i].clearValue.color.float32[3] = desc->clear_a;
+    }
 
     VkRenderingAttachmentInfo depth_att;
     memset(&depth_att, 0, sizeof(depth_att));
-    int has_depth = (depth_view != VK_NULL_HANDLE);
     if (has_depth) {
+        VkPipelineStageFlags d_stages =
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        VkAccessFlags d_access =
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        VkImageView depth_view = VK_NULL_HANDLE;
+        if (desc->depth_target > 0u) {
+            RomeTextureSlot *slot = &ctx->textures[desc->depth_target - 1u];
+            uint32_t c = (slot->usage_flags & ROME_TEX_PER_FRAME) ? fi : 0u;
+            rome_vk_transition_tex_slot(
+                cb,
+                slot,
+                c,
+                VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                d_stages,
+                d_access
+            );
+            depth_view = slot->views[c];
+            ctx->pass_depth_tex_id = desc->depth_target;
+            if (desc->color_count == 0u) {
+                w = slot->width;
+                h = slot->height;
+            }
+        } else {
+            VkImage depth_img = ctx->depth_images[fi];
+            depth_view = ctx->depth_views[fi];
+            if (!ctx->depth_transitioned) {
+                rome_vk_transition_image(
+                    cb,
+                    depth_img,
+                    VK_IMAGE_ASPECT_DEPTH_BIT,
+                    VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                    d_stages,
+                    0u,
+                    d_stages,
+                    d_access
+                );
+                ctx->depth_transitioned = 1;
+            } else {
+                rome_vk_transition_image(
+                    cb,
+                    depth_img,
+                    VK_IMAGE_ASPECT_DEPTH_BIT,
+                    VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                    d_stages,
+                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                    d_stages,
+                    d_access
+                );
+            }
+            if (desc->color_count == 0u) {
+                w = surf_w;
+                h = surf_h;
+            }
+        }
         depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         depth_att.imageView = depth_view;
         depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-        depth_att.loadOp = (clear_flags & ROME_CLEAR_DEPTH) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        depth_att.loadOp = depth_load;
         depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        depth_att.clearValue.depthStencil.depth = clear_depth;
+        depth_att.clearValue.depthStencil.depth = desc->clear_depth;
     }
 
     VkRenderingInfo ri;
@@ -784,8 +904,8 @@ int32_t rome_gfx_begin_pass(
     ri.renderArea.extent.width = w;
     ri.renderArea.extent.height = h;
     ri.layerCount = 1u;
-    ri.colorAttachmentCount = 1u;
-    ri.pColorAttachments = &color_att;
+    ri.colorAttachmentCount = desc->color_count;
+    ri.pColorAttachments = desc->color_count > 0u ? color_atts : NULL;
     ri.pDepthAttachment = has_depth ? &depth_att : NULL;
 
     vkCmdBeginRendering(cb, &ri);
@@ -808,8 +928,33 @@ int32_t rome_gfx_begin_pass(
     vkCmdSetScissor(cb, 0u, 1u, &sc);
 
     ctx->pass_in_progress = 1;
+    ctx->bindless_bound = 0;
     ctx->bound_pipe_id = 0u;
     return 0;
+}
+
+int32_t rome_gfx_begin_pass(
+    uint64_t handle,
+    float clear_r,
+    float clear_g,
+    float clear_b,
+    float clear_a,
+    float clear_depth,
+    uint32_t clear_flags
+) {
+    RomePassDesc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.color_count = 1u;
+    desc.color_targets[0] = 0u;
+    desc.depth_target = 0u;
+    desc.use_surface_depth = 1u;
+    desc.clear_r = clear_r;
+    desc.clear_g = clear_g;
+    desc.clear_b = clear_b;
+    desc.clear_a = clear_a;
+    desc.clear_depth = clear_depth;
+    desc.load_flags = clear_flags;
+    return rome_gfx_begin_pass_desc(handle, &desc);
 }
 
 void rome_gfx_set_viewport(
@@ -859,7 +1004,21 @@ void rome_gfx_bind_pipeline(uint64_t handle, uint32_t pipe_id) {
     RomePipelineSlot *slot = &ctx->pipelines[pipe_id - 1u];
     if (!slot->alive || slot->pipeline == VK_NULL_HANDLE) return;
 
-    vkCmdBindPipeline(ctx->command_buffers[ctx->current_frame], VK_PIPELINE_BIND_POINT_GRAPHICS, slot->pipeline);
+    VkCommandBuffer cb = ctx->command_buffers[ctx->current_frame];
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, slot->pipeline);
+    if (!ctx->bindless_bound && ctx->global_pipeline_layout != VK_NULL_HANDLE) {
+        vkCmdBindDescriptorSets(
+            cb,
+            VK_PIPELINE_BIND_POINT_GRAPHICS,
+            ctx->global_pipeline_layout,
+            0u,
+            1u,
+            &ctx->bindless_sets[ctx->current_frame],
+            0u,
+            NULL
+        );
+        ctx->bindless_bound = 1;
+    }
     ctx->bound_pipe_id = pipe_id;
 }
 
@@ -871,14 +1030,13 @@ void rome_gfx_push_constants_raw(
 ) {
     if (handle == 0 || data == NULL || byte_len == 0u) return;
     RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
-    if (!ctx->pass_in_progress || ctx->bound_pipe_id == 0u) return;
-    RomePipelineSlot *slot = &ctx->pipelines[ctx->bound_pipe_id - 1u];
-    if (!slot->alive || offset + byte_len > slot->push_size) return;
+    if (!ctx->pass_in_progress || ctx->global_pipeline_layout == VK_NULL_HANDLE) return;
+    if (offset > ROME_MAX_PUSH_BYTES || byte_len > ROME_MAX_PUSH_BYTES - offset) return;
 
     vkCmdPushConstants(
         ctx->command_buffers[ctx->current_frame],
-        slot->layout,
-        slot->push_stages,
+        ctx->global_pipeline_layout,
+        ROME_GLOBAL_PUSH_STAGES,
         offset,
         byte_len,
         data
@@ -953,13 +1111,56 @@ void rome_gfx_draw_indexed(
     );
 }
 
+static void end_active_pass(RomeGfxContext *ctx, VkCommandBuffer cb) {
+    vkCmdEndRendering(cb);
+    uint32_t fi = ctx->current_frame;
+    VkPipelineStageFlags shader_stages =
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    for (uint32_t i = 0; i < ctx->pass_color_count; ++i) {
+        uint32_t tid = ctx->pass_color_tex_ids[i];
+        if (tid > 0u && tid <= ROME_MAX_TEXTURES) {
+            RomeTextureSlot *slot = &ctx->textures[tid - 1u];
+            if (slot->alive && (slot->usage_flags & ROME_TEX_SAMPLED)) {
+                uint32_t c = (slot->usage_flags & ROME_TEX_PER_FRAME) ? fi : 0u;
+                rome_vk_transition_tex_slot(
+                    cb,
+                    slot,
+                    c,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    shader_stages,
+                    VK_ACCESS_SHADER_READ_BIT
+                );
+            }
+        }
+    }
+    if (ctx->pass_depth_tex_id > 0u && ctx->pass_depth_tex_id <= ROME_MAX_TEXTURES) {
+        RomeTextureSlot *slot = &ctx->textures[ctx->pass_depth_tex_id - 1u];
+        if (slot->alive && (slot->usage_flags & ROME_TEX_SAMPLED)) {
+            uint32_t c = (slot->usage_flags & ROME_TEX_PER_FRAME) ? fi : 0u;
+            rome_vk_transition_tex_slot(
+                cb,
+                slot,
+                c,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                shader_stages,
+                VK_ACCESS_SHADER_READ_BIT
+            );
+        }
+    }
+    ctx->pass_color_count = 0u;
+    ctx->pass_depth_tex_id = 0u;
+    ctx->pass_in_progress = 0;
+    ctx->bindless_bound = 0;
+    ctx->bound_pipe_id = 0u;
+}
+
 void rome_gfx_end_pass(uint64_t handle) {
     if (handle == 0) return;
     RomeGfxContext *ctx = (RomeGfxContext *)(uintptr_t)handle;
     if (!ctx->pass_in_progress) return;
-    vkCmdEndRendering(ctx->command_buffers[ctx->current_frame]);
-    ctx->pass_in_progress = 0;
-    ctx->bound_pipe_id = 0u;
+    end_active_pass(ctx, ctx->command_buffers[ctx->current_frame]);
 }
 
 int32_t rome_gfx_end_frame(uint64_t handle, uint8_t *out_rgba, size_t out_rgba_len) {
@@ -970,8 +1171,7 @@ int32_t rome_gfx_end_frame(uint64_t handle, uint8_t *out_rgba, size_t out_rgba_l
     uint32_t fi = ctx->current_frame;
     VkCommandBuffer cb = ctx->command_buffers[fi];
     if (ctx->pass_in_progress) {
-        vkCmdEndRendering(cb);
-        ctx->pass_in_progress = 0;
+        end_active_pass(ctx, cb);
     }
 
     int want_readback = ctx->is_offscreen &&
@@ -987,7 +1187,7 @@ int32_t rome_gfx_end_frame(uint64_t handle, uint8_t *out_rgba, size_t out_rgba_l
             : VK_IMAGE_LAYOUT_UNDEFINED;
         VkAccessFlags src_acc = ctx->color_transitioned ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0u;
         if (want_readback) {
-            transition_image(
+            rome_vk_transition_image(
                 cb,
                 ctx->off_images[fi],
                 VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1070,7 +1270,7 @@ int32_t rome_gfx_end_frame(uint64_t handle, uint8_t *out_rgba, size_t out_rgba_l
             ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
             : VK_IMAGE_LAYOUT_UNDEFINED;
         VkAccessFlags src_acc = ctx->color_transitioned ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0u;
-        transition_image(
+        rome_vk_transition_image(
             cb,
             ctx->images[img_idx],
             VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1138,6 +1338,7 @@ void rome_gfx_close(uint64_t handle) {
     if (ctx->device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(ctx->device);
         rome_rhi_destroy_all_resources(ctx);
+        rome_vk_destroy_bindless_resources(ctx);
 
         if (ctx->is_offscreen) {
             rome_vk_destroy_offscreen_resources(ctx);
@@ -1145,6 +1346,9 @@ void rome_gfx_close(uint64_t handle) {
             rome_vk_destroy_swapchain_resources(ctx);
         }
 
+        if (ctx->upload_fence != VK_NULL_HANDLE) {
+            vkDestroyFence(ctx->device, ctx->upload_fence, NULL);
+        }
         for (uint32_t i = 0; i < ROME_MAX_FRAMES_IN_FLIGHT; ++i) {
             if (ctx->image_available[i] != VK_NULL_HANDLE) {
                 vkDestroySemaphore(ctx->device, ctx->image_available[i], NULL);

@@ -71,6 +71,9 @@ pub fn CircleRenderer2D.attach_gpu(
         front_face: rome.host.FRONT_FACE_CCW,
         polygon_mode: rome.host.POLY_FILL,
         push_constant_size: 16u32,
+        color_count: 0u32,
+        color_formats: [0u32; 4],
+        depth_format: 0u32,
     }
     let pipeline = rome.host.Gfx.create_pipeline(
         surf,
@@ -155,6 +158,36 @@ pub fn CircleRenderer2D.queued_count(r: CircleRenderer2D) -> u64 {
     r.queued
 }
 
+/// Uploads queued circle staging words directly to the per-frame ReBAR buffer (call before `begin_pass`).
+pub fn CircleRenderer2D.upload_queued(
+    r: CircleRenderer2D,
+    surf: rome.host.SurfaceHandle,
+) needs { rome.host.Gfx } fails { rome.host.Error } {
+    let count: u64 = r.queued
+    if count > 0u64 {
+        let words_view = r.staging_words.view_of()[0u64..(count << 2u64)]
+        let _ = rome.host.Gfx.upload_buffer_u32(surf, r.inst_buf, 0u64, words_view)?
+    }
+}
+
+/// Draws all queued circles inside the currently active render pass in ONE instanced draw call.
+pub fn CircleRenderer2D.record_in_pass(
+    r: CircleRenderer2D,
+    surf: rome.host.SurfaceHandle,
+    inv_half_w: f32,
+    inv_half_h: f32,
+    min_world_r: f32,
+) needs { rome.host.Gfx } {
+    let count: u64 = r.queued
+    if count > 0u64 {
+        rome.host.Gfx.bind_pipeline(surf, r.pipeline)
+        let push_cam: [f32; 4] = [inv_half_w, inv_half_h, min_world_r, 0.0f32]
+        rome.host.Gfx.push_constants_f32(surf, 0u32, push_cam)
+        rome.host.Gfx.bind_vertex_buffer(surf, 0u32, r.inst_buf, 0u64)
+        rome.host.Gfx.draw(surf, 6u32, count.to_u32(), 0u32, 0u32)
+    }
+}
+
 /// Uploads queued staging words directly to ReBAR and submits one frame (present or RGBA8 readback).
 pub fn CircleRenderer2D.submit_queued(
     r: CircleRenderer2D,
@@ -169,19 +202,9 @@ pub fn CircleRenderer2D.submit_queued(
     if st != 0i32 {
         return st
     }
-    let count: u64 = r.queued
-    if count > 0u64 {
-        let words_view = r.staging_words.view_of()[0u64..(count << 2u64)]
-        let _ = rome.host.Gfx.upload_buffer_u32(surf, r.inst_buf, 0u64, words_view)?
-    }
+    r.upload_queued(surf)?
     let _ = rome.host.Gfx.begin_pass(surf, clear, 0.0f32, rome.host.CLEAR_COLOR)?
-    if count > 0u64 {
-        rome.host.Gfx.bind_pipeline(surf, r.pipeline)
-        let push_cam: [f32; 4] = [inv_half_w, inv_half_h, min_world_r, 0.0f32]
-        rome.host.Gfx.push_constants_f32(surf, 0u32, push_cam)
-        rome.host.Gfx.bind_vertex_buffer(surf, 0u32, r.inst_buf, 0u64)
-        rome.host.Gfx.draw(surf, 6u32, count.to_u32(), 0u32, 0u32)
-    }
+    r.record_in_pass(surf, inv_half_w, inv_half_h, min_world_r)
     rome.host.Gfx.end_pass(surf)
     if out_rgba.len() > 0u64 {
         rome.host.Gfx.end_frame_readback(surf, mut out_rgba)?

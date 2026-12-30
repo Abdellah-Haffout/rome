@@ -45,7 +45,7 @@ test "mini_dev headless Offscreen Vulkan MCP loop: VirtualInput, DebugOverlay, c
         provide { rome.host.NativeGfx } {
             let session = Session.new(0x524F4D45u64, 320u32, 180u32)?
             let surf = rome.host.Gfx.open_offscreen(320u32, 180u32)?
-            session.r2d.attach_gpu(surf)?
+            session.attach_gpu(surf)?
 
             r_inspect = call_json(mut session, surf, "inspect", "{}")
             r_base = call_json(mut session, surf, "capture_frame", "{}")
@@ -82,7 +82,7 @@ test "mini_dev headless Offscreen Vulkan MCP loop: VirtualInput, DebugOverlay, c
                 .Tool(_) => assert false,
             }
 
-            session.r2d.destroy(surf)
+            session.destroy_gpu(surf)
             rome.host.Gfx.close(surf)
         }
     }
